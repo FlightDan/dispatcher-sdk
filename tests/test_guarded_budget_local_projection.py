@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 from dispatcher_sdk.execution_kernel import _process_runtime as runtime
 from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError, BudgetEnvelope, DeadlineConstraint, sample_clock
@@ -104,19 +105,26 @@ class GuardedBudgetLocalProjectionTests(unittest.TestCase):
 
     def test_real_process_caller_reports_admission_timeout_when_capture_window_expires(self):
         original_sample = runtime._elapsed_budget_sample
-        calls = []
+        monotonic = time.monotonic()
+        projections = 0
+
         def elapsed(envelope):
-            calls.append(None)
-            if len(calls) == 2:
-                time.sleep(.03)
+            nonlocal monotonic, projections
+            projections += 1
+            if projections == 2:
+                # Exhaust startup during the capture projection regardless of runner scheduling.
+                monotonic += .03
             return original_sample(envelope)
-        with patch.object(runtime, '_elapsed_budget_sample', side_effect=elapsed):
+
+        clock = SimpleNamespace(monotonic=lambda: monotonic)
+        with patch.object(runtime, 'time', clock), \
+                patch.object(runtime, '_elapsed_budget_sample', side_effect=elapsed):
             outcome = runtime.invoke_process_handler(
                 db_path='unused', handler=lambda *_: None, command=None, lease=None,
                 now=None, start_timeout=.01, budget_envelope=self.envelope,
                 capture_budget=lambda *_args, **_kwargs: self.fail('sampled after expiry'),
                 service_spec={'guard_budget': True})
-        self.assertGreaterEqual(len(calls), 2)
+        self.assertGreaterEqual(projections, 2)
         self.assertEqual(outcome['kind'], 'timeout')
         self.assertEqual(outcome['phase'], 'admission')
         self.assertEqual(outcome['budget_envelope'], self.envelope.to_dict())
