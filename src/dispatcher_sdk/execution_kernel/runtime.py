@@ -4971,7 +4971,7 @@ class InProcessRuntime:
                 if wakeup is not None:
                     wakeup.set()
 
-        legacy_timeout_control_deadline = None
+        timeout_control_deadline = None
         live_handler_expiry = None
 
         def retain_live_handler_expiry(view):
@@ -5011,7 +5011,7 @@ class InProcessRuntime:
                 del frames, frame, child
 
         def revoke_for_monitor(*, park_timeout=False, published_timeout=None) -> tuple[str, dict[str, Any] | None]:
-            nonlocal legacy_timeout_control_deadline
+            nonlocal timeout_control_deadline
             preentry_publication = (published_timeout is not None
                 and entered.get('preentry_publication') is published_timeout)
             preentry_refusal = entered.get('preentry_refusal')
@@ -5022,14 +5022,15 @@ class InProcessRuntime:
                                     and (context._handler_expiry_observation is not None
                                          or live_handler_expiry is not None
                                          or preentry_timeout))
-            if proven_legacy_expiry and legacy_timeout_control_deadline is None:
+            bounded_lifecycle_admission = park_timeout and self._delivery_activation is not None
+            if (proven_legacy_expiry or bounded_lifecycle_admission) and timeout_control_deadline is None:
                 # One control window belongs to this live monitor, including
-                # gate admission and the eventual timeout CAS. Re-entering to
+                # lock admission and the eventual timeout CAS. Re-entering to
                 # consume an exact publication cannot renew that window.
-                legacy_timeout_control_deadline = time.monotonic() + .1
+                timeout_control_deadline = time.monotonic() + .1
             if not completion_gate.acquire(blocking=False):
                 if (not proven_legacy_expiry or not completion_gate.acquire(
-                        timeout=max(0., legacy_timeout_control_deadline - time.monotonic()))):
+                        timeout=max(0., timeout_control_deadline - time.monotonic()))):
                     return 'pending', None
             try:
                 if completion.done() and published_timeout is None:
@@ -5040,9 +5041,19 @@ class InProcessRuntime:
                     return 'pending', None
                 if self._stop_event.is_set():
                     return 'stopped', None
-                if not self._lifecycle_lock.acquire(blocking=False):
+                if bounded_lifecycle_admission:
+                    remaining = timeout_control_deadline - time.monotonic()
+                    lifecycle_acquired = remaining > 0 and self._lifecycle_lock.acquire(timeout=remaining)
+                else:
+                    lifecycle_acquired = self._lifecycle_lock.acquire(blocking=False)
+                if not lifecycle_acquired:
                     return 'pending', None
                 try:
+                    if bounded_lifecycle_admission:
+                        if self._closed or self._stop_event.is_set() or self._stop_requested.is_set():
+                            return 'stopped', None
+                        if time.monotonic() >= timeout_control_deadline:
+                            return 'pending', None
                     if (park_timeout and self._delivery_activation is None
                             and published_timeout is None
                             and not proven_legacy_expiry):
@@ -5056,11 +5067,13 @@ class InProcessRuntime:
                             or proven_legacy_expiry):
                         # The live monitor, never a retained timeout fact, owns
                         # this decision after excluding published completion.
-                        control_deadline = (legacy_timeout_control_deadline if proven_legacy_expiry
-                                            else time.monotonic() + .1)
+                        control_deadline = timeout_control_deadline
+                        if control_deadline is None:
+                            control_deadline = time.monotonic() + .1
                         candidate = None
                         try:
-                            with self._delivery_decision_guard():
+                            with self._delivery_decision_guard(
+                                    timeout_seconds=max(0., control_deadline - time.monotonic())):
                                 def check_timeout_authority():
                                     if (self._closed or self._stop_event.is_set()
                                             or self._stop_requested.is_set() or active.is_set()
@@ -5172,7 +5185,9 @@ class InProcessRuntime:
             # proves exact generation, durable expiry and a live lease.
             if self._delivery_activation is None:
                 return False
-            control_deadline = time.monotonic() + .1
+            control_deadline = timeout_control_deadline
+            if control_deadline is None or time.monotonic() >= control_deadline:
+                return False
             if not self._lifecycle_lock.acquire(blocking=False):
                 return False
             try:

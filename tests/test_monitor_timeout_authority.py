@@ -25,6 +25,113 @@ _deadline_handler.__execution_kernel_revision__ = 'monitor-command-deadline-retr
 
 
 class MonitorTimeoutAuthorityTests(unittest.TestCase):
+    def test_monitor_settles_after_transient_lifecycle_contention(self):
+        self.exercise_lifecycle_contention('release')
+
+    def test_monitor_retains_authority_unknown_if_lifecycle_wait_expires(self):
+        self.exercise_lifecycle_contention('hold')
+
+    def test_stop_wins_during_monitor_lifecycle_admission(self):
+        self.exercise_lifecycle_contention('stop')
+
+    def exercise_lifecycle_contention(self, mode):
+        entered, release_handler = threading.Event(), threading.Event()
+        arm, held, release_holder = threading.Event(), threading.Event(), threading.Event()
+        entry = []
+        def handler(payload, context):
+            envelope = context.budget_envelope
+            entry.append((context.lease, envelope.view(sample=envelope.checkpoint).effective_work_deadline_at))
+            entered.set()
+            release_handler.wait(5)
+            return 'late'
+        handler.__execution_kernel_revision__ = 'monitor-lifecycle-admission-v1'
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+                Path(directory), handler, timeout_seconds=1)
+            lifecycle = runtime._lifecycle_lock
+            monitor_thread = threading.current_thread()
+            admissions, decisions = [], []
+
+            def hold_lifecycle():
+                if arm.wait(5):
+                    with lifecycle:
+                        held.set()
+                        release_holder.wait(5)
+
+            class ObservedLock:
+                def acquire(self, blocking=True, timeout=-1):
+                    if (threading.current_thread() is not monitor_thread or not entered.is_set() or admissions):
+                        return lifecycle.acquire(blocking, timeout)
+                    with runtime._thread_lock:
+                        deciding = any(gate._is_owned() for gate in runtime._thread_completion_gates.values())
+                    if not deciding:
+                        return lifecycle.acquire(blocking, timeout)
+                    arm.set()
+                    if not held.wait(1):
+                        raise AssertionError('lifecycle lock holder did not start')
+                    # In the passing case, release when the actual timed
+                    # admission starts. A one-shot try still sees a busy lock.
+                    if blocking and mode != 'hold':
+                        if mode == 'stop':
+                            runtime._stop_requested.set()
+                        release_holder.set()
+                    try:
+                        acquired = lifecycle.acquire(blocking, timeout)
+                        admissions.append((blocking, timeout, acquired))
+                        return acquired
+                    finally:
+                        release_holder.set()
+
+                def __enter__(self):
+                    return self.acquire()
+
+                def __exit__(self, *_):
+                    lifecycle.release()
+
+                def __getattr__(self, name):
+                    return getattr(lifecycle, name)
+
+            decide = runtime.kernel._complete_monitor_timeout
+            def observe_decision(lease, result, **kwargs):
+                decisions.append((lease.attempt, lease.fence, result))
+                return decide(lease, result, **kwargs)
+
+            holder = threading.Thread(target=hold_lifecycle)
+            holder.start()
+            try:
+                with patch.object(runtime, '_lifecycle_lock', new=ObservedLock()), \
+                     patch.object(runtime.kernel, '_complete_monitor_timeout', side_effect=observe_decision):
+                    snapshot = runtime.run_once(execution_id='job')
+                self.assertTrue(entered.is_set())
+                self.assertTrue(held.is_set())
+                self.assertEqual(1, len(entry))
+                lease, work_deadline = entry[0]
+                current = runtime.kernel.get('job')
+                self.assertEqual((lease.attempt, lease.fence), (current.attempt, current.fence))
+                if mode == 'release':
+                    self.assertEqual('timed_out', current.state, (admissions, decisions))
+                    self.assertEqual([(current.attempt, current.fence, current.result)], decisions)
+                    self.assertEqual(current.result, snapshot.result)
+                    self.assertGreaterEqual(current.result.completed_at, work_deadline)
+                else:
+                    self.assertEqual([], decisions)
+                    self.assertEqual('running', current.state)
+                    self.assertIsNone(current.result)
+                    self.assertEqual(lease, current.lease)
+                self.assertEqual(1, len(admissions), admissions)
+                blocking, timeout, acquired = admissions[0]
+                self.assertTrue(blocking)
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, .1)
+                self.assertEqual(acquired, mode != 'hold')
+            finally:
+                arm.set()
+                release_holder.set()
+                release_handler.set()
+                holder.join(5)
+                runtime.close()
+                activation.close(deadline_at=time.monotonic() + 2)
+
     def test_monitor_rechecks_live_projection_before_timeout_commit(self):
         self.exercise_coarse_projection(advances=True)
 

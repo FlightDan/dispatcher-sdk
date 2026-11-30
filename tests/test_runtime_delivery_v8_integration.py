@@ -3,6 +3,7 @@ import tempfile
 import json
 import sqlite3
 import time
+import traceback
 import unittest
 import threading
 from dataclasses import replace
@@ -17,6 +18,7 @@ from dispatcher_sdk.execution_kernel.context import HandlerEffects
 from dispatcher_sdk.execution_kernel.errors import HandlerExecutionError
 from dispatcher_sdk.execution_kernel._process_runtime import _invoke_handler
 import dispatcher_sdk.execution_kernel.runtime as runtime_module
+from tests._acceptance_evidence import retained_directory
 
 
 class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
@@ -663,7 +665,9 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
 
     def test_return_before_deadline_survives_delayed_effect_collection(self):
         returned, collecting, release = threading.Event(), threading.Event(), threading.Event()
-        facts = {}
+        finished_decision = threading.Event()
+        lifecycle_writer = threading.Lock()
+        facts = {'decision_errors': []}
         def handler(payload, context):
             facts['worker'] = threading.current_thread()
             facts['returned_at'] = time.time()
@@ -678,8 +682,9 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 if not release.wait(8):
                     raise TimeoutError('collection fixture timed out')
             return original(effects)
-        with tempfile.TemporaryDirectory() as directory:
-            runtime, activation = self.prepare(Path(directory), handler, execution_id='delayed', timeout_seconds=2)
+        root = retained_directory('sdk-return-delayed-effects-')
+        with contextlib.ExitStack() as stack:
+            runtime, activation = self.prepare(root, handler, execution_id='delayed', timeout_seconds=2)
             errors = []
             def drive():
                 try:
@@ -688,34 +693,80 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     errors.append(error)
             worker = threading.Thread(target=drive)
             original_complete = runtime.kernel._complete_owned_handler_result
+            original_lifecycle_guard = runtime._settlement_journal._kernel_lifecycle_guard
+
+            @contextlib.contextmanager
+            def lifecycle_guard(*args, **kwargs):
+                owner = (lifecycle_writer if threading.current_thread() is runtime._settlement_thread
+                         else contextlib.nullcontext())
+                with owner, original_lifecycle_guard(*args, **kwargs):
+                    yield
+
             def inspect_complete(*args, **kwargs):
+                facts['decision_started_at'] = time.time()
                 try:
                     return original_complete(*args, **kwargs)
                 except BaseException as error:
-                    facts['decision_error'] = repr(error)
+                    facts['decision_errors'].append({
+                        'error': repr(error), 'sqlite_errorcode': getattr(error, 'sqlite_errorcode', None),
+                        'admission_refused': any(item[0] is error for item in kwargs.get('_begin_failure', ())),
+                        'traceback': traceback.format_exc(),
+                    })
                     raise
+                finally:
+                    facts['decision_finished_at'] = time.time()
+                    finished_decision.set()
+
             try:
-                with patch.object(HandlerEffects, 'effect_ids', property(delayed)), \
-                        patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=inspect_complete):
-                    worker.start()
-                    self.assertTrue(collecting.wait(5))
-                    self.assertLess(facts['returned_at'], facts['deadline'])
-                    release.wait(max(0., facts['deadline'] - time.time()) + .3)
+                stack.enter_context(patch.object(HandlerEffects, 'effect_ids', property(delayed)))
+                stack.enter_context(patch.object(runtime.kernel, '_complete_owned_handler_result',
+                                                 side_effect=inspect_complete))
+                stack.enter_context(patch.object(runtime._settlement_journal, '_kernel_lifecycle_guard',
+                                                 side_effect=lifecycle_guard))
+                worker.start()
+                self.assertTrue(collecting.wait(5))
+                self.assertLess(facts['returned_at'], facts['deadline'])
+                release.wait(max(0., facts['deadline'] - time.time()) + .3)
+                # Background lifecycle transfer reserves the real Kernel writer
+                # on another handle. Sequence only that transaction around the
+                # delayed return's single owned decision.
+                join_deadline = time.monotonic() + 5
+                self.assertTrue(lifecycle_writer.acquire(timeout=5))
+                try:
                     release.set()
-                    worker.join(5)
-                    self.assertFalse(worker.is_alive())
-                    deadline = time.monotonic() + 3
-                    while time.monotonic() < deadline and runtime.kernel.get('delayed').result is None:
+                    self.assertTrue(finished_decision.wait(max(0., join_deadline - time.monotonic())),
+                                    repr(facts))
+                finally:
+                    lifecycle_writer.release()
+                worker.join(max(0., join_deadline - time.monotonic()))
+                self.assertFalse(worker.is_alive())
+                self.assertFalse(errors)
+                self.assertGreater(facts['decision_started_at'], facts['deadline'])
+                result = runtime.kernel.get('delayed')
+                facts['result'] = result.to_dict()
+                self.assertEqual(result.state, 'succeeded', repr(facts))
+                self.assertEqual(result.result.value, {'ok': True})
+                self.assertLess(result.result.completed_at, facts['deadline'])
+                intents = runtime.kernel._list_completion_intents(timeout_seconds=.5)
+                self.assertEqual(len(intents), 1)
+                deadline = time.monotonic() + 3
+                proof = None
+                while time.monotonic() < deadline and proof is None:
+                    proof = activation.inspect_committed_delivery(runtime.kernel, intents[0]['intent_id'],
+                        deadline_at=min(deadline, time.monotonic() + .5))
+                    if proof is None:
                         threading.Event().wait(.02)
-                    self.assertFalse(errors)
-                    result = runtime.kernel.get('delayed')
-                    self.assertEqual(result.state, 'succeeded', repr(facts))
-                    self.assertEqual(result.result.value, {'ok': True})
+                self.assertIsNotNone(proof, repr(facts))
+                self.assertEqual(proof['decision'], result.result.to_dict())
+                facts['receipt'] = proof
             finally:
                 release.set()
                 worker.join(5)
-                runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                try:
+                    runtime.close()
+                    activation.close(deadline_at=time.monotonic() + 2)
+                finally:
+                    (root / 'evidence.json').write_text(json.dumps(facts, default=str, indent=2), encoding='utf-8')
 
     def test_real_thread_claim_return_and_receipt(self):
         calls = []

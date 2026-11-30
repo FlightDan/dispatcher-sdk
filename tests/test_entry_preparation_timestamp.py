@@ -131,15 +131,17 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                         envelope = (pending.derive(source='parent', origin_id='parent', timeout_seconds=.02)
                                     if kind == 'parent' else pending)
                         if kind == 'parent':
-                            time.sleep(.03)
+                            self.wait_for_parent_expiry(envelope, time.monotonic() + .02)
                         context = HandlerContext(command, lease,
                             HandlerEffects(kernel, lease, lambda: kind != 'revoked'),
                             budget_envelope=envelope, service_spec={'entry_protocol': True, 'guard_budget': True,
                                 '_entry_startup_deadline': time.monotonic() + (-1 if kind == 'startup' else 2)})
+                        expected = TimeoutError if kind == 'startup' else HandlerExecutionError
                         with patch.object(kernel, '_begin_budget_sample', wraps=kernel._begin_budget_sample) as begin:
-                            with self.assertRaises((TimeoutError, HandlerExecutionError)) as raised:
+                            with self.assertRaises(expected) as raised:
                                 context._capture_entry_budget()
                         begin.assert_not_called()
+                        self.assertIsNone(context._budget_capture._pending)
                         if kind == 'parent':
                             self.assertEqual(raised.exception.code, 'execution_deadline_exhausted')
                             self.assertEqual(raised.exception.details['limiting_source'], 'parent')

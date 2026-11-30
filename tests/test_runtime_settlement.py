@@ -1383,7 +1383,19 @@ class RuntimeSettlementTests(unittest.TestCase):
         maintenance = self.cancellation_maintenance(name)
         with patch.object(journal, "_connection", side_effect=reject_archive_update):
             with self.assertRaises(sqlite3.IntegrityError) as caught:
-                self.recover_cancellation_once(runtime, maintenance)
+                while time.monotonic() < maintenance["deadline"]:
+                    reports = self.recover_cancellation_once(runtime, maintenance)
+                    # A write allowance can expire before SQLite reaches the
+                    # trigger. Retry that refusal within the original window.
+                    self.assertFalse(rejected, reports)
+                    self.assertEqual(1, len(reports), reports)
+                    report = reports[0]
+                    self.assertTrue(report["error"].startswith("InvalidStateTransitionError:"), report)
+                    self.assertEqual({
+                        **receipt["identity"], "state": "pending", "error": report["error"],
+                        "archive_error": "SettlementBusyError: settlement journal operation budget elapsed",
+                    }, report)
+                self.fail(f"archive trigger was not reached within the original window: {maintenance!r}")
         self.assertEqual("archive write rejected", str(caught.exception))
         self.assertEqual(len(rejected), 1)
         self.assertIs(caught.exception, rejected[0])

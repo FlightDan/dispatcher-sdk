@@ -268,6 +268,9 @@ class ReworkRouteTests(unittest.TestCase):
                     member = value(tool(context, 'agent_group_send', group_id=group, agent='coder',
                                         input={'key': 'original'}, request_id='member'))
                     value(tool(context, 'agent_group_close', group_id=group, request_id='close'))
+                    # Each loopback call has its own transport timeout. Confirm the
+                    # member finished before starting the synchronous reviewer.
+                    seen['group'] = value(tool(context, 'agent_group_wait', group_id=group))
                     review = value(tool(context, 'agent_group_call', group_id=group, agent='reviewer', input='review', request_id='review'))
                     seen['result'] = tool(context, 'agent_rework', group_id=group, review_invocation_id=review['invocation_id'],
                                           member_invocation_id=member['invocation_id'], request_id='keyed')
@@ -279,9 +282,16 @@ class ReworkRouteTests(unittest.TestCase):
             'reviewer': {'trigger': {'mode': 'call'}, 'access': {'invoke': ['root']}, 'recovery': {'rework': 'coder'}}},
             defaults={'runtime': {'model': 'synthetic/model'},
                       'budget': {'seconds': 90, 'agent_calls': 6, 'model_turns': 6}})
-        with tempfile.TemporaryDirectory() as directory, AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
+        directory = retained_directory('sdk-keyed-rework-route-')
+        with AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
             root = app.root('work', request_id='root')
-            self.assertEqual(root.run.wait(85), 'done')
+            try:
+                output = root.run.wait(85)
+            except AgentExecutionError as error:
+                print(f'keyed_rework_failure={error.snapshot!r} state_dir={directory} tool_result={seen!r}', flush=True)
+                raise
+            self.assertEqual(output, 'done')
+            self.assertEqual(seen['group']['status'], 'succeeded')
             self.assertIn('agent_instance_invalid', json.dumps(seen['result']))
             self.assertEqual(len(app.store.groups_for_run(root.run.run_id)), 1)
             with self.assertRaises(KeyError):
