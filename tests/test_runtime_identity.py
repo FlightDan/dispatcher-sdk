@@ -15,6 +15,7 @@ from dispatcher_sdk.execution_kernel import Runtime, SandboxJournal, SandboxSpec
 from dispatcher_sdk.execution_kernel.errors import StorageIsolationError
 from dispatcher_sdk.orchestrator import Operations, Orchestrator, NotificationInbox
 from dispatcher_sdk.identity import runtime_identity
+from dispatcher_sdk._version import SOURCE_VERSION
 
 
 def echo(payload, context):
@@ -187,7 +188,7 @@ class RuntimeIdentityTests(unittest.TestCase):
         with patch("dispatcher_sdk.identity.metadata.distribution", return_value=Distribution()):
             result = runtime_identity()
         self.assertEqual(result.module.distribution_version, "0.5.1")
-        self.assertEqual(result.module.source_version, "0.7.3")
+        self.assertEqual(result.module.source_version, SOURCE_VERSION)
         self.assertEqual(result.module.version_agreement, "mismatch")
         self.assertEqual(len(result.module.source_sha256), 64)
         self.assertEqual(result.module.distribution_record, "unknown")

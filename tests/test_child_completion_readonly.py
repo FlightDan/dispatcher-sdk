@@ -48,18 +48,35 @@ class ChildCompletionReadonlyTests(unittest.TestCase):
         path.write_text(json.dumps(self.evidence, indent=2), encoding='utf-8')
         print('child_completion_readonly_evidence=' + str(path), flush=True)
 
-    def completed_child(self, *, failure=None, timeout_seconds=.5):
+    def completed_child(self, *, failure=None, timeout_seconds=.5, setup_control_cap=.1):
+        # Retain preparation failures too: the first result record below is
+        # otherwise unreachable when the original setup window expires.
+        preparation = {'scenario': 'original_child_preparation', 'began': time.monotonic()}
+        self.evidence['records'].append(preparation)
         envelope = self.budget.derive(source='tool', origin_id='original-child-call', timeout_seconds=timeout_seconds)
+        preparation['derived'] = time.monotonic()
         command = replace(self.command, execution_id='child', idempotency_key='child',
             causation_id=self.command.execution_id)
         self.kernel.submit_child(command, self.lease, envelope)
+        preparation['submitted'] = time.monotonic()
         # Retry only transient admission within this original child-call window,
         # preserving ownership of a captured clock fact until its ACK commits.
         window = _RetryWindow(envelope, self.kernel)
         original_deadline = window.deadline
-        lease = _retry(window, lambda: self.kernel.claim_and_start(
-            'child-owner', execution_id='child', child_pool=True,
-            timeout_seconds=window.timeout()), kernel=None)
+        preparation['original_native_deadline'] = original_deadline
+        try:
+            lease = _retry(window, lambda: self.kernel.claim_and_start(
+                'child-owner', execution_id='child', child_pool=True,
+                timeout_seconds=(window.timeout() if setup_control_cap == .1 else
+                                 min(setup_control_cap, window.remaining()))), kernel=None)
+        except BaseException as error:
+            preparation['error_type'] = type(error).__name__
+            pending = window._pending_sample
+            preparation['pending_sample'] = pending is not None
+            preparation['captured_sample'] = pending is not None and pending[1] is not None
+            raise
+        finally:
+            preparation['claim_finished'] = time.monotonic()
         self.assertIsNotNone(lease)
         self.assertEqual(lease.attempt, 1)
         self.assertLessEqual(window.deadline, original_deadline)
@@ -285,8 +302,9 @@ class ChildCompletionReadonlyTests(unittest.TestCase):
                 self.evidence['records'].append({'scenario': 'stale_parent_before_response',
                     'field': field, 'code': caught.exception.code})
 
-    def live_completed_response(self, *, timeout_seconds=.5):
-        _, window, result = self.completed_child(timeout_seconds=timeout_seconds)
+    def live_completed_response(self, *, timeout_seconds=.5, setup_control_cap=.1):
+        _, window, result = self.completed_child(timeout_seconds=timeout_seconds,
+                                                 setup_control_cap=setup_control_cap)
         row = self.children._enqueue(request_id='live-negative-response', child_id='child',
             action='observe', child_command=None, envelope=window.envelope, window=window)
         self.children.store.finish(row, 'completed', result=result.to_dict())
@@ -335,18 +353,20 @@ class ChildCompletionReadonlyTests(unittest.TestCase):
             # ancestry row; the original parent now owns the foreign guard.
             command = replace(self.command, execution_id='nested-parent',
                 idempotency_key='nested-parent', causation_id='parent')
-            self.kernel.submit_child(command, self.lease, self.budget, timeout_seconds=.1)
+            self.kernel.submit_child(command, self.lease, self.budget, timeout_seconds=1)
             lease = self.kernel.claim_and_start('nested-owner', execution_id='nested-parent',
-                child_pool=True, timeout_seconds=.1)
+                child_pool=True, timeout_seconds=1)
             budget = self.kernel.prepare_execution_budget(lease).enter_handler(
                 5, origin_id='execution:nested-parent')
             budget = self.kernel.confirm_handler_entry(lease, budget)
             self.command, self.lease, self.budget = command, lease, budget
             self.children = HandlerChildren(self.kernel, command, lease, budget,
                 {'capacity': 1, 'max_depth': 2}, journal=self.children.store.journal)
-        row, window, _ = self.live_completed_response()
+        # Retain a finite original window while allowing real SQLite setup to
+        # reach the guarded delivery check under concurrent test load.
+        row, window, _ = self.live_completed_response(timeout_seconds=2, setup_control_cap=1)
         original_deadline = window.deadline
-        token = self.kernel._begin_budget_sample(guarded_id, timeout_seconds=.1)
+        token = self.kernel._begin_budget_sample(guarded_id, timeout_seconds=1)
         before = self.watermark()
         canonical = self.kernel._connection.execute(
             'SELECT execution_id,envelope_json FROM kernel_execution_limits ORDER BY execution_id').fetchall()

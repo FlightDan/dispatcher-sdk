@@ -26,5 +26,12 @@ class KernelPauseSchemaTests(unittest.TestCase):
             schema.upgrade_kernel_schema_v9_to_v10(connection)
             schema.upgrade_kernel_schema_v10_to_v11(connection)
             schema.upgrade_kernel_schema_v11_to_v12(connection)
+            schema.upgrade_kernel_schema_v12_to_v13(connection)
+            schema.upgrade_kernel_schema_v13_to_v14(connection)
+            schema.upgrade_kernel_schema_v14_to_v15(connection)
+            schema.upgrade_kernel_schema_v15_to_v16(connection)
+            schema.upgrade_kernel_schema_v16_to_v17(connection)
+            schema.upgrade_kernel_schema_v17_to_v18(connection)
+            schema.upgrade_kernel_schema_v18_to_v19(connection)
             connection.row_factory = sqlite3.Row
             schema.validate_schema(connection, schema.KERNEL_TABLES)

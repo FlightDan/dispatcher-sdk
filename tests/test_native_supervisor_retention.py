@@ -9,6 +9,26 @@ from dispatcher_sdk.execution_kernel.runtime import InProcessRuntime, _ProcessCl
 
 
 class NativeSupervisorRetentionTests(unittest.TestCase):
+    @staticmethod
+    def inert_runtime_state(runtime):
+        # Mirror the constructor's empty ownership state for __new__ fixtures.
+        runtime._stop_requested = threading.Event()
+        runtime._delivery_activation = None
+        runtime._delivery_ticket = None
+        runtime._owns_delivery_activation = False
+        runtime._kernel_storage_closed = False
+        runtime._deferred_diagnostic_kernel_close = False
+        runtime._thread_lock = threading.RLock()
+        runtime._thread_authorities = set()
+        runtime._thread_completion_gates = {}
+        runtime._thread_contexts = {}
+        runtime._thread_done = set()
+        runtime._thread_authority_by_execution = {}
+        runtime._thread_release_state = {}
+        runtime._completion_owner_cleanup = {}
+        runtime._late_thread_lock = threading.Lock()
+        runtime._late_thread_owners = {}
+
     def test_posix_failed_termination_keeps_registered_handle(self):
         receiver = Mock()
         receiver.poll.return_value = False
@@ -110,6 +130,8 @@ class NativeSupervisorRetentionTests(unittest.TestCase):
 
     def test_close_attempts_other_obligations_before_retained_process_retry(self):
         runtime = InProcessRuntime.__new__(InProcessRuntime)
+        self.inert_runtime_state(runtime)
+        runtime.kernel = SimpleNamespace(_budget_samples_pending=lambda: False)
         runtime._lifecycle_lock = threading.RLock()
         runtime._lifecycle_condition = threading.Condition()
         runtime._close_complete = threading.Event()
@@ -120,6 +142,7 @@ class NativeSupervisorRetentionTests(unittest.TestCase):
         runtime._close_error = None
         runtime.request_stop = Mock()
         runtime._stall_supervisor = runtime._child_service = runtime._settlement_thread = None
+        runtime._settlement_start_attempted = False
         runtime._persist_pending_settlements = Mock()
         runtime._drain_observation_workers = Mock(return_value=False)
         runtime.recover_sandboxes = Mock(return_value=[])
@@ -143,6 +166,8 @@ class NativeSupervisorRetentionTests(unittest.TestCase):
 
     def test_raised_revocation_attempts_other_handles_and_repeated_close_retries(self):
         runtime = InProcessRuntime.__new__(InProcessRuntime)
+        self.inert_runtime_state(runtime)
+        runtime.kernel = SimpleNamespace(_budget_samples_pending=lambda: False)
         runtime._lifecycle_lock = threading.RLock()
         runtime._lifecycle_condition = threading.Condition()
         runtime._thread_lock = threading.RLock()
@@ -164,6 +189,7 @@ class NativeSupervisorRetentionTests(unittest.TestCase):
         runtime._child_thread_executor = None
         runtime._thread_contexts = {}
         runtime._stall_supervisor = runtime._child_service = runtime._settlement_thread = None
+        runtime._settlement_start_attempted = False
         runtime._persist_pending_settlements = Mock()
         runtime._drain_observation_workers = Mock(return_value=False)
         runtime.recover_sandboxes = Mock(return_value=[])
@@ -194,6 +220,7 @@ class NativeSupervisorRetentionTests(unittest.TestCase):
 
     def test_claimed_invocation_failure_carries_identity_and_original_cause(self):
         runtime = InProcessRuntime.__new__(InProcessRuntime)
+        self.inert_runtime_state(runtime)
         runtime._assert_registry_current = Mock()
         runtime.isolation_mode = "process"
         runtime._lifecycle_lock = threading.RLock()

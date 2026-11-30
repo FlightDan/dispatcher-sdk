@@ -47,7 +47,7 @@ from .event import Event
 from .kernel import Kernel
 from .outbox_status import ResultOutboxStatusV2
 from .runtime import Handler, InProcessRuntime, Runtime, registry_revision
-from ._registry import handler_revision
+from ._registry import handler_isolation, handler_revision, sdk_handler
 from .sqlite import ExecutionKernel, SQLiteKernel
 from .host import RuntimeHost, RuntimeHostError, RuntimeHostHealth, StopPhase, StopReport
 from .scripts import ScriptSpec, script_handler, script_handlers
@@ -126,4 +126,6 @@ __all__ = [
     "reduce_state",
     "registry_revision",
     "handler_revision",
+    "sdk_handler",
+    "handler_isolation",
 ]

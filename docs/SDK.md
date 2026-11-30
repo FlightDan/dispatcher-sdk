@@ -56,7 +56,8 @@ adds the pinned OpenSandbox SDK and requires a separately deployed service.
 - [Cancellation evidence](CANCELLATION_EVIDENCE.md): optional journal configuration, cleanup evidence, backup and compatibility.
 - [Task submission](TASK_SUBMISSION.md): `submit_task()` atomically records task, watch and dispatch intent; `Runtime.command()` binds one handler.
 - [Managed application API](MANAGED_APPLICATION.md): unified lifecycle, task submission and durable result consumption.
-- [Storage and upgrades](STORAGE_AND_UPGRADES.md): explicit copy upgrades to Orchestrator schema 6 and Kernel schema 12, FULL/NORMAL profiles, preflight, backup, paged reads and `continue_run()`.
+- [Agent control](AGENT_CONTROL.md): experimental declarative `AgentApp`, `ApplicationSpec`, tasks, services, dependencies, groups, rework, goal validation, hybrid mounting and supervision.
+- [Storage and upgrades](STORAGE_AND_UPGRADES.md): explicit copy upgrades to Orchestrator schema 6 and Kernel schema 19, FULL/NORMAL/TIERED profiles, preflight, backup, paged reads and `continue_run()`.
 - [Local restore activation](LOCAL_RECOVERY.md): authenticated stopped-source handoff and recovery boundaries.
 - [SQLite operations](SQLITE_OPERATIONS.md): backlog diagnostics and multiprocess capacity measurements.
 - [Run storage validation](RUN_STORAGE_VALIDATION.md): incremental historical storage measurements; full snapshot calls still scale with segment size.
@@ -68,7 +69,7 @@ Version 0.7 does not automatically migrate old Orchestrator databases. Preserve
 a backup and follow [storage and upgrades](STORAGE_AND_UPGRADES.md) for either an
 explicit copy upgrade or a clean-store handoff. Do not open a legacy store as a
 current writer.
-Execution command/result contracts remain V2. Current storage uses Kernel schema 12,
+Execution command/result contracts remain V2. Current storage uses Kernel schema 19,
 Orchestrator schema 6 and inbox schema 1. Schema versions are independent of the
 package version; ordinary opening never upgrades older stores.
 

@@ -422,6 +422,7 @@ class _Watchdog:
         self.handle, self.deadline = handle, deadline
         self.envelope, self.now = envelope, now
         self.guarded = guarded
+        self._published_envelope = envelope
         self._elapsed_clock = time.monotonic
         if guarded and envelope is not None:
             anchor = envelope.checkpoint
@@ -462,10 +463,12 @@ class _Watchdog:
     def retain_capture(self, envelope: BudgetEnvelope) -> None:
         """Merge a guarded driver sample without putting storage in the timer."""
         with self.lock:
-            if self.envelope is None:
-                self.envelope = envelope
+            previous = self._published_envelope if self.guarded else self.envelope
+            if previous is None:
+                self._published_envelope = envelope
             else:
-                self.envelope = _merge_budget_floor(self.envelope, envelope)
+                self._published_envelope = _merge_budget_floor(previous, envelope)
+            self.envelope = self._published_envelope
             self._retain_sample_locked()
             self.deadline = min(self.deadline, self._bound_locked(math.inf, hard=self.cleanup))
             self.inherited_work_deadline = min(self.inherited_work_deadline,
@@ -483,7 +486,7 @@ class _Watchdog:
     def snapshot(self) -> BudgetEnvelope | None:
         """Return already observed authority without sampling a fresh wall clock."""
         with self.lock:
-            return self.envelope
+            return self._published_envelope if self.guarded else self.envelope
 
     def hard_deadline_bound(self, deadline: float) -> float:
         with self.lock:
@@ -498,6 +501,13 @@ class _Watchdog:
                 self.changed.set()
                 return self.deadline
             if envelope is not None:
+                published = self._published_envelope
+                if published is not None:
+                    published_entry = BudgetEnvelope((*published.constraints, *envelope.constraints),
+                                                     envelope.checkpoint, envelope.started_at)
+                    self._published_envelope = _merge_budget_floor(published_entry, published)
+                else:
+                    self._published_envelope = envelope
                 if self.envelope is not None:
                     envelope = BudgetEnvelope((*self.envelope.constraints, *envelope.constraints),
                                               envelope.checkpoint, envelope.started_at)
@@ -708,14 +718,18 @@ def _worker_main(directory: str) -> None:
         while not (root / "go").exists():
             time.sleep(_POLL_SECONDS)
         stage = "handler_entry"
+        completion_work_deadline = None
         def announce_entry(entered: HandlerContext) -> None:
-            nonlocal entry_announced, stage
-            _atomic_write(root / "entered.json", json.dumps(_confirmed_entry_packet(entered, now)))
+            nonlocal entry_announced, stage, completion_work_deadline
+            packet = _confirmed_entry_packet(entered, now)
+            _atomic_write(root / "entered.json", json.dumps(packet))
+            completion_work_deadline = packet.get("deadline_monotonic")
             entry_announced = True
             stage = "handler_execution"
 
         outcome = invoke_handler(handler, command, context, on_entered=announce_entry)
-        _capture_completion_time(outcome, context)
+        _capture_completion_time(outcome, context, serialized=True,
+                                 work_deadline=completion_work_deadline)
         encoded = _serialize_handler_outcome(outcome, effects)
         stage = "worker_finalization"
         if entry_announced:
@@ -805,8 +819,16 @@ def invoke_windows_handler(
 
     def publish(outcome, envelope, entry=None):
         published, checkpoint = _finish_budget_capture(capture_budget, envelope)
-        if checkpoint.get("token") is not None:
+        if checkpoint.get("state") == "unknown" or checkpoint.get("token") is not None:
             outcome = {**outcome, "budget_checkpoint": checkpoint}
+        if (
+            lease is None
+            and budget_envelope is None
+            and published is None
+            and entry is None
+            and not isinstance(outcome.get("budget_envelope"), dict)
+        ):
+            return outcome
         return _budget_outcome(outcome, published, entry)
     try:
         start_deadline = tracker.bound(time.monotonic() + start_timeout)
@@ -833,7 +855,8 @@ def invoke_windows_handler(
         request = {"db_path": os.path.abspath(db_path), "durability": profile,
                    "sys_path": list(sys.path), "main_path": main_path, "main_module": main_module,
                    "authority_required": authority_verifier is not None or worker_credential is not None,
-                   "invocation": pickle.dumps((handler, command, lease, now, budget_envelope, service_spec), protocol=4)}
+                   "invocation": pickle.dumps((handler, command, lease, now, budget_envelope,
+                       {**(service_spec or {}), '_entry_startup_deadline': start_deadline}), protocol=4)}
         (root / "request.pickle").write_bytes(pickle.dumps(request, protocol=4))
         # sys.path may be configured by an embedder/test runner without PYTHONPATH.
         bootstrap = "import sys; sys.path[:]=%r; " % list(sys.path) + _BOOTSTRAP

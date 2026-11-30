@@ -86,9 +86,11 @@ def inspect_legacy_execution_page(
             orch_observed_at = time.time()
             kernel_version = _checked(kernel.execute(f"SELECT {_bounded_projection('schema_version')} FROM kernel_schema_meta WHERE component='execution_kernel'").fetchone())
             kernel_observed_at = time.time()
-            if orch_version is None or orch_version[0] not in (4, 5):
+            from ..execution_kernel._sqlite_schema import KERNEL_STORAGE_SCHEMA_VERSION
+            from .store import ORCHESTRATOR_SCHEMA_VERSION
+            if orch_version is None or orch_version[0] not in range(4, ORCHESTRATOR_SCHEMA_VERSION + 1):
                 raise ValueError("unsupported Orchestrator schema marker")
-            if kernel_version is None or kernel_version[0] not in (5, 6, 7, 8):
+            if kernel_version is None or kernel_version[0] not in range(5, KERNEL_STORAGE_SCHEMA_VERSION + 1):
                 raise ValueError("unsupported Kernel schema marker")
             # Keyset cursors require a unique ordering key. A schema marker
             # alone does not establish that the required index exists.

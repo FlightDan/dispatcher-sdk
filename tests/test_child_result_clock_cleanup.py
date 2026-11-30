@@ -201,10 +201,14 @@ class ChildResultClockCleanupTests(unittest.TestCase):
         captured = budget.recheckpoint(sample=sample_clock(wall_time=self.wall[0]))
         owner._captured(token, captured)
         try:
-            with patch.object(owner, 'finish_pending', side_effect=AssertionError('unrelated owner visited')) as finish:
-                delivered = self.await_expired(row, window, original)
+            with patch.object(owner, 'finish_pending', side_effect=AssertionError('unrelated owner visited')) as finish, \
+                    patch.object(factual, '_read_child_snapshot', wraps=factual._read_child_snapshot) as read:
+                with self.assertRaises(type(original)) as caught:
+                    self.await_expired(row, window, original)
+                self.assertIs(caught.exception, original)
+                self.assertIsInstance(caught.exception.__cause__, BudgetClockUnknownError)
                 finish.assert_not_called()
-            self.assertEqual(delivered, result.to_dict())
+                read.assert_not_called()
             self.assertTrue(self.kernel._budget_sample_status('unrelated'))
             self.assertEqual(owner._pending, (token, captured))
         finally:

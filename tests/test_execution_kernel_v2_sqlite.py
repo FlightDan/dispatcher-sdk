@@ -8,6 +8,9 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
+
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_STORAGE_SCHEMA_VERSION
 
 from dispatcher_sdk.execution_kernel import (
     CASConflictError,
@@ -740,18 +743,51 @@ class SQLiteKernelTests(unittest.TestCase):
 
 
 class SharedSQLiteIsolationTests(unittest.TestCase):
+    def test_failed_first_install_rolls_back_all_schema_objects(self) -> None:
+        from dispatcher_sdk.execution_kernel import _sqlite_schema
+
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+            connection.row_factory = sqlite3.Row
+            invalid_schema = _sqlite_schema.SCHEMA_SQL.replace(
+                "COMMIT;", "CREATE TABLE kernel_invalid (;\nCOMMIT;", 1)
+            with patch.object(_sqlite_schema, "SCHEMA_SQL", invalid_schema):
+                with self.assertRaises(sqlite3.OperationalError):
+                    _sqlite_schema.initialize_schema(connection)
+            self.assertFalse(connection.in_transaction)
+            self.assertEqual(connection.execute("SELECT name FROM sqlite_master").fetchall(), [])
+            _sqlite_schema.initialize_schema(connection)
+            _sqlite_schema.validate_schema(connection, _sqlite_schema.KERNEL_TABLES)
+
+    def test_first_install_recheck_rejects_partial_schema_without_repair(self) -> None:
+        from dispatcher_sdk.execution_kernel import _sqlite_schema
+
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+            connection.execute("CREATE TABLE kernel_executions (id TEXT)")
+            before = connection.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+            with self.assertRaises(StorageIsolationError):
+                _sqlite_schema.initialize_schema(connection)
+            self.assertFalse(connection.in_transaction)
+            self.assertEqual(
+                connection.execute("SELECT type, name, sql FROM sqlite_master").fetchall(), before)
+
     def test_concurrent_first_open_installs_one_valid_schema(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "first-open.sqlite3"
             barrier = threading.Barrier(2)
+            from dispatcher_sdk.execution_kernel import _sqlite_base
+            original_names = _sqlite_base.existing_table_names
+
+            def observe_empty(connection):
+                names = original_names(connection)
+                barrier.wait(timeout=5)
+                return names
 
             def open_kernel(_):
-                barrier.wait()
                 kernel = SQLiteKernel(path)
                 kernel.close()
                 return True
 
-            with ThreadPoolExecutor(max_workers=2) as executor:
+            with patch.object(_sqlite_base, "existing_table_names", observe_empty), ThreadPoolExecutor(max_workers=2) as executor:
                 self.assertEqual(list(executor.map(open_kernel, range(2))), [True, True])
             reopened = SQLiteKernel(path)
             reopened.close()
@@ -792,7 +828,7 @@ class SharedSQLiteIsolationTests(unittest.TestCase):
                     ).fetchall()
                 finally:
                     check.close()
-                self.assertEqual(meta, [("execution_kernel", 12, "integer")])
+                self.assertEqual(meta, [("execution_kernel", KERNEL_STORAGE_SCHEMA_VERSION, "integer")])
             finally:
                 kernel.close()
 

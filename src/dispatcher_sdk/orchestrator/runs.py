@@ -19,9 +19,7 @@ class RunHistoryMixin:
         """Read one task and its latest attempt without loading the whole Run."""
         identifier(run_id, "run_id")
         identifier(task_id, "task_id")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             self._assert_not_disposed(connection, run_id)
             row = connection.execute(
                 "SELECT value FROM sdk_run_items WHERE run_id=? AND section='task' AND item_key=?",
@@ -36,28 +34,22 @@ class RunHistoryMixin:
             attempt = connection.execute(
                 "SELECT value FROM sdk_run_items WHERE run_id=? AND section='attempt' AND item_key=?",
                 (run_id, canonical([task_id, latest[0]]))).fetchone()
+            latest_attempt = json.loads(attempt[0])
+            latest_attempt.setdefault("generation", 0)
             return {**json.loads(row[0]), "attempt_count": latest[0] + 1,
-                    "latest_attempt": json.loads(attempt[0])}
-        finally:
-            connection.rollback()
-            connection.close()
+                    "latest_attempt": latest_attempt}
 
     def get_run_at(self, run_id: str, revision: int) -> dict:
         """Reconstruct an immutable historical Run; cost follows returned history."""
         identifier(run_id, "run_id")
         integer(revision, "revision")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             return self._load_at(connection, run_id, revision)
-        finally:
-            connection.close()
 
     def get_run_summary(self, run_id: str) -> dict:
         """Read metadata/counts without deserializing task history or payloads."""
         identifier(run_id, "run_id")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             self._assert_not_disposed(connection, run_id)
             row = connection.execute("SELECT run_id,revision,state FROM sdk_runs WHERE run_id=?",
                                      (run_id,)).fetchone()
@@ -83,21 +75,15 @@ class RunHistoryMixin:
                     "task_count": count,
                     "previous_run_id": previous[0] if previous else None,
                     "next_run_id": following[0] if following else None}
-        finally:
-            connection.rollback()
-            connection.close()
 
     def list_runs(self, *, after_run_id: str = "", limit: int = 100) -> tuple[dict, ...]:
         _page(limit)
         if type(after_run_id) is not str:
             raise OrchestrationError("after_run_id must be a string")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             return tuple(dict(row) for row in connection.execute(
                 "SELECT run_id,revision,state FROM sdk_runs WHERE run_id>? ORDER BY run_id LIMIT ?",
                 (after_run_id, limit)))
-        finally:
-            connection.close()
 
     def list_tasks(self, run_id: str, *, after_task_id: str = "", limit: int = 100) -> tuple[dict, ...]:
         """Page task metadata and latest attempt; use list_attempts for full history."""
@@ -105,30 +91,38 @@ class RunHistoryMixin:
         _page(limit)
         if type(after_task_id) is not str:
             raise OrchestrationError("after_task_id must be a string")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             self._require_run(connection, run_id)
             rows = connection.execute(
-                "SELECT item_key,value FROM sdk_run_items WHERE run_id=? AND section='task' "
-                "AND item_key>? ORDER BY item_key LIMIT ?", (run_id, after_task_id, limit)).fetchall()
+                "SELECT t.item_key, t.value, latest.max_attempt, a.value AS attempt_value "
+                "FROM sdk_run_items t "
+                "LEFT JOIN ("
+                "    SELECT task_id, MAX(attempt) AS max_attempt "
+                "    FROM sdk_executions WHERE run_id=? GROUP BY task_id"
+                ") latest ON latest.task_id = t.item_key "
+                "LEFT JOIN sdk_run_items a ON a.run_id = t.run_id AND a.section = 'attempt' "
+                "    AND a.item_key = json_array(t.item_key, latest.max_attempt) "
+                "WHERE t.run_id=? AND t.section='task' AND t.item_key>? "
+                "ORDER BY t.item_key LIMIT ?",
+                (run_id, run_id, after_task_id, limit),
+            ).fetchall()
             values = []
             for row in rows:
-                task = json.loads(row["value"])
-                latest = connection.execute(
-                    "SELECT attempt FROM sdk_executions WHERE run_id=? AND task_id=? "
-                    "ORDER BY attempt DESC LIMIT 1", (run_id, row["item_key"])).fetchone()
-                if latest is None:
+                if row["max_attempt"] is None:
                     raise OrchestrationError("stored task has no attempt")
-                attempt = connection.execute(
-                    "SELECT value FROM sdk_run_items WHERE run_id=? AND section='attempt' AND item_key=?",
-                    (run_id, canonical([row["item_key"], latest[0]]))).fetchone()
-                values.append({**task, "attempt_count": latest[0] + 1,
-                               "latest_attempt": json.loads(attempt[0])})
+                task = json.loads(row["value"])
+                attempt_raw = row["attempt_value"]
+                if attempt_raw is None:
+                    fallback = connection.execute(
+                        "SELECT value FROM sdk_run_items WHERE run_id=? AND section='attempt' AND item_key=?",
+                        (run_id, canonical([row["item_key"], row["max_attempt"]])),
+                    ).fetchone()
+                    attempt_raw = fallback[0]
+                latest_attempt = json.loads(attempt_raw)
+                latest_attempt.setdefault("generation", 0)
+                values.append({**task, "attempt_count": row["max_attempt"] + 1,
+                               "latest_attempt": latest_attempt})
             return tuple(values)
-        finally:
-            connection.rollback()
-            connection.close()
 
     def list_attempts(self, run_id: str, task_id: str, *, after_attempt: int = -1,
                       limit: int = 100) -> tuple[dict, ...]:
@@ -137,9 +131,7 @@ class RunHistoryMixin:
         _page(limit)
         if type(after_attempt) is not int or after_attempt < -1:
             raise OrchestrationError("after_attempt must be an integer >= -1")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             self._require_run(connection, run_id)
             if not connection.execute(
                 "SELECT 1 FROM sdk_run_items WHERE run_id=? AND section='task' AND item_key=?",
@@ -153,11 +145,10 @@ class RunHistoryMixin:
                 row = connection.execute(
                     "SELECT value FROM sdk_run_items WHERE run_id=? AND section='attempt' AND item_key=?",
                     (run_id, canonical([task_id, index[0]]))).fetchone()
-                values.append({"attempt": index[0], **json.loads(row[0])})
+                parsed = json.loads(row[0])
+                parsed.setdefault("generation", 0)
+                values.append({"attempt": index[0], **parsed})
             return tuple(values)
-        finally:
-            connection.rollback()
-            connection.close()
 
     def continue_run(self, run_id: str, next_run_id: str, *, command_id: str,
                      expected_revision: int, input=None,

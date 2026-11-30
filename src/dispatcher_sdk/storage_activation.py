@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 import uuid
 
+from .durability import _sync_directory
 from .execution_kernel._registry import Handler
 from .maintenance import (
     Lease,
@@ -168,7 +169,7 @@ def _write_new(path: Path, payload: bytes) -> None:
         os.close(descriptor)
         descriptor = None
         os.link(temporary, path, follow_symlinks=False)
-        _sync_directory(path.parent)
+        _sync_directory(path.parent, close_on_exec=True)
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -183,22 +184,12 @@ def _replace(path: Path, payload: bytes) -> None:
     _write_new(temporary, payload)
     try:
         os.replace(temporary, path)
-        _sync_directory(path.parent)
+        _sync_directory(path.parent, close_on_exec=True)
     finally:
         try:
             temporary.unlink()
         except FileNotFoundError:
             pass
-
-
-def _sync_directory(path: Path) -> None:
-    if os.name != "posix":
-        return
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _manifest_digest(snapshot: VerifiedSnapshot) -> str:
@@ -411,7 +402,7 @@ def _initialize_directory(destination: Path, pending: dict[str, Any]) -> None:
     if not os.path.lexists(marker):
         _write_new(marker, b"Dispatcher SDK activation in progress; writers are disabled.\n")
     _write_new(destination / _PENDING, _canonical(pending) + b"\n")
-    _sync_directory(destination)
+    _sync_directory(destination, close_on_exec=True)
 
 
 def _open_or_create_destination(
@@ -505,7 +496,7 @@ def _copy_component(source: Path, destination: Path, expected: Mapping[str, Any]
         if size != expected["size"] or not hmac.compare_digest(digest, expected["sha256"]):
             raise ActivationConflictError("restored component changed during activation copy")
         os.link(temporary, destination, follow_symlinks=False)
-        _sync_directory(destination.parent)
+        _sync_directory(destination.parent, close_on_exec=True)
     finally:
         try:
             temporary.unlink()
@@ -610,7 +601,7 @@ def activate_restored_snapshot(
                         gate.unlink()
                     except FileNotFoundError:
                         pass
-                _sync_directory(target)
+                _sync_directory(target, close_on_exec=True)
             elif _reservation(target, pending, key)["state"] != "activated":
                 raise ActivationConflictError("successor write gate was removed before durable activation commit")
             return ActivationResult(
@@ -655,7 +646,7 @@ def activate_restored_snapshot(
         except FileNotFoundError:
             pass
         (target / _READ_ONLY_MARKER).unlink()
-        _sync_directory(target)
+        _sync_directory(target, close_on_exec=True)
         return ActivationResult(
             target,
             target / _RECEIPT,

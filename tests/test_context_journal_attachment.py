@@ -118,6 +118,21 @@ class ContextJournalAttachmentTests(unittest.TestCase):
                 finally:
                     blocker.rollback()
             driver.join(5)
+            self.evidence.update(driver_alive=driver.is_alive(), errors=errors,
+                                 outcomes=[item.to_dict() for item in outcomes],
+                                 child_calls=list(_Witness.calls),
+                                 diagnostic_errors=dict(runtime._diagnostic_errors))
+            if outcomes and outcomes[0].state != 'succeeded':
+                for name, read in (
+                    ('parent_after_driver', lambda: runtime.kernel.get('parent').to_dict()),
+                    ('settlement_after_driver', lambda: runtime._settlement_journal.inspect(
+                        'parent', timeout_seconds=.1)),
+                    ('observation_after_driver', lambda: runtime.observe('parent', timeout=.2)),
+                ):
+                    try:
+                        self.evidence[name] = read()
+                    except Exception as error:
+                        self.evidence[name] = {'state': 'unavailable', 'error': type(error).__name__}
             self.assertFalse(driver.is_alive(), errors)
             self.assertEqual(errors, [])
             self.assertEqual(len(outcomes), 1)

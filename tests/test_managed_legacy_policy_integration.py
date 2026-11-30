@@ -217,6 +217,9 @@ def _activate_with_runtime(orchestrator_path, kernel_path, manifest, results):
             if obligations[0]["resolution"] != {"source": "sdk_confirmed_supervisor_cleanup",
                     "result_id": completed.result.result_id, "status": "succeeded"}:
                 raise AssertionError("Runtime result and resolution differ: " + repr(obligations))
+            # Return delivery can precede the diagnostic writer. Normal close
+            # drains those receipts and must fail if their durability is unknown.
+            runtime.close()
             records = runtime._settlement_journal.scan_supervisor_cleanup(timeout_seconds=1)["registrations"]
             entry = next(item for item in records if item["identity"] == {"execution_id": command.execution_id,
                 "attempt": value["attempt"], "fence": value["fence"]})

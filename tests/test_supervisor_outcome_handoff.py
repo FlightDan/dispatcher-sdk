@@ -19,6 +19,20 @@ IDENTITY = {'execution_id': 'execution', 'attempt': 2, 'fence': 3}
 RAW = '{"status":"failure","message":"worker result"}'
 
 
+def completed_worker_packet(**payload):
+    """Build the entry and original completion facts used by this IPC fixture."""
+    from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope, sample_clock
+
+    sample = sample_clock()
+    entry = BudgetEnvelope((), sample, sample.wall_at).enter_handler(5, origin_id='execution', sample=sample)
+    finished = entry.recheckpoint()
+    view = finished.view(sample=finished.checkpoint)
+    raw = json.dumps({'kind': 'ok', **payload, 'budget_envelope': finished.to_dict(),
+                      'completed_at': view.observed_at, 'completion_time_known': True,
+                      '_sdk_completion_budget_view': view.to_dict()})
+    return entry.to_dict(), raw
+
+
 def supervisor_crashes_before_delivery(sender, binding, clock_failure=False, cleanup_failure=False, lease=IDENTITY):
     from dispatcher_sdk.execution_kernel import _process_runtime as process
     original_send = process._send_packet
@@ -250,7 +264,6 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires POSIX fork')
     def test_parent_accepts_on_time_entry_and_return_with_busy_journal(self):
         from dispatcher_sdk.execution_kernel import _process_runtime as process
-        from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope, sample_clock
         self.intent()
         ctx = multiprocessing.get_context('fork')
         phases = []
@@ -259,13 +272,13 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
             process._send_packet(channel, {'kind': 'worker_ready'})
             process._receive_packet(channel)
             start = time.monotonic()
-            envelope = BudgetEnvelope((), sample_clock(), time.time()).to_dict()
+            envelope, raw = completed_worker_packet()
             process._send_packet(channel, {'kind': 'worker_entered', 'budget_envelope': envelope,
                 'deadline_monotonic': start + .08, 'hard_deadline_monotonic': start + 1,
-                'started_at': time.time()})
-            process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': '{"kind":"ok"}',
+                'started_at': envelope['started_at']})
+            process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': raw,
                                            'completed_monotonic': time.monotonic()})
-            process._send_packet(channel, {'kind': 'worker_completed', 'outcome_json': '{"kind":"ok"}'})
+            process._send_packet(channel, {'kind': 'worker_completed', 'outcome_json': raw})
             return 0
 
         with contextlib.closing(sqlite3.connect(self.binding['path'], isolation_level=None)) as lock, lock:
@@ -338,7 +351,6 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires POSIX fork')
     def test_parent_retains_contained_result_when_journal_crosses_hard_deadline(self):
         from dispatcher_sdk.execution_kernel import _process_runtime as process
-        from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope, sample_clock
         self.intent()
         ctx = multiprocessing.get_context('fork')
         phases = []
@@ -356,13 +368,13 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
             process._receive_packet(channel)
             start = time.monotonic()
             entry_path.write_text(str(start))
-            envelope = BudgetEnvelope((), sample_clock(), time.time()).to_dict()
+            envelope, raw = completed_worker_packet()
             process._send_packet(channel, {'kind': 'worker_entered', 'budget_envelope': envelope,
                 'deadline_monotonic': start + .04, 'hard_deadline_monotonic': start + .09,
-                'started_at': time.time()})
-            process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': '{"kind":"ok"}',
+                'started_at': envelope['started_at']})
+            process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': raw,
                                            'completed_monotonic': time.monotonic()})
-            process._send_packet(channel, {'kind': 'worker_completed', 'outcome_json': '{"kind":"ok"}'})
+            process._send_packet(channel, {'kind': 'worker_completed', 'outcome_json': raw})
             return 0
 
         with contextlib.closing(sqlite3.connect(self.binding['path'], isolation_level=None)) as lock, lock:
@@ -475,23 +487,25 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires POSIX fork')
     def test_successful_final_handoff_does_not_report_stale_unknown(self):
         from dispatcher_sdk.execution_kernel import _process_runtime as process
-        from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope, sample_clock
         self.intent()
         ctx = multiprocessing.get_context('fork')
         phases = []
         lease = ExecutionLease('execution', 'lease', 'owner', 3, 2, 9999999999, 1)
 
+        original_packet = Path(self.tmp.name) / 'original-worker.json'
+
         def worker(db_path, handler, command, lease, now, channel, *args):
             process._send_packet(channel, {'kind': 'worker_ready'})
             process._receive_packet(channel)
             start = time.monotonic()
-            envelope = BudgetEnvelope((), sample_clock(), time.time()).to_dict()
+            envelope, raw = completed_worker_packet()
+            original_packet.write_text(raw)
             process._send_packet(channel, {'kind': 'worker_entered', 'budget_envelope': envelope,
                 'deadline_monotonic': start + .5, 'hard_deadline_monotonic': start + 2,
-                'started_at': time.time()})
-            process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': '{"kind":"ok"}',
+                'started_at': envelope['started_at']})
+            process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': raw,
                                            'completed_monotonic': time.monotonic()})
-            process._send_packet(channel, {'kind': 'worker_completed', 'outcome_json': '{"kind":"ok"}'})
+            process._send_packet(channel, {'kind': 'worker_completed', 'outcome_json': raw})
             return 0
 
         with patch.object(process.multiprocessing, 'get_context', return_value=ctx), \
@@ -505,7 +519,7 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
         observed = [note for note in self.journal.inspect_notes('execution', timeout_seconds=1)['notes']
                     if note['phase'] == 'supervisor_outcome_observed']
         self.assertEqual(len(observed), 1)
-        self.assertEqual(observed[0]['evidence']['outcome_json'], '{"kind":"ok"}')
+        self.assertEqual(observed[0]['evidence']['outcome_json'], original_packet.read_text())
         notes = self.journal.inspect_notes('execution', timeout_seconds=1)['notes']
         disposition = next(note for note in notes if note['phase'] == 'supervisor_disposition_observed')
         self.assertEqual(disposition['identity'], IDENTITY)
@@ -520,20 +534,21 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires POSIX fork')
     def test_raw_worker_packet_is_unchanged_when_supervisor_adds_cleanup_diagnostics(self):
         from dispatcher_sdk.execution_kernel import _process_runtime as process
-        from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope, sample_clock
         self.intent()
         ctx = multiprocessing.get_context('fork')
         lease = ExecutionLease('execution', 'lease', 'owner', 3, 2, 9999999999, 1)
-        raw = '{"kind":"ok","value":7}'
+
+        original_packet = Path(self.tmp.name) / 'original-worker.json'
 
         def worker(db_path, handler, command, lease, now, channel, *args):
             process._send_packet(channel, {'kind': 'worker_ready'})
             process._receive_packet(channel)
             start = time.monotonic()
-            envelope = BudgetEnvelope((), sample_clock(), time.time()).to_dict()
+            envelope, raw = completed_worker_packet(value=7)
+            original_packet.write_text(raw)
             process._send_packet(channel, {'kind': 'worker_entered', 'budget_envelope': envelope,
                 'deadline_monotonic': start + .5, 'hard_deadline_monotonic': start + 2,
-                'started_at': time.time()})
+                'started_at': envelope['started_at']})
             process._send_packet(channel, {'kind': 'worker_returned', 'outcome_json': raw,
                                            'completed_monotonic': time.monotonic()})
             time.sleep(1)
@@ -549,7 +564,7 @@ class SupervisorOutcomeHandoffTests(unittest.TestCase):
         notes = self.journal.inspect_notes('execution', timeout_seconds=1)['notes']
         observed = next(note for note in notes if note['phase'] == 'supervisor_outcome_observed')
         disposition = next(note for note in notes if note['phase'] == 'supervisor_disposition_observed')
-        self.assertEqual(observed['evidence']['outcome_json'], raw)
+        self.assertEqual(observed['evidence']['outcome_json'], original_packet.read_text())
         amended = json.loads(disposition['evidence']['supervisor_final_outcome_json'])
         self.assertEqual(amended['telemetry_flush']['state'], 'unknown')
         self.assertEqual(disposition['evidence']['worker_return'], 'timely')

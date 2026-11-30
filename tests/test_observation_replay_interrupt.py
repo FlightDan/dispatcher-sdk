@@ -2,6 +2,7 @@
 import contextlib
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -74,8 +75,13 @@ class ObservationReplayInterruptTests(unittest.TestCase):
                 return super().close()
         SlowClose.journal_timeout = self.journal.options.write_timeout
         original_connect = sqlite3.connect
-        proxy = SimpleNamespace(**{**vars(sqlite3), 'connect': lambda *args, **kwargs:
-                                    original_connect(*args, factory=SlowClose, **kwargs)})
+        owner = threading.current_thread()
+        target = self.journal.path.as_uri() + '?mode=rw'
+        def connect(path, *args, **kwargs):
+            if threading.current_thread() is owner and str(path) == target:
+                return original_connect(path, *args, factory=SlowClose, **kwargs)
+            return original_connect(path, *args, **kwargs)
+        proxy = SimpleNamespace(**{**vars(sqlite3), 'connect': connect})
         with patch.object(journal_module, 'sqlite3', proxy):
             with self.assertRaises(_ObservationWriteBudgetExceeded) as caught:
                 self.write()

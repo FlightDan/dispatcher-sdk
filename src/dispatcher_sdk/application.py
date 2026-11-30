@@ -18,7 +18,13 @@ from .durability import Durability
 from .execution_kernel import RetryPolicy
 from .observability import ManagedStallOptions, ObservationOptions, StallPolicy
 from .orchestrator import NotificationInbox, Orchestrator, OrchestratorHost
-from .orchestrator.contracts import CommandConflict, canonical, digest, identifier
+from .orchestrator.contracts import (
+    MAX_APPLICATION_STATE_BYTES,
+    CommandConflict,
+    canonical,
+    digest,
+    identifier,
+)
 from .storage import inspect_storage
 from ._inspection import InspectionBudget, InspectionBudgetExceeded
 from .observability.journal import _json_size
@@ -214,7 +220,12 @@ class Task:
         A timeout only ends this wait; it does not cancel execution.
         """
         deadline = time.monotonic() + _seconds(timeout, "timeout")
+        cond = getattr(self.dispatcher, "_task_wakeup", None)
         while True:
+            seq = None
+            if cond is not None:
+                with cond:
+                    seq = getattr(self.dispatcher, "_task_seq", 0)
             snapshot = self.snapshot
             if snapshot["state"] == "recovery_required":
                 raise RecoveryRequiredError(self.request_id, snapshot)
@@ -223,7 +234,12 @@ class Task:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"task {self.request_id!r} has not completed")
-            time.sleep(min(0.02, remaining))
+            if cond is not None:
+                with cond:
+                    if getattr(self.dispatcher, "_task_seq", 0) == seq:
+                        cond.wait(min(0.05, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
 
 
 class Dispatcher:
@@ -247,9 +263,17 @@ class Dispatcher:
         preflight_timeout: float = 30,
         observation_options: ObservationOptions | None = None,
         child_capacity: int = 1, max_child_depth: int = 1,
+        retention_policy: Any = None,
+        idle_prune_min_age_seconds: float | None = 5.0,
+        max_application_state_bytes: int | None = MAX_APPLICATION_STATE_BYTES,
     ) -> None:
         if str(path) == ":memory:":
             raise ValueError("Dispatcher requires a durable SQLite file")
+        if retention_policy is not None:
+            from .retention import RetentionPolicy
+
+            if type(retention_policy) is not RetentionPolicy:
+                raise TypeError("retention_policy must be a RetentionPolicy or None")
         if on_result is not None and not callable(on_result):
             raise TypeError("on_result must be callable or None")
         if on_result is not None and inspect.iscoroutinefunction(on_result):
@@ -279,6 +303,9 @@ class Dispatcher:
                 or self.preflight["checks"]["bindings"] not in {"checked", "not_applicable"}):
             raise DeploymentMismatchError(self.preflight)
         self._lock = threading.RLock()
+        self._task_wakeup = threading.Condition()
+        self._task_seq = 0
+        self._last_task_orch_seq = None
         self._consumption_condition = threading.Condition(self._lock)
         self._active_consumers = 0
         self._close_lock = threading.Lock()
@@ -295,14 +322,20 @@ class Dispatcher:
         self._last_callback_error: str | None = None
         self._delivery_errors = 0
         self._last_delivery_error: dict[str, str] | None = None
+        self._mounted_agents: list[Any] = []
         self.orchestrator = Orchestrator.open_sqlite(
             self.path, handlers, isolation_mode=isolation_mode, durability=durability,
-            observation_options=observation_options, child_capacity=child_capacity, max_child_depth=max_child_depth)
+            observation_options=observation_options, child_capacity=child_capacity, max_child_depth=max_child_depth,
+            retention_policy=retention_policy, max_application_state_bytes=max_application_state_bytes)
         self.runtime = self.orchestrator.runtime
         try:
             self.inbox = NotificationInbox(self.path, durability=durability)
             self.host = OrchestratorHost(
-                self.orchestrator, self._accept, worker_count=worker_count)
+                self.orchestrator, self._accept, worker_count=worker_count, inbox=self.inbox,
+                idle_prune_min_age_seconds=idle_prune_min_age_seconds)
+            add_hook = getattr(getattr(self.host, "runtime_host", None), "add_progress_hook", None)
+            if callable(add_hook):
+                add_hook(self._task_wakeup_hook)
             self.runtime.set_stall_notification_bridge(self.orchestrator.enqueue_stall_notification)
             if stall_handler is not None:
                 self.subscribe_stalls(handler=stall_handler, options=stall_options)
@@ -314,12 +347,54 @@ class Dispatcher:
         if self._state not in {"open", "running"}:
             raise RuntimeError(f"Dispatcher is {self._state}")
 
+    def mount_agents(
+        self,
+        spec: Any,
+        *,
+        state_dir: str | Path | None = None,
+        adapter: Any = None,
+        base_dir: str | Path | None = None,
+        validators: Any = None,
+        shared_roots: Any = None,
+        workspace_roots: Any = None,
+        workspace_registry: Any = None,
+    ):
+        """Mount declarative Agent workflows onto this Dispatcher's single Runtime/Orchestrator."""
+        from .agents.mount import MountedAgents
+
+        with self._lock:
+            self._ensure_open()
+            mounted = MountedAgents(
+                spec,
+                orchestrator=self.orchestrator,
+                runtime_host=self.host.runtime_host,
+                state_dir=state_dir,
+                adapter=adapter,
+                base_dir=base_dir,
+                validators=validators,
+                shared_roots=shared_roots,
+                workspace_roots=workspace_roots,
+                workspace_registry=workspace_registry,
+                on_close=self._unmount_agents,
+            )
+            self._mounted_agents.append(mounted)
+            if self._state == "running":
+                mounted.start()
+            return mounted
+
+    def _unmount_agents(self, mounted: Any) -> None:
+        with self._lock:
+            while mounted in self._mounted_agents:
+                self._mounted_agents.remove(mounted)
+
     def start(self) -> Dispatcher:
         with self._lock:
             self._ensure_open()
             if self._state == "running":
                 return self
             self.host.start()
+            for mounted in tuple(self._mounted_agents):
+                mounted.start()
             self._state = "running"
             try:
                 self._start_stall_consumer()
@@ -332,6 +407,7 @@ class Dispatcher:
                 self._state = "stopping"
                 self._stop.set()
                 self.host.stop(timeout=self.shutdown_timeout)
+                self._notify_task_wakeup()
                 raise
             return self
 
@@ -409,9 +485,25 @@ class Dispatcher:
                 raise ValueError("Run does not belong to Dispatcher")
             return dict(run["tasks"][_TASK]["attempts"][-1])
 
+    def _notify_task_wakeup(self) -> None:
+        cond = getattr(self, "_task_wakeup", None)
+        if cond is not None:
+            with cond:
+                self._task_seq = getattr(self, "_task_seq", 0) + 1
+                cond.notify_all()
+
+    def _task_wakeup_hook(self) -> bool:
+        orch_seq = getattr(self.orchestrator, "_orch_tx_seq", None)
+        if orch_seq is None or orch_seq != self._last_task_orch_seq:
+            self._last_task_orch_seq = orch_seq
+            self._notify_task_wakeup()
+        return False
+
     def _accept(self, notification: dict[str, Any]) -> None:
         source = _STALL_SOURCE if notification.get("kind") == "stalled" else _SOURCE
         self.inbox.accept(source, notification, max_attempts=notification.get("max_deliveries", 5))
+        if source == _SOURCE:
+            self._notify_task_wakeup()
 
     def subscribe_stalls(self, callback: Callable[[dict[str, Any]], Any] | None = None, *,
                          handler: Callable[..., Any] | None = None,
@@ -740,6 +832,7 @@ class Dispatcher:
                     return
                 self._state = "stopping"
                 self._stop.set()
+            self._notify_task_wakeup()
             if self._managed_stall_supervisor is not None:
                 try:
                     self._managed_stall_supervisor.close(timeout=max(0., deadline-time.monotonic()))
@@ -775,7 +868,11 @@ class Dispatcher:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Dispatcher shutdown deadline expired; retry close")
+            for mounted in tuple(self._mounted_agents):
+                mounted.app._closing.set()
             self.host.stop(timeout=remaining)
+            for mounted in tuple(self._mounted_agents):
+                mounted.close(timeout=max(1.0, deadline - time.monotonic()))
             self.orchestrator.close()
             self.inbox.close()
             with self._lock:

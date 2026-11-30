@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import HandlerExecutionError, Kernel, RetryPolicy
-from dispatcher_sdk.execution_kernel.errors import InvalidStateTransitionError
+from dispatcher_sdk.execution_kernel.errors import InvalidStateTransitionError, StorageIsolationError
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
 from dispatcher_sdk.execution_kernel import completion_clock as completion_clock_module
 from dispatcher_sdk.execution_kernel import settlement as settlement_module
@@ -56,12 +56,58 @@ class Clock:
         return self.value
 
 
+def release_test_gates(primary, *actions):
+    """Attempt every release and preserve the first interrupt and its cause."""
+    failures = [] if primary is None else [primary]
+    for action in actions:
+        try:
+            action()
+        except BaseException as error:
+            failures.append(error)
+    if len(failures) == (0 if primary is None else 1):
+        return  # An active primary exception continues through the caller's finally.
+    selected = next((error for error in failures if not isinstance(error, Exception)), failures[0])
+    BaseException.__setattr__(selected, '_test_gate_prior_context', selected.__context__)
+    BaseException.__setattr__(selected, '_test_gate_peer_errors',
+                              tuple(error for error in failures if error is not selected))
+    raise selected.with_traceback(selected.__traceback__)
+
+
+class GateCleanupTests(unittest.TestCase):
+    def test_interrupt_priority_and_existing_cause_survive_both_releases(self):
+        original = AssertionError('primary')
+        interrupt = KeyboardInterrupt('interrupt')
+        cause = ValueError('existing cause')
+        interrupt.__cause__ = cause
+        cleanup = RuntimeError('other cleanup')
+        attempted = []
+        def fail(error):
+            attempted.append(error)
+            raise error
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            release_test_gates(original, lambda: fail(interrupt), lambda: fail(cleanup))
+        self.assertIs(interrupt, raised.exception)
+        self.assertIs(cause, interrupt.__cause__)
+        self.assertEqual([interrupt, cleanup], attempted)
+        self.assertEqual((original, cleanup), interrupt._test_gate_peer_errors)
+        first = SystemExit('first interrupt')
+        first.__cause__ = cause
+        later = KeyboardInterrupt('later interrupt')
+        with self.assertRaises(SystemExit) as raised:
+            release_test_gates(first, lambda: fail(later))
+        self.assertIs(first, raised.exception)
+        self.assertIs(cause, first.__cause__)
+        self.assertEqual((later,), first._test_gate_peer_errors)
+
+
 class RuntimeSettlementTests(unittest.TestCase):
     def setUp(self):
         self.root = retained_directory("sdk-runtime-settlement-")
         self.storage_evidence = StorageEvidence(self.root, self)
-        self.storage_evidence.start(include_kernel=(self._testMethodName ==
-            "test_cancel_archive_writer_contention_retains_both_errors"))
+        self.storage_evidence.start(include_kernel=self._testMethodName in {
+            "test_cancel_archive_writer_contention_retains_both_errors",
+            "test_cancel_archive_precommit_expiry_rolls_back_real_body",
+        })
         self.addCleanup(self.storage_evidence.stop)
         self.addCleanup(self.storage_evidence.save)
 
@@ -73,7 +119,125 @@ class RuntimeSettlementTests(unittest.TestCase):
             {"work": settlement_failure if failure else settlement_success},
             isolation_mode=mode, now=clock, max_thread_workers=1)
         self.addCleanup(runtime.close)
+        if runtime._settlement_initialization_failure is not None:
+            failure = runtime._settlement_initialization_failure
+            try:
+                self.storage_evidence.save(phase="settlement_initialization_failed",
+                    checkpoint={"dispatch_started": False, "original_initialization_timeout": .1})
+            except Exception as diagnostic_error:
+                failure.fixture_diagnostic_error = diagnostic_error
+            # Preserve the original storage exception and traceback instead of
+            # waiting for a handler outcome that cannot legally be produced.
+            raise failure
         return runtime
+
+    def test_fixture_reports_original_initialization_failure_before_dispatch(self):
+        failure = runtime_module.SettlementBusyError("injected initialization budget exhaustion")
+        with patch.object(runtime_module.SettlementJournal, "__init__", side_effect=failure):
+            with self.assertRaises(type(failure)) as raised:
+                self.open("initialization-refusal")
+        self.assertIs(raised.exception, failure)
+        diagnostic_error = OSError("injected evidence write failure")
+        with patch.object(runtime_module.SettlementJournal, "__init__", side_effect=failure):
+            with patch.object(self.storage_evidence, "save", side_effect=diagnostic_error):
+                with self.assertRaises(type(failure)) as raised:
+                    self.open("initialization-refusal-diagnostic-failure")
+        self.assertIs(raised.exception, failure)
+        self.assertIs(failure.fixture_diagnostic_error, diagnostic_error)
+
+    def test_unprotected_original_clock_diagnostic_is_retained_without_authorizing_recovery(self):
+        name = 'clock-diagnostic-runtime'
+        clock = Clock()
+        runtime = self.open(name, clock=clock)
+        command = runtime.command('work', execution_id=name, idempotency_key=name,
+            correlation_id=name, timeout_seconds=20,
+            payload={'call_log': str(self.root / 'clock-calls'), 'value': 17})
+        runtime.submit(command)
+        original_connect = completion_clock_module._connect_reservation
+        wrote = []
+        def interleave(*args, **kwargs):
+            if not wrote:
+                clock.value += 1
+                # The sample already exists, but its reader has not acquired
+                # BEGIN IMMEDIATE. Commit the witness before opening that reader.
+                with runtime.kernel._transaction() as (_, timestamp):
+                    wrote.append(timestamp)
+            return original_connect(*args, **kwargs)
+        lease = runtime.kernel.claim_and_start('unprotected-fixture-owner', execution_id=name)
+        envelope = runtime.kernel.prepare_execution_budget(lease)
+        context = HandlerContext(command, lease,
+            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope)
+        self.addCleanup(context.close)
+        outcome = runtime_module.invoke_handler(settlement_success, command, context)
+        self.assertEqual('ok', outcome['kind'])
+        with patch.object(completion_clock_module, '_connect_reservation', side_effect=interleave):
+            runtime_module._capture_completion_time(outcome, context)
+        context._drain_completion_readers(time.monotonic() + 1)
+        runtime._settlement_journal.record(lease,
+            {'kind': 'completion_time_unknown', 'outcome': outcome},
+            evidence={'budget_envelope': outcome['budget_envelope']})
+        self.assertEqual(1, len(wrote))
+        records = runtime._settlement_journal.inspect(name, timeout_seconds=.5)
+        self.assertEqual(1, len(records))
+        outcome = records[0]['deferred']['outcome']
+        self.assertFalse(outcome['completion_time_known'])
+        self.assertEqual('BudgetClockUnknownError: completion_clock_original_floor_unproven',
+                         outcome['completion_time_error'])
+        diagnostic = outcome['completion_clock_diagnostic']
+        self.assertIn(diagnostic['reason'], ('floor_without_ack', 'floor_above_ack'))
+        self.assertGreater(diagnostic['observed_floor'], diagnostic['sample_wall_at'])
+        self.assertNotIn('completion_clock_proof', outcome)
+        self.assertIsNone(runtime.kernel.get(name).result)
+        runtime.recover_completions(timeout_seconds=.25)
+        self.assertIsNone(runtime.kernel.get(name).result)
+
+    def test_uncommitted_result_cannot_claim_a_kernel_receipt(self):
+        runtime = self.open('uncommitted-receipt')
+        command = runtime.command('work', execution_id='uncommitted-receipt',
+            idempotency_key='uncommitted-receipt', correlation_id='uncommitted-receipt',
+            timeout_seconds=5, payload={})
+        runtime.submit(command)
+        lease = runtime.kernel.claim_and_start('owner', execution_id=command.execution_id)
+        snapshot = runtime.kernel.get(command.execution_id)
+        candidate = runtime._outcome_result(command, lease, snapshot.started_at,
+                                            {'kind': 'ok', 'value': 'uncommitted'})
+        with self.assertRaisesRegex(StorageIsolationError, 'receipt differs'):
+            runtime._settle_outcome_active(snapshot, lease, {
+                'kind': 'ok', '_sdk_kernel_committed_result': candidate.to_dict()}, None)
+        self.assertEqual('running', runtime.kernel.get(command.execution_id).state)
+        self.assertEqual([], runtime._settlement_journal.inspect(command.execution_id, timeout_seconds=1))
+
+    def test_changed_handler_candidate_is_retained_as_unknown(self):
+        for changed in ('value', 'kind', 'completed_at'):
+            with self.subTest(changed=changed):
+                name = 'changed-candidate-' + changed
+                runtime = self.open(name)
+                command = runtime.command('work', execution_id=name, idempotency_key=name,
+                    correlation_id=name, timeout_seconds=5, payload={})
+                runtime.submit(command)
+                lease = runtime.kernel.claim_and_start('owner', execution_id=name)
+                snapshot = runtime.kernel.get(name)
+                outcome = {'kind': 'ok', 'value': 'original',
+                           'completed_at': snapshot.started_at + .001, 'effect_ids': []}
+                candidate = runtime._outcome_result(command, lease, snapshot.started_at, outcome)
+                altered = dict(outcome, _sdk_handler_candidate=candidate.to_dict())
+                if changed == 'value':
+                    altered['value'] = 'changed'
+                elif changed == 'kind':
+                    altered.update(kind='error', code='changed', message='changed',
+                                   retryable=False, details={})
+                else:
+                    altered['completed_at'] += .001
+                admission = runtime._pending_settlements.acquire()
+                try:
+                    runtime._settle_outcome_active(snapshot, lease, altered, admission)
+                finally:
+                    runtime._pending_settlements.finish(admission)
+                self.assertEqual('running', runtime.kernel.get(name).state)
+                receipt = runtime._settlement_journal.inspect(name, timeout_seconds=1)[0]
+                self.assertEqual('pending', receipt['state'])
+                self.assertEqual('completion_time_unknown', receipt['deferred']['kind'])
+                self.assertEqual(candidate.to_dict(), receipt['deferred']['outcome']['_sdk_handler_candidate'])
 
     def run_with_result_writer_locked(self, name, *, mode="thread", failure=False, clock=None,
                                       retry_policy=None):
@@ -126,6 +290,7 @@ class RuntimeSettlementTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].state, "running")
         self.assertIsNone(results[0].result)
+        self.assertEqual(len(retained), 1, "one handler outcome must retain one result identity")
         obligations = runtime._settlement_journal.inspect(name, timeout_seconds=.5)
         self.assertEqual(len(obligations), 1)
         self.assertEqual(obligations[0]["result"], retained[0])
@@ -270,8 +435,8 @@ class RuntimeSettlementTests(unittest.TestCase):
     def deferred_guarded_handler_outcome(self, name, *, failure=False):
         """Run the actual invocation wrapper, then refuse its original clock read.
 
-        This boundary fixture owns no scheduler thread: only explicit recovery
-        can ACK the foreign guard or publish the actual retained handler result.
+        This boundary fixture owns no scheduler thread and records legacy
+        journal evidence, not authenticated host completion authority.
         """
         clock = Clock()
         runtime = self.open(name, failure=failure, clock=clock)
@@ -299,89 +464,89 @@ class RuntimeSettlementTests(unittest.TestCase):
             evidence={"outcome_kind": outcome["kind"], "budget_envelope": outcome["budget_envelope"]})
         return runtime, clock, command, lease, context.budget_envelope, token, calls, record, context
 
-    def test_later_watermark_resolves_original_sample_as_timeout_with_raw_business_error(self):
-        from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope
-
+    def test_later_watermark_cannot_authorize_unknown_completion_with_raw_business_error(self):
         name = "guarded-return-past-work"
         runtime, clock, command, lease, envelope, token, calls, record, _ = self.deferred_guarded_handler_outcome(
             name, failure=True)
-        original = record["deferred"]["outcome"]
-        proof_before = json.loads(json.dumps(original["completion_clock_proof"]))
+        original = json.loads(json.dumps(record))
         work_deadline = envelope.view(sample=envelope.checkpoint).effective_work_deadline_at
         clock.value = work_deadline + 1
         self.assertLess(clock.value, lease.expires_at)
         runtime.kernel.submit(replace(command, execution_id="later-clock-witness",
             idempotency_key="later-clock-witness"))
         runtime.kernel._finish_budget_sample(token, name, envelope)
-        current, reports = self.recover(runtime, name)
-        self.assertEqual("timed_out", current.state)
-        self.assertGreaterEqual(current.result.completed_at, clock.value)
-        raw = current.result.error.details["business_outcome"]
+        reports = runtime.recover_completions(timeout_seconds=.5)
+        self.assertTrue(any(item.get("state") == "unknown" and
+                            item.get("error") == "original completion authority is unconfirmed"
+                            for item in reports), reports)
+        current = runtime.kernel.get(name)
+        self.assertEqual("running", current.state)
+        self.assertEqual((lease.attempt, lease.fence), (current.attempt, current.fence))
+        self.assertIsNone(current.result)
+        retained = runtime._settlement_journal.inspect(name, timeout_seconds=.5)[0]
+        self.assertEqual("pending", retained["state"])
+        self.assertEqual(original["deferred"], retained["deferred"])
+        self.assertEqual(original["evidence"]["budget_envelope"], retained["evidence"]["budget_envelope"])
+        raw = retained["deferred"]["outcome"]
         self.assertEqual("original_real_failure", raw["code"])
         self.assertEqual("original handler error", raw["message"])
         self.assertEqual({"value": 17}, raw["details"])
-        self.assertEqual(proof_before, raw["completion_clock_proof"])
-        resolved = runtime._settlement_journal.pending(timeout_seconds=.5)
-        self.assertFalse(any(row["identity"]["execution_id"] == name for row in resolved))
+        self.assertNotIn("resolved_result", retained["evidence"])
         self.assertEqual([name], calls.read_text().splitlines())
-        retained = runtime._settlement_journal.inspect(name, timeout_seconds=.5)[0]
-        self.assertEqual(proof_before, retained["deferred"]["outcome"]["completion_clock_proof"])
-        self.assertEqual(envelope.constraints,
-            BudgetEnvelope.from_dict(retained["evidence"]["budget_envelope"]).constraints)
-        (self.root / "guarded-return-timeout.json").write_text(json.dumps({
-            "original_receipt": record, "recovery_reports": reports,
-            "resolved_receipt": retained, "kernel_result": current.result.to_dict(),
+        (self.root / "guarded-return-unknown.json").write_text(json.dumps({
+            "original_receipt": original, "recovery_reports": reports,
+            "retained_receipt": retained, "execution_state": current.state,
             "business_invocations": calls.read_text().splitlines()}, indent=2))
 
     def test_resolved_result_survives_interruption_after_kernel_commit_and_exact_reopen_replay(self):
         name = "guarded-return-commit-crash"
-        runtime, _, _, _, envelope, token, calls, original, _ = self.deferred_guarded_handler_outcome(name)
-        runtime.kernel._finish_budget_sample(token, name, envelope)
+        runtime = self.open(name)
+        calls = self.root / (name + "-calls.txt")
+        command = runtime.command("work", execution_id=name, idempotency_key=name,
+            correlation_id=name, timeout_seconds=5,
+            payload={"call_log": str(calls), "value": 17})
+        runtime.submit(command)
         settle = runtime._settlement_journal.settle
         committed_results = []
-
-        class AfterKernelCommit(BaseException):
-            pass
-
         def interrupted(record, state, evidence, **kwargs):
             if state == "recorded":
                 actual = runtime.kernel.get(name).result.to_dict()
-                self.assertEqual(record["evidence"]["resolved_result"], actual)
+                self.assertEqual(record["result"], actual)
                 committed_results.append(actual)
-                raise AfterKernelCommit("interrupted before journal recording")
+                raise TimeoutError("interrupted before journal recording")
             return settle(record, state, evidence, **kwargs)
-
         with patch.object(runtime._settlement_journal, "settle", side_effect=interrupted):
-            with self.assertRaises(AfterKernelCommit):
-                runtime.recover_completions(timeout_seconds=.5)
-        self.assertEqual(1, len(committed_results))
-        pending = runtime._settlement_journal.pending(timeout_seconds=.5)[0]
-        self.assertEqual("pending", pending["state"])
-        self.assertEqual(committed_results[0], pending["evidence"]["resolved_result"])
-        self.assertEqual(original["deferred"], pending["deferred"])
-        runtime.close()
+            runtime.run_once(execution_id=name)
+            self.stop_maintenance(runtime)
+            self.assertTrue(committed_results)
+            pending = runtime._settlement_journal.inspect(name, timeout_seconds=.5)[0]
+            self.assertEqual("pending", pending["state"])
+            self.assertIsNone(pending["deferred"])
+            self.assertEqual(committed_results[0], pending["result"])
+            runtime.close()
         reopened = self.open(name)
         with patch.object(reopened, "_outcome_result", side_effect=AssertionError("replay generated a new result")), \
-                patch.object(runtime_module, "resolve_completion_time",
+                patch.object(completion_clock_module, "resolve_completion_time",
                              side_effect=AssertionError("replay reread the completion clock")):
-            current, reports = self.recover(reopened, name)
+            current, replay_reports = self.recover(reopened, name)
         self.assertEqual(committed_results[0], current.result.to_dict())
         self.assertEqual("succeeded", current.state)
         final = reopened._settlement_journal.inspect(name, timeout_seconds=.5)[0]
         self.assertEqual("recorded", final["state"])
-        self.assertEqual(pending["evidence"]["resolved_result"], final["evidence"]["resolved_result"])
+        self.assertEqual(pending["result"], final["result"])
         self.assertEqual([name], calls.read_text().splitlines())
         (self.root / "guarded-return-replay.json").write_text(json.dumps({
             "before_reopen": pending, "after_reopen": final,
-            "recovery_reports": reports, "business_invocations": calls.read_text().splitlines()}, indent=2))
+            "recovery_reports": replay_reports,
+            "business_invocations": calls.read_text().splitlines()}, indent=2))
 
     def test_failed_recovery_reader_close_retains_one_owner_until_runtime_close_retry(self):
         from dispatcher_sdk import storage_connection
 
         name = "guarded-return-reader-close"
-        runtime, _, _, _, envelope, token, calls, _, context = self.deferred_guarded_handler_outcome(name)
+        runtime, _, _, lease, envelope, token, calls, receipt, context = self.deferred_guarded_handler_outcome(name)
         runtime.kernel._finish_budget_sample(token, name, envelope)
-        factory = completion_clock_module._connect_readonly
+        factory = completion_clock_module._connect_reservation
         physical_close = storage_connection._ParticipatingConnection.close
         readers, close_failures = [], []
 
@@ -397,13 +562,18 @@ class RuntimeSettlementTests(unittest.TestCase):
             return physical_close(reader)
 
         try:
-            with patch.object(completion_clock_module, "_connect_readonly", side_effect=opened), \
+            with patch.object(completion_clock_module, "_connect_reservation", side_effect=opened), \
                     patch.object(storage_connection._ParticipatingConnection, "close", failed_close):
-                runtime.recover_completions(timeout_seconds=.5)
+                proof = receipt['deferred']['outcome']['completion_clock_proof']
+                with self.assertRaises(OSError):
+                    completion_clock_module.resolve_completion_time(
+                        runtime.kernel, lease, proof, runtime, deadline=time.monotonic() + .5)
                 self.assertEqual(1, len(readers))
                 self.assertEqual(1, len(runtime._recovery_completion_readers))
                 self.assertEqual(1, readers[0].execute("SELECT 1").fetchone()[0])
-                runtime.recover_completions(timeout_seconds=.5)
+                with self.assertRaisesRegex(TimeoutError, 'release remains pending'):
+                    completion_clock_module.resolve_completion_time(
+                        runtime.kernel, lease, proof, runtime, deadline=time.monotonic() + .5)
                 self.assertEqual(1, len(readers), "failed-close recovery opened another reader")
                 self.assertIsNone(runtime.kernel.get(name).result)
                 # A previously retired real Context may have finished before
@@ -421,12 +591,18 @@ class RuntimeSettlementTests(unittest.TestCase):
             with self.assertRaises(sqlite3.ProgrammingError):
                 readers[0].execute("SELECT 1")
             reopened = self.open(name)
-            current, _ = self.recover(reopened, name)
-            self.assertEqual("succeeded", current.state)
+            reports = reopened.recover_completions(timeout_seconds=.5)
+            current = reopened.kernel.get(name)
+            self.assertEqual("running", current.state)
+            self.assertIsNone(current.result)
+            self.assertTrue(any(item.get('state') == 'unknown' for item in reports), reports)
+            retained = reopened._settlement_journal.inspect(name, timeout_seconds=.5)[0]
+            self.assertEqual('pending', retained['state'])
+            self.assertEqual(receipt['deferred'], retained['deferred'])
             self.assertEqual([name], calls.read_text().splitlines())
             (self.root / "guarded-return-reader-close.json").write_text(json.dumps({
                 "reader_connections_before_close": len(readers), "close_errors": close_failures,
-                "recovered_result": current.result.to_dict(),
+                "execution_state": current.state, "retained_receipt": retained,
                 "business_invocations": calls.read_text().splitlines()}, indent=2))
         finally:
             for reader in readers:
@@ -645,7 +821,7 @@ class RuntimeSettlementTests(unittest.TestCase):
         self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.assert_retained(runtime, "expired-lease", original, "recorded")
 
-    def start_gated_completion(self, name, clock):
+    def start_gated_completion(self, name, clock, *, monitor_trace=None):
         runtime = Kernel.open_sqlite(self.root / (name + ".sqlite3"),
             {"work": settlement_gated_success}, isolation_mode="thread", now=clock)
         self.addCleanup(runtime.close)
@@ -657,10 +833,16 @@ class RuntimeSettlementTests(unittest.TestCase):
         results, errors = [], []
 
         def drive():
+            previous_trace = sys.gettrace()
+            if monitor_trace is not None:
+                sys.settrace(monitor_trace)
             try:
                 results.append(runtime.run_once(execution_id=name))
             except BaseException as error:
                 errors.append(error)
+            finally:
+                if monitor_trace is not None:
+                    sys.settrace(previous_trace)
 
         driver = threading.Thread(target=drive)
         self.addCleanup(lambda: driver.join(3))
@@ -674,19 +856,73 @@ class RuntimeSettlementTests(unittest.TestCase):
 
     def test_logical_watermark_rollback_cannot_restore_postexpiry_success(self):
         clock = Clock()
-        runtime, command, release, calls, driver, results, errors = self.start_gated_completion("logical-rollback", clock)
-        lease = runtime.kernel.get(command.execution_id).lease
-        old_wall = clock.value
-        context = next(iter(runtime._thread_contexts.values()))
-        # Isolate logical-clock continuity from budget polling: neither the
-        # handler nor its deadline loop observes this short wall excursion.
-        with context._budget_lock:
-            clock.value = lease.expires_at + 1
-            runtime.kernel.submit(replace(command, execution_id="logical-clock-witness",
-                idempotency_key="logical-clock-witness", correlation_id="logical-clock-witness"))
-            clock.value = old_wall
+        parked, resume, published, park_timed_out = (threading.Event() for _ in range(4))
+        captured = []
+        parked_context = []
+        monitor_budget = HandlerContext._monitor_budget
+        capture_completion = runtime_module._capture_completion_time
+        set_result = runtime_module.Future.set_result
+
+        sampled_views = []
+        def observe_monitor(context, *args, **kwargs):
+            view = monitor_budget(context, *args, **kwargs)
+            if context.command.execution_id == "logical-rollback":
+                sampled_views.append((context, view))
+            return view
+
+        def park_after_monitor_unlock(frame, event, arg):
+            if (event == 'call' and frame.f_code.co_name == 'retain_live_handler_expiry'
+                    and frame.f_code.co_filename == runtime_module.__file__ and not parked.is_set()):
+                context, view = frame.f_locals.get('context'), frame.f_locals.get('view')
+                if context is not None and context.command.execution_id == 'logical-rollback':
+                    self.assertTrue(any(owner is context and actual is view for owner, actual in sampled_views))
+                    self.assertFalse(frame.f_back.f_locals['completion_gate']._is_owned())
+                    parked_context.append(context)
+                    parked.set()
+                    if not resume.wait(3):
+                        park_timed_out.set()
+            return None
+
+        def observe_capture(outcome, context, **options):
+            capture_completion(outcome, context, **options)
+            if context.command.execution_id == "logical-rollback":
+                captured.append((context, outcome))
+
+        def observe_publication(future, outcome):
+            set_result(future, outcome)
+            if (captured and outcome is captured[0][1] and outcome.get("kind") == "ok"
+                    and outcome.get("value") == {"message": "actual handler returned while lifecycle was held"}):
+                published.set()
+
+        with patch.object(HandlerContext, "_monitor_budget", observe_monitor), \
+             patch.object(runtime_module, "_capture_completion_time", observe_capture), \
+             patch.object(runtime_module.Future, "set_result", observe_publication):
+            release = None
+            try:
+                runtime, command, release, calls, driver, results, errors = self.start_gated_completion("logical-rollback", clock,
+                    monitor_trace=park_after_monitor_unlock)
+                lease = runtime.kernel.get(command.execution_id).lease
+                old_wall = clock.value
+                context = next(iter(runtime._thread_contexts.values()))
+                self.assertTrue(parked.wait(3), "real budget monitor did not reach the gate")
+                self.assertIs(parked_context[0], context)
+                # The real monitor view predates the witness. Keep it parked
+                # until the actual handler outcome has been captured and published.
+                try:
+                    clock.value = lease.expires_at + 1
+                    runtime.kernel.submit(replace(command, execution_id="logical-clock-witness",
+                        idempotency_key="logical-clock-witness", correlation_id="logical-clock-witness"))
+                finally:
+                    clock.value = old_wall
+                release.touch()
+                self.assertTrue(published.wait(3), "actual successful handler outcome was not published")
+                self.assertFalse(park_timed_out.is_set(), "monitor gate elapsed before publication")
+                self.assertEqual(len(captured), 1)
+                self.assertIs(captured[0][0], context)
+            finally:
+                actions = (resume.set,) if release is None else (release.touch, resume.set)
+                release_test_gates(sys.exc_info()[1], *actions)
         self.assertGreater(runtime.kernel.current_time(), lease.expires_at)
-        release.touch()
         driver.join(3)
         self.assertFalse(driver.is_alive())
         self.assertEqual([], errors)
@@ -697,111 +933,251 @@ class RuntimeSettlementTests(unittest.TestCase):
         self.assertIsNone(current.result)
         receipts = runtime._settlement_journal.inspect(command.execution_id, timeout_seconds=.5)
         self.assertEqual(1, len(receipts))
-        original = receipts[0]["result"]
-        self.assertEqual("succeeded", original["status"])
-        self.assertEqual({"message": "actual handler returned while lifecycle was held"}, original["value"])
-        self.assertGreater(original["completed_at"], lease.expires_at)
-        self.assertEqual("superseded", receipts[0]["state"])
-        self.assertEqual(1, len(calls.read_text().splitlines()))
-
-    def test_completion_clock_storage_timeout_cannot_revive_expired_lease(self):
-        clock = Clock()
-        captured, capture_done = [], threading.Event()
-        original_capture = runtime_module._capture_completion_time
-
-        def capture(outcome, context):
-            began = time.monotonic()
-            original_capture(outcome, context)
-            captured.append((dict(outcome), time.monotonic() - began))
-            capture_done.set()
-
-        with patch.object(runtime_module, "_capture_completion_time", side_effect=capture):
-            runtime, command, release, calls, driver, results, errors = self.start_gated_completion("unknown-return-clock", clock)
-            lease = runtime.kernel.get(command.execution_id).lease
-            context = next(iter(runtime._thread_contexts.values()))
-            with runtime.kernel._lock:
-                # The writer lock alone no longer blocks factual snapshots.
-                # Make clock storage genuinely unreadable during the original
-                # return capture, using a real rollback-journal writer.
-                connection = runtime.kernel._connection
-                connection.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
-                try:
-                    self.assertEqual("delete", connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0])
-                finally:
-                    connection.set_authorizer(runtime.kernel._authorizer)
-                began = time.monotonic()
-                with closing(sqlite3.connect(runtime.kernel.db_path, timeout=0)) as writer:
-                    writer.execute("BEGIN EXCLUSIVE")
-                    try:
-                        release.touch()
-                        self.assertTrue(capture_done.wait(.25), "return-time capture exceeded its original admission bound")
-                    finally:
-                        writer.rollback()
-                self.assertFalse(captured[0][0]["completion_time_known"])
-                self.assertLess(captured[0][1], .25)
-                # Establish expiry after the unreadable return point. The
-                # retained sample may be revalidated, but a later committed
-                # expiry floor cannot restore success or the original lease.
-                with context._budget_lock:
-                    old_wall = clock.value
-                    clock.value = lease.expires_at + 1
-                    runtime.kernel.submit(replace(command, execution_id="unknown-clock-witness",
-                        idempotency_key="unknown-clock-witness", correlation_id="unknown-clock-witness"))
-                    clock.value = old_wall
-                time.sleep(max(0, .3 - (time.monotonic() - began)))
-            driver.join(3)
-        self.assertFalse(driver.is_alive())
-        self.assertEqual([], errors)
-        self.assertEqual(1, len(results))
-        # A pending receipt can retain the resolved timeout before its final
-        # archive. Spend the same original .5s maintenance window on that
-        # retained receipt, without invoking the handler or renewing its lease.
-        maintenance = self.cancellation_maintenance(command.execution_id)
-        while time.monotonic() < maintenance["deadline"]:
-            reports = self.recover_cancellation_once(runtime, maintenance)
-            if any(report.get("execution_id") == command.execution_id
-                   and report["state"] == "superseded" for report in reports):
-                break
-            self.assertTrue(all(report["state"] == "pending" for report in reports), maintenance)
-            remaining = maintenance["deadline"] - time.monotonic()
-            if remaining <= 0:
-                self.fail("expired outcome still pending at the original maintenance cutoff: " + repr(maintenance))
-            # The existing maintainer can finish concurrently with this pass.
-            retained = runtime._settlement_journal.inspect(command.execution_id,
-                timeout_seconds=min(.1, remaining))
-            maintenance["passes"][-1]["retained_states"] = [row["state"] for row in retained]
-            if len(retained) == 1 and retained[0]["state"] == "superseded":
-                break
-            self.assertTrue(retained and all(row["state"] == "pending" for row in retained), maintenance)
-            remaining = maintenance["deadline"] - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(.005, remaining))
-        else:
-            self.fail("expired outcome did not settle within its original maintenance window: " + repr(maintenance))
-        current = runtime.kernel.get(command.execution_id)
-        self.assertIsNone(current.result)
-        self.assertNotEqual("succeeded", current.state)
-        receipts = runtime._settlement_journal.inspect(command.execution_id, timeout_seconds=.5)
-        self.assertEqual(1, len(receipts))
+        self.assertEqual({"execution_id": command.execution_id, "attempt": lease.attempt,
+                          "fence": lease.fence}, receipts[0]["identity"])
         self.assertIsNone(receipts[0]["result"])
-        self.assertEqual(receipts[0]["state"], "superseded")
+        self.assertEqual("pending", receipts[0]["state"])
+        self.assertEqual("completion_time_unknown", receipts[0]["deferred"]["kind"])
         raw = receipts[0]["deferred"]["outcome"]
         self.assertEqual("ok", raw["kind"])
         self.assertFalse(raw["completion_time_known"])
         self.assertNotIn("completed_at", raw)
         self.assertEqual({"message": "actual handler returned while lifecycle was held"}, raw["value"])
-        self.assertEqual("OperationalError: database is locked", raw["completion_time_error"])
-        proof = raw["completion_clock_proof"]
+        self.assertEqual("StaleFenceError: lease has expired",
+                         raw["completion_time_error"])
+        self.assertNotIn("resolved_result", receipts[0]["evidence"])
+        self.assertEqual([command.execution_id], calls.read_text().splitlines())
+
+    def test_logical_watermark_timeout_precedes_gated_handler_return(self):
+        clock = Clock()
+        worker_done = threading.Event()
+        finished_generations = []
+        thread_finished = runtime_module.InProcessRuntime._thread_finished
+
+        def observe_worker_done(runtime, authority, generation, **kwargs):
+            thread_finished(runtime, authority, generation, **kwargs)
+            if generation[0] == "logical-timeout-first":
+                finished_generations.append(generation)
+                worker_done.set()
+
+        with patch.object(runtime_module.InProcessRuntime, "_thread_finished", observe_worker_done):
+            runtime, command, release, calls, driver, results, errors = self.start_gated_completion("logical-timeout-first", clock)
+            lease = runtime.kernel.get(command.execution_id).lease
+            expected = {"execution_id": command.execution_id, "attempt": lease.attempt, "fence": lease.fence}
+            old_wall = clock.value
+            context = next(iter(runtime._thread_contexts.values()))
+            try:
+                with context._budget_lock:
+                    try:
+                        clock.value = lease.expires_at + 1
+                        runtime.kernel.submit(replace(command, execution_id="logical-timeout-witness",
+                            idempotency_key="logical-timeout-witness", correlation_id="logical-timeout-witness"))
+                    finally:
+                        clock.value = old_wall
+                self.assertGreater(runtime.kernel.current_time(), lease.expires_at)
+                # Keep the handler gated until the supervisor returns the timeout.
+                driver.join(3)
+                self.assertFalse(driver.is_alive())
+                self.assertEqual([], errors)
+                self.assertEqual(1, len(results))
+                runtime.recover_completions(timeout_seconds=.5)
+                current = runtime.kernel.get(command.execution_id)
+                self.assertNotEqual("succeeded", current.state)
+                self.assertIsNone(current.result)
+                receipts = runtime._settlement_journal.inspect(command.execution_id, timeout_seconds=.5)
+                self.assertEqual(1, len(receipts))
+                self.assertEqual(expected, receipts[0]["identity"])
+                self.assertEqual((command.execution_id, lease.attempt, lease.fence),
+                                 tuple(receipts[0]["result"][key] for key in ("execution_id", "attempt", "fence")))
+                self.assertEqual("timed_out", receipts[0]["result"]["status"])
+                self.assertEqual("handler_timeout", receipts[0]["result"]["error"]["code"])
+                self.assertEqual("superseded", receipts[0]["state"])
+                self.assertEqual([command.execution_id], calls.read_text().splitlines())
+            finally:
+                release_test_gates(sys.exc_info()[1], release.touch)
+            self.assertTrue(worker_done.wait(3), "original handler worker did not finish")
+            self.assertTrue(finished_generations)
+            self.assertTrue(all(generation == (command.execution_id, lease.attempt, lease.fence)
+                                for generation in finished_generations))
+            runtime.recover_completions(timeout_seconds=.5)
+            after = runtime.kernel.get(command.execution_id)
+            self.assertNotEqual("succeeded", after.state)
+            self.assertIsNone(after.result)
+            later = runtime._settlement_journal.inspect(command.execution_id, timeout_seconds=.5)
+            self.assertEqual(1, len(later))
+            self.assertEqual(expected, later[0]["identity"])
+            self.assertEqual("superseded", later[0]["state"])
+            self.assertEqual(receipts[0]["result"], later[0]["result"])
+            self.assertEqual([command.execution_id], calls.read_text().splitlines())
+
+    def test_live_serialized_clock_writer_timeout_cannot_authorize_success(self):
+        """Real Runtime return retries WAL contention within its work cutoff."""
+        clock = Clock()
+        captured, attempts = [], []
+        capture_started, capture_done = threading.Event(), threading.Event()
+        original_capture = runtime_module._capture_completion_time
+        boundary = {}
+
+        def capture(outcome, context, **kwargs):
+            began = time.monotonic()
+            boundary.update(kwargs)
+            original_begin = context._kernel._begin_budget_sample
+            capture_thread = threading.get_ident()
+
+            def begin(*args, **options):
+                observed = threading.get_ident() == capture_thread
+                try:
+                    return original_begin(*args, **options)
+                except Exception as error:
+                    if observed and len(attempts) < 128:
+                        attempts.append({'timeout': options.get('timeout_seconds'),
+                            'sqlite_contention': isinstance(error, sqlite3.OperationalError)
+                                and 'locked' in str(error)})
+                    raise
+
+            with patch.object(context._kernel, '_begin_budget_sample', side_effect=begin):
+                capture_started.set()
+                try:
+                    return original_capture(outcome, context, **kwargs)
+                finally:
+                    captured.append((dict(outcome), time.monotonic() - began))
+                    capture_done.set()
+
+        with patch.object(runtime_module, '_capture_completion_time', side_effect=capture):
+            runtime, command, release, calls, driver, results, errors = self.start_gated_completion(
+                'live-serialized-clock-writer', clock)
+            lease = runtime.kernel.get(command.execution_id).lease
+            with closing(sqlite3.connect(runtime.kernel.db_path, timeout=0)) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                try:
+                    release.touch()
+                    self.assertTrue(capture_started.wait(1), 'actual return capture was not reached')
+                    self.assertIs(boundary['serialized'], True)
+                    cutoff = boundary['work_deadline']
+                    self.assertIsNotNone(cutoff)
+                    # Observation allowance does not alter the original work
+                    # cutoff. The writer remains held until capture returns.
+                    self.assertTrue(capture_done.wait(max(0, cutoff-time.monotonic()) + 1),
+                                    'capture did not leave its original work window')
+                finally:
+                    writer.rollback()
+            self.assertEqual(len(captured), 1)
+            raw, elapsed = captured[0]
+            self.assertTrue(any(x['sqlite_contention'] for x in attempts), attempts)
+            self.assertTrue(all(0 < x['timeout'] <= .1 for x in attempts), attempts)
+            self.assertFalse(raw['completion_time_known'])
+            self.assertNotIn('completed_at', raw)
+            old_wall = clock.value
+            try:
+                clock.value = lease.expires_at + 1
+                runtime.submit(replace(command, execution_id='live-serialized-expiry-witness',
+                    idempotency_key='live-serialized-expiry-witness',
+                    correlation_id='live-serialized-expiry-witness'))
+            finally:
+                clock.value = old_wall
+            self.assertGreater(runtime.kernel.current_time(), lease.expires_at)
+            driver.join(3)
+        self.assertFalse(driver.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        reports = runtime.recover_completions(timeout_seconds=.5)
+        current = runtime.kernel.get(command.execution_id)
+        self.assertEqual(current.state, 'running')
+        self.assertIsNone(current.result)
+        self.assertEqual((current.attempt, current.fence, current.redelivery_count),
+                         (lease.attempt, lease.fence, 0))
+        receipts = runtime._settlement_journal.inspect(command.execution_id, timeout_seconds=.5)
+        self.assertEqual(len(receipts), 1)
+        receipt = receipts[0]
+        identity = {'execution_id': lease.execution_id, 'attempt': lease.attempt, 'fence': lease.fence}
+        self.assertEqual(receipt['identity'], identity)
+        self.assertEqual(receipt['lease'], lease.to_dict())
+        self.assertEqual(receipt['state'], 'pending')
+        self.assertIsNone(receipt['result'])
+        self.assertIsNone(receipt.get('resolved_result'))
+        self.assertTrue(any(all(report.get(k) == v for k, v in identity.items())
+                            and report.get('state') == 'unknown' for report in reports), reports)
+        retained = receipt['deferred']['outcome']
+        self.assertEqual(retained['value'], raw['value'])
+        self.assertEqual(retained['completion_time_error'], raw['completion_time_error'])
+        self.assertFalse(retained['completion_time_known'])
+        self.assertNotIn('completed_at', retained)
+        self.assertEqual(calls.read_text().splitlines(), [command.execution_id])
+        (self.root / 'live-serialized-clock-writer.json').write_text(json.dumps({
+            'scope': 'live Runtime serialized completion under WAL writer; not DELETE EXCLUSIVE read blockage',
+            'capture_seconds': elapsed, 'options': boundary, 'attempts': attempts, 'raw': raw,
+            'receipt': receipt, 'execution': current.to_dict(), 'reports': reports,
+        }, indent=2))
+
+    def test_unprotected_clock_storage_timeout_cannot_authorize_expired_success(self):
+        """Real WAL contention on legacy capture; not a live adapter timeout."""
+        name = "unknown-return-clock"
+        clock = Clock()
+        runtime = self.open(name, clock=clock)
+        calls = self.root / (name + "-calls")
+        command = runtime.command("work", execution_id=name, idempotency_key=name,
+            correlation_id=name, timeout_seconds=5,
+            payload={"call_log": str(calls), "value": 17})
+        runtime.submit(command)
+        lease = runtime.kernel.claim_and_start("unprotected-clock-owner", execution_id=name)
+        envelope = runtime.kernel.prepare_execution_budget(lease)
+        context = HandlerContext(command, lease,
+            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope)
+        self.addCleanup(context.close)
+        outcome = runtime_module.invoke_handler(settlement_success, command, context)
+        self.assertEqual("ok", outcome["kind"])
+        # A factual reader acquires BEGIN IMMEDIATE even in WAL mode.
+        # Roll back the external lock; never alter SDK rows or protection.
+        with closing(sqlite3.connect(runtime.kernel.db_path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                began = time.monotonic()
+                runtime_module._capture_completion_time(outcome, context)
+                elapsed = time.monotonic() - began
+                self.assertLess(elapsed, .25)
+                self.assertFalse(outcome["completion_time_known"])
+                self.assertEqual("OperationalError: database is locked", outcome["completion_time_error"])
+            finally:
+                writer.rollback()
+        context._drain_completion_readers(time.monotonic() + 1)
+        proof = outcome["completion_clock_proof"]
         self.assertEqual(lease.to_dict(), proof["lease"])
         self.assertEqual(.1, proof["timeout_seconds"])
-        resolved = receipts[0]["evidence"]["resolved_result"]
-        self.assertEqual(resolved["status"], "timed_out")
-        self.assertGreater(resolved["completed_at"], lease.expires_at)
-        self.assertIn("StaleFenceError", receipts[0]["evidence"]["error"])
-        self.assertEqual(raw["value"], resolved["error"]["details"]["business_outcome"]["value"])
-        self.assertEqual(proof["budget_envelope"]["constraints"],
-            resolved["error"]["details"]["budget_envelope"]["constraints"])
-        self.assertEqual(1, len(calls.read_text().splitlines()))
+        self.assertNotIn("completed_at", outcome)
+        original = runtime._settlement_journal.record(lease,
+            {"kind": "completion_time_unknown", "outcome": outcome},
+            evidence={"budget_envelope": outcome["budget_envelope"]})
+        original_wall = clock.value
+        clock.value = lease.expires_at + 1
+        try:
+            runtime.submit(replace(command, execution_id="unknown-clock-witness",
+                idempotency_key="unknown-clock-witness", correlation_id="unknown-clock-witness"))
+        finally:
+            clock.value = original_wall
+        self.assertGreater(runtime.kernel.current_time(), lease.expires_at)
+        reports = runtime.recover_completions(timeout_seconds=.5)
+        self.assertTrue(any(item.get("state") == "unknown" and
+            item.get("error") == "original completion authority is unconfirmed"
+            for item in reports), reports)
+        current = runtime.kernel.get(name)
+        self.assertEqual("running", current.state)
+        self.assertEqual((lease.attempt, lease.fence), (current.attempt, current.fence))
+        self.assertIsNone(current.result)
+        records = runtime._settlement_journal.inspect(name, timeout_seconds=.5)
+        self.assertEqual(1, len(records))
+        retained = records[0]
+        self.assertEqual("pending", retained["state"])
+        self.assertIsNone(retained["result"])
+        self.assertEqual(original["deferred"], retained["deferred"])
+        self.assertEqual(original["evidence"]["budget_envelope"], retained["evidence"]["budget_envelope"])
+        self.assertNotIn("resolved_result", retained["evidence"])
+        self.assertEqual([name], calls.read_text().splitlines())
+        (self.root / "storage-timeout-unknown.json").write_text(json.dumps({
+            "capture_seconds": elapsed, "original_receipt": original,
+            "retained_receipt": retained, "reports": reports,
+            "execution": current.to_dict(), "business_invocations": calls.read_text().splitlines(),
+            "scope": "unprotected legacy capture; not live serialized adapter timeout",
+        }, indent=2))
 
     def test_cancel_wins_and_archives_original_outcome(self):
         name = "cancel-wins"
@@ -852,6 +1228,14 @@ class RuntimeSettlementTests(unittest.TestCase):
         self.assert_cancelled_original(runtime, name, calls, original, receipt, cancelled)
 
     def test_cancel_archive_precommit_expiry_rolls_back_real_body(self):
+        # Settlement imports the participation class directly. Use the same
+        # traced physical connection class installed by StorageEvidence; the
+        # wrapper and its real maintenance participation remain in the MRO.
+        from dispatcher_sdk import storage_connection
+        traced_connection = patch.object(settlement_module, "_ParticipatingConnection",
+                                         storage_connection._ParticipatingConnection)
+        traced_connection.start()
+        self.addCleanup(traced_connection.stop)
         name = "cancel-archive-precommit"
         runtime, calls, original, receipt, cancelled = self.cancelled_retained_outcome(name)
         journal = runtime._settlement_journal
@@ -907,24 +1291,86 @@ class RuntimeSettlementTests(unittest.TestCase):
         journal = runtime._settlement_journal
         connection_context = journal._connection
 
+        class RejectArchiveUpdate:
+            def __init__(self, connection):
+                self.connection = connection
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+            def execute(self, sql, *args, **kwargs):
+                if sql.startswith("UPDATE settlement_records "):
+                    # Raise an actual permanent SQLite error at the archive
+                    # statement without installing a trigger on SDK tables.
+                    return self.connection.execute("SELECT abs(-9223372036854775808)")
+                return self.connection.execute(sql, *args, **kwargs)
+
         @contextmanager
         def reject_archive_update(timeout_seconds, **kwargs):
             with connection_context(timeout_seconds, **kwargs) as connection:
-                if kwargs.get("write"):
-                    # Install after real schema validation, on this connection
-                    # only. The actual archive UPDATE produces the raw error.
-                    connection.execute("CREATE TEMP TRIGGER reject_archive BEFORE UPDATE "
-                        "ON settlement_records BEGIN SELECT RAISE(ABORT, 'archive write rejected'); END")
-                yield connection
+                yield RejectArchiveUpdate(connection) if kwargs.get("write") else connection
+
+        maintenance = self.cancellation_maintenance(name)
+        with patch.object(journal, "_connection", side_effect=reject_archive_update):
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                self.recover_cancellation_once(runtime, maintenance)
+        self.assertEqual("integer overflow", str(caught.exception))
+        code = getattr(caught.exception, "sqlite_errorcode", None)
+        if code is not None:
+            self.assertEqual(sqlite3.SQLITE_ERROR, code)
+        self.assertIsInstance(caught.exception.__cause__, InvalidStateTransitionError)
+        self.assertIn("'cancelled' -> 'succeeded'", str(caught.exception.__cause__))
+        self.assertEqual(receipt, journal.inspect(name, timeout_seconds=.1)[0])
+        self.assert_cancelled_original(runtime, name, calls, original, receipt, cancelled,
+                                      state=receipt["state"])
+        self.archive_cancelled_within_maintenance(runtime, name, maintenance)
+        self.assert_cancelled_original(runtime, name, calls, original, receipt, cancelled)
+
+    def test_cancel_archive_trigger_error_preserves_rejection_cause(self):
+        name = "cancel-archive-trigger-error"
+        runtime, calls, original, receipt, cancelled = self.cancelled_retained_outcome(name)
+        journal = runtime._settlement_journal
+        connection_context = journal._connection
+
+        # This fixture database is wholly test-owned: no SDK schema, rows,
+        # authorizer or journal configuration is changed.
+        trigger_db = sqlite3.connect(':memory:')
+        self.addCleanup(trigger_db.close)
+        trigger_db.execute('CREATE TABLE fixture_value (value INTEGER)')
+        trigger_db.execute('INSERT INTO fixture_value VALUES (0)')
+        trigger_db.execute("CREATE TRIGGER fixture_rejection BEFORE UPDATE ON fixture_value "
+                           "BEGIN SELECT RAISE(ABORT, 'archive write rejected'); END")
+        rejected = []
+
+        class RejectArchiveUpdate:
+            def __init__(self, connection):
+                self.connection = connection
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+            def execute(self, sql, *args, **kwargs):
+                if sql.startswith("UPDATE settlement_records "):
+                    # Preserve SQLite's actual exception object and extended
+                    # error code at the archive boundary; do not run the SDK UPDATE.
+                    try:
+                        return trigger_db.execute('UPDATE fixture_value SET value=1')
+                    except sqlite3.IntegrityError as error:
+                        rejected.append(error)
+                        raise
+                return self.connection.execute(sql, *args, **kwargs)
+
+        @contextmanager
+        def reject_archive_update(timeout_seconds, **kwargs):
+            with connection_context(timeout_seconds, **kwargs) as connection:
+                yield RejectArchiveUpdate(connection) if kwargs.get("write") else connection
 
         maintenance = self.cancellation_maintenance(name)
         with patch.object(journal, "_connection", side_effect=reject_archive_update):
             with self.assertRaises(sqlite3.IntegrityError) as caught:
                 self.recover_cancellation_once(runtime, maintenance)
         self.assertEqual("archive write rejected", str(caught.exception))
+        self.assertEqual(len(rejected), 1)
+        self.assertIs(caught.exception, rejected[0])
         code = getattr(caught.exception, "sqlite_errorcode", None)
         if code is not None:
-            self.assertEqual(1811, code)  # SQLITE_CONSTRAINT_TRIGGER, when Python exposes it.
+            self.assertEqual(1811, code)  # SQLITE_CONSTRAINT_TRIGGER
         self.assertIsInstance(caught.exception.__cause__, InvalidStateTransitionError)
         self.assertIn("'cancelled' -> 'succeeded'", str(caught.exception.__cause__))
         self.assertEqual(receipt, journal.inspect(name, timeout_seconds=.1)[0])

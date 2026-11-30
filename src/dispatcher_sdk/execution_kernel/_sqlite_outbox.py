@@ -93,8 +93,8 @@ class ResultOutboxMixin:
             raise ValueError("invalid result outbox state filter")
         ordered = tuple(sorted(selected))
         padded = ordered + ("__not_an_outbox_state__",) * (4 - len(ordered))
-        with self._lock:
-            rows = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            rows = connection.execute(
                 """SELECT * FROM kernel_result_outbox
                    WHERE state IN (?, ?, ?, ?)
                    ORDER BY created_at, result_id LIMIT ?""",
@@ -108,8 +108,8 @@ class ResultOutboxMixin:
     def load_result_outbox(self, result_id: str) -> dict[str, Any]:
         if type(result_id) is not str or not result_id.strip():
             raise ValueError("result_id must be a non-empty string")
-        with self._lock:
-            row = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            row = connection.execute(
                 "SELECT * FROM kernel_result_outbox WHERE result_id=?",
                 (result_id,),
             ).fetchone()
@@ -131,8 +131,8 @@ class ResultOutboxMixin:
             if len(set(values)) != len(values):
                 raise ValueError("execution_ids must be unique")
             selected = frozenset(values)
-        with self._lock:
-            rows = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            rows = connection.execute(
                 "SELECT execution_id,state,created_at FROM kernel_result_outbox "
                 "WHERE state!='delivered'"
             ).fetchall()
@@ -205,13 +205,13 @@ class ResultOutboxMixin:
             )
 
     def _reap_outbox_in_transaction(
-        self, connection: sqlite3.Connection, timestamp: float
+        self, connection: sqlite3.Connection, timestamp: float, *,
+        selection: str = "", execution_ids: tuple[str, ...] = (),
     ) -> list[str]:
         rows = connection.execute(
-            """SELECT * FROM kernel_result_outbox
-               WHERE state = 'delivering' AND lease_expires_at <= ?
-               ORDER BY created_at, result_id""",
-            (timestamp,),
+            "SELECT * FROM kernel_result_outbox WHERE state = 'delivering' AND lease_expires_at <= ?"
+            + selection + " ORDER BY created_at, result_id",
+            (timestamp, *execution_ids),
         ).fetchall()
         changed: list[str] = []
         for row in rows:
@@ -259,6 +259,7 @@ class ResultOutboxMixin:
         owner: str,
         *,
         lease_seconds: Optional[float] = None,
+        execution_ids: Sequence[str] | None = None,
     ) -> Optional[dict[str, Any]]:
         if type(owner) is not str or not owner.strip():
             raise ValueError("owner must be a non-empty string")
@@ -267,23 +268,31 @@ class ResultOutboxMixin:
             if lease_seconds is None
             else self._positive_duration(lease_seconds, "lease_seconds")
         )
+        selected = () if execution_ids is None else tuple(execution_ids)
+        if execution_ids is not None and (
+                isinstance(execution_ids, str) or not 1 <= len(selected) <= 512
+                or any(type(item) is not str or not item.strip() for item in selected)
+                or len(set(selected)) != len(selected)):
+            raise ValueError("execution_ids must contain 1 to 512 unique execution IDs")
+        selection = (" AND execution_id IN (" + ",".join("?" for _ in selected) + ")"
+                     if selected else "")
         # An empty poll must stay read-only.  Advancing the durable clock and
         # committing an otherwise empty transaction on every immediate bridge
         # pump creates needless fsync pressure.  A concurrent insert after
         # this observation is safely picked up by the next bounded pump.
-        with self._lock:
-            active = self._connection.execute(
-                """SELECT 1 FROM kernel_result_outbox
-                   WHERE state IN ('pending', 'delivering') LIMIT 1"""
+        with self._readonly_connection(None) as connection:
+            active = connection.execute(
+                "SELECT 1 FROM kernel_result_outbox WHERE state IN ('pending', 'delivering')"
+                + selection + " LIMIT 1", selected,
             ).fetchone()
         if active is None:
             return None
         with self._transaction() as (connection, timestamp):
-            self._reap_outbox_in_transaction(connection, timestamp)
+            self._reap_outbox_in_transaction(connection, timestamp, selection=selection,
+                                             execution_ids=selected)
             exhausted = connection.execute(
-                """SELECT * FROM kernel_result_outbox
-                   WHERE state = 'pending' AND attempts >= max_attempts
-                   ORDER BY created_at, result_id"""
+                "SELECT * FROM kernel_result_outbox WHERE state = 'pending' AND attempts >= max_attempts"
+                + selection + " ORDER BY created_at, result_id", selected,
             ).fetchall()
             for row in exhausted:
                 cursor = connection.execute(
@@ -293,10 +302,10 @@ class ResultOutboxMixin:
                 )
                 self._cas(cursor, "result outbox exhaustion")
             row = connection.execute(
-                """SELECT * FROM kernel_result_outbox
-                   WHERE state = 'pending' AND attempts < max_attempts AND next_attempt_at <= ?
-                   ORDER BY created_at, result_id LIMIT 1""",
-                (timestamp,),
+                "SELECT * FROM kernel_result_outbox WHERE state = 'pending' "
+                "AND attempts < max_attempts AND next_attempt_at <= ?"
+                + selection + " ORDER BY created_at, result_id LIMIT 1",
+                (timestamp, *selected),
             ).fetchone()
             if row is None:
                 return None

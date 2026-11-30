@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 
-from ._sqlite_base import encode_json
+from ._sqlite_base import MAX_SQLITE_INTEGER, encode_json
+from ._managed_claims import run_control_row
 from .errors import CASConflictError, StorageIsolationError
 
 _TAKEOVER_FIELDS = {'takeover_id', 'phase', 'operation_id', 'run_id', 'kernel_store_id',
@@ -102,8 +103,12 @@ class ControlTakeoverMixin:
                            for k in ('takeover_id', 'operation_id', 'run_id', 'kernel_store_id',
                                      'orchestrator_store_id', 'orchestrator_incarnation', 'previous_lease_id', 'new_lease_id'))
                     or any(type(c[k]) is not int or not 0 <= c[k] < (1 << 63)
-                           for k in ('generation', 'control_epoch', 'previous_fence', 'new_fence', 'max_claims', 'claims_used'))
-                    or c['new_fence'] <= c['previous_fence'] or c['claims_used'] > c['max_claims']
+                           for k in ('generation', 'control_epoch', 'previous_fence', 'new_fence', 'claims_used'))
+                    or c['claims_used'] > MAX_SQLITE_INTEGER
+                    or (c['max_claims'] is not None and
+                        (type(c['max_claims']) is not int
+                         or not c['claims_used'] <= c['max_claims'] <= MAX_SQLITE_INTEGER))
+                    or c['new_fence'] <= c['previous_fence']
                     or c['lease_held'] is not True or c['old_holder_excluded'] is not True
                     or type(c['original_decision']) is not dict
                     or (c['original_receipt'] is not None and type(c['original_receipt']) is not dict)):
@@ -140,7 +145,7 @@ class ControlTakeoverMixin:
                 if self._takeover_proof(credential, c, now) != proof or min(proof[1], c['lease_expires_at']) <= self._advance_clock(connection):
                     raise StorageIsolationError('control takeover authority expired')
                 return json.loads(previous[1])
-            control = connection.execute('SELECT generation,control_epoch,state,max_claims,claims_used,deadline_at FROM kernel_run_controls WHERE run_id=?', (c['run_id'],)).fetchone()
+            control = run_control_row(connection, c['run_id'])
             installed = connection.execute('SELECT receipt_json FROM kernel_revision_installs WHERE decision_id=? AND run_id=?', (d['decision_id'], c['run_id'])).fetchone()
             authority = connection.execute('SELECT generation,control_epoch,principal,expires_at,revoked_at FROM kernel_run_authorities WHERE run_id=?', (c['run_id'],)).fetchone()
             if identity is None or identity[0] != c['kernel_store_id'] or installed is None or control is None or authority is None:
@@ -150,7 +155,7 @@ class ControlTakeoverMixin:
                     or any(install['decision'][k] != d[k] for k in ('kernel_store_id', 'orchestrator_store_id', 'orchestrator_incarnation'))
                     or any(install['decision'][k] != d[k] for k in ('run_id', 'barrier_operation_id', 'decision_id'))
                     or install['decision']['target_generation'] != c['generation']
-                    or tuple(control[3:]) != (c['max_claims'], c['claims_used'], c['deadline_at'])
+                    or tuple(control[4:]) != (c['max_claims'], c['claims_used'], c['deadline_at'])
                     or authority[0] != c['generation'] or authority[4] is not None or authority[3] <= timestamp):
                 raise CASConflictError('takeover installation, budget or authority differs')
             if connection.execute("SELECT 1 FROM kernel_control_pause_receipts WHERE run_id=? AND json_extract(receipt_json,'$.kind')='cancellation_fence' LIMIT 1", (c['run_id'],)).fetchone():
@@ -200,7 +205,7 @@ class ControlTakeoverMixin:
                 if policy is None or json.loads(policy[0]).get('decision_id') != d['decision_id']:
                     raise CASConflictError('takeover budget policy differs')
             expected_state = ('active', c['control_epoch'] + 1) if c['phase'] == 'resume' and existing else ('paused', c['control_epoch'])
-            if (control[0], control[2], control[1]) != (c['generation'], *expected_state) or authority[1] != expected_state[1]:
+            if (control[2], control[3], control[1]) != (c['generation'], *expected_state) or authority[1] != expected_state[1]:
                 raise CASConflictError('takeover control state differs')
             if c['phase'] == 'activation' or existing is None:
                 if (authority[2], authority[3]) != (install['worker_principal'], install['worker_expires_at']):

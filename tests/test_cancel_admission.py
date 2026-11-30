@@ -28,7 +28,7 @@ class CancelAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.root = retained_directory('sdk-cancel-admission-')
         self.runtime = Kernel.open_sqlite(self.root/'kernel.sqlite3', {'unused': unused}, isolation_mode='thread')
-        self.addCleanup(self.runtime.close)
+        self.addCleanup(self.close_with_evidence)
         self.runtime.submit(self.runtime.command('unused', execution_id='parent', idempotency_key='parent',
             correlation_id='cancel-admission', timeout_seconds=5, payload={}))
         self.lease = self.runtime.kernel.claim_and_start('manual-owner', execution_id='parent')
@@ -38,6 +38,20 @@ class CancelAdmissionTests(unittest.TestCase):
         self.actual_cancel = self.runtime.kernel.cancel
         self.evidence = {'test': self.id(), 'runtime_import': runtime_module.__file__,
             'interpreter': sys.executable, 'kernel_path': self.runtime.kernel.db_path, 'records': []}
+
+    def close_with_evidence(self):
+        try:
+            self.runtime.close()
+        except BaseException as error:
+            # Preserve a close-time backlog without retrying or hiding failure.
+            self.evidence['close_failure'] = {
+                'error_type': type(error).__name__,
+                'pending_notes': list(self.runtime._diagnostic_pending),
+                'finished_producers': list(self.runtime._lifecycle_finished),
+                'diagnostic_errors': dict(self.runtime._diagnostic_errors),
+            }
+            (self.root / 'evidence.json').write_text(json.dumps(self.evidence, indent=2), encoding='utf-8')
+            raise
 
     def tearDown(self):
         self.evidence['cancel_attempts'] = self.calls
@@ -192,11 +206,13 @@ class CancelAdmissionTests(unittest.TestCase):
         before = time.monotonic()
         try:
             with patch.object(self.runtime.kernel, 'cancel', side_effect=self.observed_cancel):
-                result = self.cancel(timeout=5)
+                result = self.cancel(timeout=1)
                 cancel_completed_at = time.monotonic()
         finally:
             releaser.join(1)
         elapsed = cancel_completed_at-before
+        self.evidence['records'].append({'scenario': 'writer_release', 'original_timeout': 1,
+            'asserted_elapsed_bound': 1, 'elapsed': elapsed, 'result': result.to_dict()})
         self.assertEqual(result.state, 'cancelled')
         self.assertGreaterEqual(len(self.calls), 2)
         self.assertLess(elapsed, 1)
@@ -204,8 +220,6 @@ class CancelAdmissionTests(unittest.TestCase):
         self.assertTrue(all(call['expected_supervision'] == self.token for call in self.calls))
         self.assertTrue(all(call['at'] < before+1 for call in self.calls))
         self.assertEqual(self.calls[0]['changes_before'], self.calls[0]['changes_after'])
-        self.evidence['records'].append({'scenario': 'writer_release', 'original_timeout': 1,
-            'elapsed': elapsed, 'result': result.to_dict()})
 
     def test_persistent_writer_exhausts_original_bound_and_retains_last_busy(self):
         writer = self.writer()
@@ -331,33 +345,51 @@ class CancelAdmissionTests(unittest.TestCase):
                 writer.rollback()
                 writer.close()
 
-    def test_exact_legacy_sqlite_messages_retry_but_other_no_code_errors_do_not(self):
-        for message in ('database is locked', 'database table is locked', 'database schema is locked'):
-            with self.subTest(message=message):
-                raw = sqlite3.OperationalError(message)
-                self.assertFalse(hasattr(raw, 'sqlite_errorcode'))
-                calls = []
-                def unavailable_once(*args, **kwargs):
-                    calls.append(kwargs)
-                    if len(calls) == 1:
-                        raise raw
-                    return self.runtime.kernel.get('parent')
-                with patch.object(self.runtime.kernel, 'cancel', side_effect=unavailable_once):
-                    self.assertEqual(self.cancel().state, 'running')
-                self.assertEqual(len(calls), 2)
-                self.assertTrue(all(call['expected_supervision'] == self.token for call in calls))
-        for message, code in (('database is locked: control', None), ('disk I/O error', None),
-                              ('database is locked', 10)):
-            with self.subTest(message=message, code=code):
-                raw = sqlite3.OperationalError(message)
-                if code is not None:
-                    raw.sqlite_errorcode = code
-                with patch.object(self.runtime.kernel, 'cancel', side_effect=raw) as operation:
-                    with self.assertRaises(sqlite3.OperationalError) as caught:
-                        self.cancel()
-                self.assertIs(caught.exception, raw)
-                self.assertEqual(operation.call_count, 1)
+    def _legacy_message_retries(self, message):
+        # Each independent classifier probe owns its Runtime and close window.
+        # This stub tests retries, not actual cancellation or cleanup evidence.
+        raw = sqlite3.OperationalError(message)
+        self.assertFalse(hasattr(raw, 'sqlite_errorcode'))
+        calls = []
+        def unavailable_once(*args, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise raw
+            return self.runtime.kernel.get('parent')
+        with patch.object(self.runtime.kernel, 'cancel', side_effect=unavailable_once):
+            self.assertEqual(self.cancel().state, 'running')
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call['expected_supervision'] == self.token for call in calls))
         self.assertEqual(self.runtime.kernel.get('parent').state, 'running')
+
+    def _legacy_message_refused(self, message, code=None):
+        raw = sqlite3.OperationalError(message)
+        if code is not None:
+            raw.sqlite_errorcode = code
+        with patch.object(self.runtime.kernel, 'cancel', side_effect=raw) as operation:
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                self.cancel()
+        self.assertIs(caught.exception, raw)
+        self.assertEqual(operation.call_count, 1)
+        self.assertEqual(self.runtime.kernel.get('parent').state, 'running')
+
+    def test_exact_legacy_database_lock_retries(self):
+        self._legacy_message_retries('database is locked')
+
+    def test_exact_legacy_table_lock_retries(self):
+        self._legacy_message_retries('database table is locked')
+
+    def test_exact_legacy_schema_lock_retries(self):
+        self._legacy_message_retries('database schema is locked')
+
+    def test_nonexact_legacy_lock_is_not_retried(self):
+        self._legacy_message_refused('database is locked: control')
+
+    def test_legacy_io_error_is_not_retried(self):
+        self._legacy_message_refused('disk I/O error')
+
+    def test_sqlite_error_code_overrides_legacy_text(self):
+        self._legacy_message_refused('database is locked', 10)
 
     def test_transaction_write_followed_by_busy_is_not_retried(self):
         raw = self.actual_busy()
@@ -416,6 +448,132 @@ class CancelAdmissionTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.runtime.kernel.get('parent').state, 'recovery_required')
 
+    def test_finished_producer_drain_stops_at_deadline_and_retains_remaining(self):
+        self.runtime._lifecycle_finished.update(('finished-a', 'finished-b'))
+        clock = [1.0]
+        def finish(token, **kwargs):
+            clock[0] = 10.0
+            return True
+        try:
+            with patch.object(runtime_module.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 patch.object(self.runtime, '_settlement_journal', None), \
+                 patch.object(self.runtime.kernel, 'lifecycle_finish', side_effect=finish) as finished:
+                self.runtime._retry_diagnostic_notes(10.0)
+            self.assertEqual(finished.call_count, 1)
+            self.assertEqual(len(self.runtime._lifecycle_finished), 1)
+            self.assertNotIn(finished.call_args.args[0], self.runtime._lifecycle_finished)
+        finally:
+            self.runtime._lifecycle_finished.difference_update(('finished-a', 'finished-b'))
+
+    def test_reserve_crossing_deadline_defers_append_until_next_drain(self):
+        runtime = self.runtime
+        identity = {'execution_id': 'parent', 'attempt': self.lease.attempt, 'fence': self.lease.fence}
+        runtime._diagnostic_pending['boundary-note'] = (identity, 'phase', {'value': 1})
+        runtime._lifecycle_note_tokens['boundary-note'] = 'boundary-token'
+        clock = [1.0]
+        def reserve(*args, **kwargs):
+            clock[0] = 10.0
+            return True
+        try:
+            with patch.object(runtime_module.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 patch.object(runtime, '_settlement_journal', None), \
+                 patch.object(runtime.kernel, 'lifecycle_reserve', side_effect=reserve) as reserved, \
+                 patch.object(runtime.kernel, 'lifecycle_append', return_value=(1, True)) as appended, \
+                 patch.object(runtime.kernel, 'lifecycle_finish', return_value=True):
+                runtime._retry_diagnostic_notes(10.0)
+                self.assertEqual(reserved.call_count, 1)
+                appended.assert_not_called()
+                self.assertIn('boundary-note', runtime._diagnostic_pending)
+                clock[0] = 1.0
+                reserved.side_effect = None
+                reserved.return_value = True
+                runtime._retry_diagnostic_notes(10.0)
+                self.assertEqual(appended.call_count, 1)
+                self.assertNotIn('boundary-note', runtime._diagnostic_pending)
+        finally:
+            runtime._diagnostic_pending.pop('boundary-note', None)
+            runtime._lifecycle_note_tokens.pop('boundary-note', None)
+            runtime._lifecycle_finished.discard('boundary-token')
+            runtime._lifecycle_token_generations.pop('boundary-token', None)
+
+    def test_receiver_crossing_deadline_defers_ack_until_next_drain(self):
+        runtime = self.runtime
+        identity = {'execution_id': 'parent', 'attempt': self.lease.attempt, 'fence': self.lease.fence}
+        runtime._diagnostic_pending['boundary-note'] = (identity, 'phase', {'value': 1})
+        runtime._lifecycle_note_tokens['boundary-note'] = 'boundary-token'
+        runtime._lifecycle_enqueued.add('boundary-note')
+        event = {**identity, 'event_id': 'boundary-note', 'sequence': 1, 'phase': 'phase',
+                 'payload': {'value': 1}, 'receiver_store_id': 'fixture'}
+        clock, noted = [1.0], []
+        def receive(*args, **kwargs):
+            noted.append(args)
+            if len(noted) == 1:
+                clock[0] = 10.0
+        journal = SimpleNamespace(lifecycle_note=receive)
+        try:
+            with patch.object(runtime_module.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 patch.object(runtime, '_settlement_journal', journal), \
+                 patch.object(runtime.kernel, 'lifecycle_peek', side_effect=[event, event, None]), \
+                 patch.object(runtime.kernel, 'lifecycle_ack', return_value=True) as ack, \
+                 patch.object(runtime.kernel, 'lifecycle_finish', return_value=True):
+                runtime._retry_diagnostic_notes(10.0, priority_execution_id='parent')
+                ack.assert_not_called()
+                self.assertIn('boundary-note', runtime._diagnostic_received)
+                self.assertIn('boundary-note', runtime._diagnostic_pending)
+                clock[0] = 1.0
+                runtime._retry_diagnostic_notes(10.0, priority_execution_id='parent')
+                self.assertEqual(ack.call_count, 1)
+                self.assertEqual(len(noted), 2)
+                self.assertNotIn('boundary-note', runtime._diagnostic_pending)
+        finally:
+            runtime._diagnostic_pending.pop('boundary-note', None)
+            runtime._lifecycle_note_tokens.pop('boundary-note', None)
+            runtime._lifecycle_enqueued.discard('boundary-note')
+            runtime._diagnostic_received.discard('boundary-note')
+            runtime._lifecycle_token_generations.pop('boundary-token', None)
+
+    def test_legacy_receiver_identity_lookup_uses_remaining_deadline(self):
+        event = {'execution_id': 'parent', 'attempt': self.lease.attempt,
+                 'fence': self.lease.fence, 'event_id': 'legacy-note', 'sequence': 1,
+                 'phase': 'phase', 'payload': {}, 'receiver_store_id': None}
+        clock = [1.0]
+        def peek(**kwargs):
+            clock[0] = 10.0
+            return event
+        journal = SimpleNamespace(lifecycle_note=lambda *args, **kwargs: None)
+        with patch.object(runtime_module.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(self.runtime, '_settlement_journal', journal), \
+             patch.object(self.runtime.kernel, 'lifecycle_peek', side_effect=peek), \
+             patch.object(self.runtime.kernel, 'kernel_store_identity') as identity:
+            self.runtime._retry_diagnostic_notes(10.0)
+        identity.assert_not_called()
+
+    def test_recovery_error_with_expired_journal_evidence(self):
+        self.runtime.kernel.prepare_effect(self.lease, effect_id='unfinished', name='external', request={})
+        stages = []
+        self.runtime.cancellation_journal = SimpleNamespace(
+            _begin=lambda *args, **kwargs: 'receipt',
+            _record=lambda receipt, stage, evidence, **kwargs: stages.append(stage))
+        real_monotonic = time.monotonic
+        elapsed = [False]
+        def clock():
+            return real_monotonic() + (10 if elapsed[0] else 0)
+        def cleanup(*args, **kwargs):
+            elapsed[0] = True
+            return ()
+        with patch.object(runtime_module.time, 'monotonic', side_effect=clock), \
+             patch.object(self.runtime, 'recover_sandboxes', side_effect=cleanup), \
+             patch.object(self.runtime.kernel, 'cancel', side_effect=self.observed_cancel):
+            with self.assertRaises(EffectRecoveryRequiredError) as caught:
+                self.cancel(timeout=1)
+        self.assertIs(caught.exception, self.raw_errors[0])
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+        self.assertIn('durable evidence', str(caught.exception.__cause__))
+        self.assertIsInstance(caught.exception.__cause__.__cause__, TimeoutError)
+        self.assertIn('authority_revoked', stages)
+        self.assertNotIn('remote_cleanup', stages)
+        self.assertEqual(self.runtime.kernel.get('parent').state, 'recovery_required')
+
     def test_receipt_setup_cannot_grant_fresh_control_time(self):
         stages = []
         def slow_begin(*args, **kwargs):
@@ -435,6 +593,65 @@ class CancelAdmissionTests(unittest.TestCase):
         self.assertTrue(all(note['request_receipt_id'] == 'receipt' and note['request_persisted']
                             for note in local['notes']))
         self.assertEqual(self.runtime.kernel.get('parent').state, 'running')
+
+    def test_postcommit_evidence_uses_original_deadline_and_cleanup_still_runs(self):
+        stages, cleanup = [], []
+        self.runtime.cancellation_journal = SimpleNamespace(
+            _begin=lambda *args, **kwargs: 'receipt',
+            _record=lambda receipt, stage, evidence, **kwargs: stages.append((stage, kwargs)))
+        def slow_note(*args, **kwargs):
+            time.sleep(.18)
+            return False
+        original_cleanup = self.runtime.recover_sandboxes
+        def observed_cleanup(*args, **kwargs):
+            cleanup.append(True)
+            return original_cleanup(*args, **kwargs)
+        with patch.object(self.runtime, '_diagnostic_note', side_effect=slow_note), \
+             patch.object(self.runtime, '_retry_diagnostic_notes') as retries, \
+             patch.object(self.runtime, 'observation_journal', None), \
+             patch.object(self.runtime, 'recover_sandboxes', side_effect=observed_cleanup):
+            with self.assertRaisesRegex(RuntimeError, 'durable evidence') as caught:
+                self.cancel(timeout=.12)
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+        self.assertEqual(stages, [])
+        retries.assert_not_called()
+        self.assertEqual(cleanup, [True])
+        self.assertEqual(self.runtime.kernel.get('parent').state, 'cancelled')
+        local = self.runtime.observe('parent')['local_cancellation_diagnostics']
+        self.assertTrue({'cancellation_requested', 'cancellation_authority_revoked',
+                         'cancellation_process_cleanup', 'cancellation_remote_cleanup'} <=
+                        {note['phase'] for note in local['notes']})
+        self.assertFalse(local['persisted'])
+
+    def test_optional_diagnostics_share_one_budget_and_later_facts_stay_queued(self):
+        real_clock = time.monotonic
+        offset = [0.0]
+        note_timeouts, drains, observation_calls = [], [], []
+        real_note = self.runtime._diagnostic_note
+        def clock():
+            return real_clock() + offset[0]
+        def note(*args, **kwargs):
+            note_timeouts.append(kwargs['timeout_seconds'])
+            return real_note(*args, **kwargs)
+        def drain(deadline, **kwargs):
+            drains.append((deadline, clock(), kwargs.get('priority_execution_id')))
+            if len(drains) == 1:
+                offset[0] = .2
+        observation = SimpleNamespace(phase=lambda *args, **kwargs: observation_calls.append(args))
+        with patch.object(runtime_module.time, 'monotonic', side_effect=clock), \
+             patch.object(self.runtime, '_diagnostic_note', side_effect=note), \
+             patch.object(self.runtime, '_retry_diagnostic_notes', side_effect=drain), \
+             patch.object(self.runtime, 'observation_journal', observation):
+            result = self.cancel(timeout=1)
+        self.assertEqual(result.state, 'cancelled')
+        self.assertGreaterEqual(len(note_timeouts), 4)
+        self.assertGreater(note_timeouts[0], 0)
+        self.assertTrue(all(value == 0 for value in note_timeouts[1:]))
+        self.assertEqual(observation_calls, [])
+        phases = {item[1] for item in self.runtime._diagnostic_pending.values()}
+        self.assertTrue({'cancellation_requested', 'cancellation_authority_revoked',
+                         'cancellation_process_cleanup', 'cancellation_remote_cleanup'} <= phases)
+        self.assertTrue(all(deadline <= now for deadline, now, priority in drains[1:] if priority == 'parent'))
 
     def test_failed_cancel_local_diagnostics_are_bounded_without_journal_io(self):
         options = ObservationOptions(queue_items=2, queue_bytes=1200, query_bytes=4096)

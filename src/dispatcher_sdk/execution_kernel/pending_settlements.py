@@ -149,8 +149,25 @@ class PendingSettlements:
             token._released = True
             self._in_use -= 1
 
+    def handed_off(self, token: SettlementAdmission) -> bool:
+        """Whether this admission transferred to the exact settlement fact."""
+        self._owned(token)
+        with self._lock:
+            return token._entry is not None
+
     def identities(self) -> tuple[dict[str, Any], ...]:
         return tuple(entry.identity for entry in self.entries(limit=self._capacity))
+
+    def try_identities(self) -> tuple[dict[str, Any], ...] | None:
+        """Inspect local obligations without waiting for their storage owner."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            entries = tuple(token._entry for token in self._entries.values()
+                            if token._entry is not None)
+        finally:
+            self._lock.release()
+        return tuple(entry.identity for entry in entries)
 
     def try_pending_count(self) -> int | None:
         """Return the local retained count without delaying a stop report."""

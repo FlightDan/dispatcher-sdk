@@ -18,24 +18,25 @@ handles execution and delivery.
 7. [Troubleshooting](Troubleshooting.md): diagnose pending work, duplicates and recovery.
 8. [Integration engineering principles](Engineering-Principles.md): prepare durable deployments and evidence that can be reviewed.
 9. [Diagnostics and projections](Diagnostics-and-Projections.md): inspect deployment identity, persist events, and check work availability or cancellation.
-10. [Execution activity and supervision](https://github.com/FlightDan/dispatcher-sdk/blob/v0.7.3/docs/EXECUTION_OBSERVABILITY.md): read persisted activity, deadlines, child work and optional stall notifications.
-11. [0.7.3 release and acceptance status](Improvement-Status.md): see the SDK release record and remaining downstream acceptance work.
+10. [Execution activity and supervision](../docs/EXECUTION_OBSERVABILITY.md): read persisted activity, deadlines, child work and optional stall notifications.
+11. [Agent control (experimental 0.8.0)](Agent-Control.md): declarative `AgentApp` workflows, dependencies, groups, sessions and hybrid mounting.
+12. [0.8.0 release and acceptance status](Improvement-Status.md): see the SDK release record, `0.8.0` storage/runtime improvements and downstream acceptance scope.
 
-Coding agents should start with [DocsforAgents](https://github.com/FlightDan/dispatcher-sdk/blob/v0.7.3/DocsforAgents/README.md).
-Detailed 0.7.3 API contracts are in [docs/SDK.md](https://github.com/FlightDan/dispatcher-sdk/blob/v0.7.3/docs/SDK.md) and the
-[public API guide](https://github.com/FlightDan/dispatcher-sdk/blob/v0.7.3/docs/PUBLIC_API.md). Some detailed guides are currently in
+Coding agents should start with [DocsforAgents](../DocsforAgents/README.md).
+Detailed 0.8.0 API contracts are in [docs/SDK.md](../docs/SDK.md) and the
+[public API guide](../docs/PUBLIC_API.md). Some detailed guides are currently in
 Chinese; both language editions of this Wiki link to the same authoritative files.
 For reusable rules about versions, evidence, candidate freezing and safe object
 discovery, see the [integration engineering principles](Engineering-Principles.md).
 
 ## Version and scope
 
-These pages describe the v0.7.3 release, which requires Python 3.10 or later.
-The v0.7.2 release remains available for deployments pinned to that version.
+These pages describe the v0.8.0 release, which requires Python 3.10 or later.
+Earlier v0.7.x tags remain available for deployments pinned to older releases.
 SDK release and downstream Run acceptance are separate: real ModPort old-Run
 access, host isolation and business-flow acceptance remain pending. Read
 documentation from the same revision as your code. Older releases may lack these entry points. Before opening an existing database, read
-[storage and upgrades](https://github.com/FlightDan/dispatcher-sdk/blob/v0.7.3/docs/STORAGE_AND_UPGRADES.md).
+[storage and upgrades](../docs/STORAGE_AND_UPGRADES.md).
 
 The core uses the Python standard library and SQLite. OpenSandbox is optional and
 requires its own dependency and service. Process isolation controls execution of

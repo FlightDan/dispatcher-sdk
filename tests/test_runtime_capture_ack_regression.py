@@ -22,9 +22,11 @@ class RuntimeCaptureAckRegressionTests(unittest.TestCase):
         self.capture = _KernelBudgetCapture(None, "execution")
         self.envelope = BudgetEnvelope((), sample_clock())
 
-    def timeout(self, token=None, captured=None):
+    def timeout(self, token=None, captured=None, *, owner=None):
         error = BudgetClockUnknownError("budget_clock_capture_failed")
         error.__cause__ = TimeoutError("capture admission timed out")
+        if token is not None:
+            error.__cause__.budget_sample_owner = self.capture if owner is None else owner
         error.budget_sample_token = token
         error.budget_sample_envelope = captured
         return error
@@ -34,8 +36,21 @@ class RuntimeCaptureAckRegressionTests(unittest.TestCase):
             self.capture if capture is None else capture, error, checkpoint)
 
     def test_exact_ack_retires_transient_sample(self):
+        self.capture._captured("sample-1", self.envelope)
+        self.capture._acknowledged("sample-1", self.envelope)
         self.assertTrue(self.confirmed(self.timeout("sample-1", self.envelope),
                                        {"state": "confirmed", "token": "sample-1"}))
+
+    def test_matching_token_cannot_retire_foreign_or_chained_error(self):
+        self.capture._captured("sample-1", self.envelope)
+        self.capture._acknowledged("sample-1", self.envelope)
+        checkpoint = {"state": "confirmed", "token": "sample-1"}
+        self.assertFalse(self.confirmed(self.timeout("sample-1", self.envelope, owner=object()), checkpoint))
+        different_sample = BudgetEnvelope((), sample_clock())
+        self.assertFalse(self.confirmed(self.timeout("sample-1", different_sample), checkpoint))
+        error = self.timeout()
+        error.__cause__.__cause__ = ValueError("storage cleanup was not confirmed")
+        self.assertFalse(self.confirmed(error, checkpoint))
 
     def test_proven_unarmed_timeout_retires_without_token(self):
         self.assertTrue(self.confirmed(self.timeout(), {"state": "confirmed"}))
@@ -139,7 +154,7 @@ class RuntimeCaptureAckRegressionTests(unittest.TestCase):
             token = kernel._begin_budget_sample("execution", timeout_seconds=1, _owner=owner)
             captured = original.recheckpoint(sample=sample_clock(wall_time=original.checkpoint.wall_at + 3))
             owner._captured(token, captured)
-            error = self.timeout(token, captured)
+            error = self.timeout(token, captured, owner=owner)
             errors = []
             def maintenance():
                 try:

@@ -16,15 +16,16 @@ from typing import Any, Sequence
 from ..execution_kernel import ExecutionCommandV2
 from ..execution_kernel.cancellation import CancellationJournal, inspect_cancellation_journal
 from .cancellation import _sandbox_facts
-from .contracts import (CommandConflict, OrchestrationError, RevisionConflict, TERMINAL,
+from .claim_limit import claim_control_value
+from .contracts import (CommandConflict, CommandReceiptExpired, OrchestrationError, RevisionConflict, TERMINAL,
                         canonical, clone, digest, identifier, integer, validate_operation)
 from .reducer import reduce_operation
 from .types import RunSnapshot
 
 
 def _revision_projection(connection, run_id):
-    """Read only a bounded inline projection; referenced or large content is unknown."""
-    from ..content import CONTENT_PREFIX, decode_value
+    """Read only a bounded inline projection; referenced or large content up to limit is decoded safely."""
+    from ..content import ContentReadBudget, ContentSizeLimitError, decode_value
     limit = 65536
     revision = connection.execute("SELECT revision FROM sdk_runs WHERE run_id=?", (run_id,)).fetchone()
     row = connection.execute("SELECT value FROM sdk_run_items WHERE run_id=? AND section='root' "
@@ -33,18 +34,16 @@ def _revision_projection(connection, run_id):
     if revision is None or row is None:
         raise OrchestrationError("revision projection is missing or exceeds the bounded read limit")
     encoded = row[0]
-    if encoded.startswith(CONTENT_PREFIX):
-        try:
-            root = json.loads(encoded[len(CONTENT_PREFIX):])
-            def has_reference(node):
-                if not isinstance(node, list):
-                    return False
-                return bool(node and node[0] == "ref") or any(has_reference(child) for child in node)
-            if has_reference(root):
-                raise OrchestrationError("revision projection references external content")
-        except (ValueError, RecursionError) as exc:
-            raise OrchestrationError("revision projection is invalid") from exc
-    value = decode_value(connection, encoded, max_logical_bytes=limit, max_encoded_bytes=limit)
+    try:
+        value = decode_value(
+            connection,
+            encoded,
+            max_logical_bytes=limit,
+            max_encoded_bytes=limit * 2,
+            read_budget=ContentReadBudget(limit * 2),
+        )
+    except ContentSizeLimitError as exc:
+        raise OrchestrationError("revision projection exceeds bounded read limit") from exc
     return {"revision": revision[0], "application_state": value}
 
 
@@ -86,13 +85,17 @@ def _known_orchestrator_control_lease(connection, operation_id, original, bindin
                               (operation_id, binding[1], binding[0])).fetchone() is not None
 
 
-def _check_takeover_budget(connection, operation_id, gate):
+def _check_takeover_budget(connection, operation_id, gate, *, allow_claim_progress=False):
     row = connection.execute("SELECT claim FROM sdk_control_lease_takeovers WHERE operation_id=? AND resolution IS NULL "
                              "AND kernel_receipt IS NOT NULL ORDER BY new_fence DESC LIMIT 1", (operation_id,)).fetchone()
     if row is None:
         return
     claim = json.loads(row[0])
-    if type(gate) is not dict or any(gate.get(key) != claim[key] for key in ("max_claims", "claims_used", "deadline_at")):
+    if (type(gate) is not dict or type(gate.get("claims_used")) is not int
+            or any(key not in gate or gate[key] != claim[key] for key in ("max_claims", "deadline_at"))):
+        raise RevisionConflict("control takeover budget facts changed")
+    used, original = gate["claims_used"], claim["claims_used"]
+    if used < original or (used != original and not allow_claim_progress):
         raise RevisionConflict("control takeover budget facts changed")
 
 
@@ -179,7 +182,7 @@ class ManagedRunMixin:
                 if (old["run_id"], old["kind"], old["authorized_principal"], old["delegation_id"], old["kernel_store_id"]) != (
                         adoption["run_id"], "pause", principal, delegation_id, kernel_id):
                     raise CommandConflict("adoption pause operation differs")
-                return dict(old)
+                return claim_control_value(connection, old)
             run = connection.execute("SELECT revision,state FROM sdk_runs WHERE run_id=?", (adoption["run_id"],)).fetchone()
             control = connection.execute("SELECT * FROM sdk_managed_runs WHERE run_id=?", (adoption["run_id"],)).fetchone()
             if (run is None or tuple(run) != (adoption["source_revision"], "running") or control is None or
@@ -191,7 +194,8 @@ class ManagedRunMixin:
             connection.execute("INSERT INTO sdk_control_operations VALUES(?,?,'pause',?,?,?,?,?,?,?,?,?,?,'preparing',NULL,NULL,NULL,NULL,NULL,?,?)",
                 (adoption_id, adoption["run_id"], run["revision"], 0, control["generation"], control["max_claims"], control["deadline_at"],
                  identity[0], identity[1], kernel_id, principal, delegation_id, now, now))
-            return dict(connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (adoption_id,)).fetchone())
+            return claim_control_value(connection, connection.execute(
+                "SELECT * FROM sdk_control_operations WHERE operation_id=?", (adoption_id,)).fetchone())
 
     def _authorize_control_continuation(self, operation_id, credential, delegation_id):
         from .control_authorization import ControlAuthorizer
@@ -270,7 +274,7 @@ class ManagedRunMixin:
                 ).fetchone()
                 if transition is None or tuple(transition) != (encoded_drain, "drain" if drain_ids else "interrupt"):
                     raise CommandConflict("control operation drain selection changed")
-                return dict(old)
+                return claim_control_value(connection, old)
             run = connection.execute("SELECT revision,state FROM sdk_runs WHERE run_id=?", (run_id,)).fetchone()
             control = connection.execute("SELECT * FROM sdk_managed_runs WHERE run_id=?", (run_id,)).fetchone()
             if run is None or control is None or run["state"] != "running":
@@ -295,23 +299,21 @@ class ManagedRunMixin:
                  identity[0], identity[1], kernel_store_id,
                  principal, delegation_id, now, now),
             )
-            return dict(connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
+            return claim_control_value(connection, connection.execute(
+                "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
 
     def complete_cross_store_pause_participant(self, operation_id: str, *, credential,
                                                 delegation_id: str | None = None) -> dict[str, Any]:
         """Record the Kernel's local paused receipt, without asserting global pause."""
         identifier(operation_id, "operation_id")
         authorizer, verified = self._authorize_control_continuation(operation_id, credential, delegation_id)
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             operation = connection.execute(
                 "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)
             ).fetchone()
             identity = connection.execute(
                 "SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1"
             ).fetchone()
-        finally:
-            connection.close()
         if operation is None or operation["kind"] != "pause" or operation["kernel_receipt"] is None:
             raise OrchestrationError("Kernel pause barrier receipt is required")
         if identity is None or tuple(identity) != (operation["orchestrator_store_id"], operation["orchestrator_incarnation"]):
@@ -346,7 +348,8 @@ class ManagedRunMixin:
                 "UPDATE sdk_control_operations SET kernel_pause_receipt=?,updated_at=? WHERE operation_id=?",
                 (canonical(receipt), float(self.clock()), operation_id),
             )
-            return dict(connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
+            return claim_control_value(connection, connection.execute(
+                "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
 
     def prepare_cross_store_pause(self, operation_id: str, *, credential,
                                    delegation_id: str | None = None) -> dict[str, Any]:
@@ -362,14 +365,11 @@ class ManagedRunMixin:
         if not callable(participant_identity):
             raise OrchestrationError("Kernel participant identity is unknown")
         kernel_store_id = participant_identity()
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             observed = connection.execute(
                 "SELECT run_id,source_epoch,generation,kernel_store_id FROM sdk_control_operations WHERE operation_id=?",
                 (operation_id,),
             ).fetchone()
-        finally:
-            connection.close()
         if observed is None or observed["kernel_store_id"] != kernel_store_id:
             raise OrchestrationError("control operation Kernel identity changed or is unknown")
         gate_reader = getattr(self.kernel, "get_run_control", None)
@@ -400,7 +400,7 @@ class ManagedRunMixin:
             if control is None or tuple(control) not in valid_local:
                 raise RevisionConflict("Orchestrator pause barrier changed")
             if operation["phase"] == "prepared":
-                return dict(operation)
+                return claim_control_value(connection, operation)
             pending = connection.execute(
                 "SELECT o.sequence,json_extract(o.payload,'$.execution_id') AS execution_id,p.state,p.kernel_store_id "
                 "FROM sdk_outbox o LEFT JOIN sdk_dispatch_permits p ON p.sequence=o.sequence "
@@ -454,22 +454,20 @@ class ManagedRunMixin:
                 "UPDATE sdk_control_operations SET phase='prepared',prepared_evidence=?,updated_at=? WHERE operation_id=?",
                 (canonical(evidence), float(self.clock()), operation_id),
             )
-            return dict(connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
+            return claim_control_value(connection, connection.execute(
+                "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
 
     def finalize_cross_store_pause(self, operation_id: str, *, credential,
                                    delegation_id: str | None = None) -> dict[str, Any]:
         """Record the local paused control; cleanup and isolation remain separate facts."""
         identifier(operation_id, "operation_id")
         authorizer, verified = self._authorize_control_continuation(operation_id, credential, delegation_id)
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             operation = connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone()
-        finally:
-            connection.close()
-        if operation is None or operation["phase"] != "prepared":
-            raise OrchestrationError("prepared pause decision is required")
-        if operation["orchestrator_pause_receipt"] is not None:
-            return dict(operation)
+            if operation is None or operation["phase"] != "prepared":
+                raise OrchestrationError("prepared pause decision is required")
+            if operation["orchestrator_pause_receipt"] is not None:
+                return claim_control_value(connection, operation)
         participant = self.kernel
         identity_reader = getattr(participant, "kernel_store_identity", None)
         gate_reader = getattr(participant, "get_run_control", None)
@@ -486,7 +484,7 @@ class ManagedRunMixin:
             if current is None or current["phase"] != "prepared" or self.kernel is not participant:
                 raise RevisionConflict("pause operation or Kernel participant changed")
             if current["orchestrator_pause_receipt"] is not None:
-                return dict(current)
+                return claim_control_value(connection, current)
             identity = connection.execute("SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1").fetchone()
             if identity is None or tuple(identity) != (current["orchestrator_store_id"], current["orchestrator_incarnation"]):
                 raise OrchestrationError("Orchestrator participant identity changed")
@@ -505,7 +503,8 @@ class ManagedRunMixin:
                        "kernel_observation": "non_atomic", "cleanup": "unknown"}
             connection.execute("UPDATE sdk_control_operations SET orchestrator_pause_receipt=?,updated_at=? WHERE operation_id=?",
                                (canonical(receipt), now, operation_id))
-            return dict(connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
+            return claim_control_value(connection, connection.execute(
+                "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
 
     def capture_cross_store_pause_page(self, operation_id: str, *, credential,
                                        delegation_id: str | None = None, round_id: int = 0,
@@ -518,8 +517,7 @@ class ManagedRunMixin:
             integer(max_items, "max_items")
         if max_items is not None and not 1 <= max_items <= 1000:
             raise OrchestrationError("capture page size must be between 1 and 1000")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             operation = connection.execute(
                 "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)
             ).fetchone()
@@ -534,8 +532,6 @@ class ManagedRunMixin:
                 "SELECT receipt FROM sdk_control_capture_pages WHERE operation_id=? AND round_id=? "
                 "ORDER BY page DESC LIMIT 1", (operation_id, round_id - 1),
             ).fetchone()
-        finally:
-            connection.close()
         if operation is None or operation["kernel_pause_receipt"] is None:
             raise OrchestrationError("local Kernel pause receipt is required")
         if identity is None or tuple(identity) != (operation["orchestrator_store_id"], operation["orchestrator_incarnation"]):
@@ -1154,6 +1150,7 @@ class ManagedRunMixin:
             if (control is None or tuple(control) != ("paused", decision["source_epoch"], decision["source_generation"])
                     or operation["orchestrator_pause_receipt"] is None):
                 raise RevisionConflict("revision source control changed")
+            operation = claim_control_value(connection, operation)
         declaration = json.loads(decision["decision"])
         streamed = declaration.get("stream_version") == 1
         envelope = {"decision_id": operation_id, "operation_id": operation_id,
@@ -1186,6 +1183,9 @@ class ManagedRunMixin:
         if (type(receipt) is not dict or receipt.get("kind") != "paused_revision_install" or
                 type(receipt.get("decision")) is not dict or canonical(receipt["decision"]) != canonical(envelope) or receipt.get("activation") != "closed" or
                 receipt.get("target_control_epoch") != decision["source_epoch"] + 1 or
+                "max_claims" not in receipt or
+                (operation["max_claims"] is None and
+                 ("max_claims" not in barrier or barrier["max_claims"] is not None)) or
                 (receipt.get("claims_used"), receipt.get("max_claims"), receipt.get("deadline_at")) !=
                 (barrier.get("claims_used"), operation["max_claims"], operation["deadline_at"])):
             raise OrchestrationError("Kernel revision receipt differs from the committed decision or budget")
@@ -1759,7 +1759,7 @@ class ManagedRunMixin:
             if entry["kernel_receipt"] is not None and canonical(observed) != entry["kernel_receipt"]:
                 raise RevisionConflict("stored Kernel control receipt differs")
             gate = gate_reader(source["run_id"])
-            if type(gate) is not dict:
+            if type(gate) is not dict or any(key not in gate for key in ("max_claims", "claims_used", "deadline_at")):
                 raise RevisionConflict("Kernel control budget is unknown")
             with self._transaction() as connection:
                 _check_takeover_budget(connection, operation_id, gate)
@@ -1767,8 +1767,8 @@ class ManagedRunMixin:
                      "control_epoch": original["expected_control_epoch"], "original_decision": original, "original_receipt": observed,
                      "previous_lease_id": previous[0], "previous_fence": previous[1], "new_lease_id": lease["lease_id"],
                      "new_fence": lease["lease_fence"], "lease_expires_at": lease["expires_at"], "lease_held": True,
-                     "old_holder_excluded": True, "max_claims": gate.get("max_claims"), "claims_used": gate.get("claims_used"),
-                     "deadline_at": gate.get("deadline_at")}
+                     "old_holder_excluded": True, "max_claims": gate["max_claims"], "claims_used": gate["claims_used"],
+                     "deadline_at": gate["deadline_at"]}
             if len(canonical(claim).encode("utf-8")) > 1048576:
                 raise OrchestrationError("control takeover exceeds limit")
             observe_control_clock(self)
@@ -1879,7 +1879,10 @@ class ManagedRunMixin:
                 (source["run_id"], generation),
             ).fetchone():
                 raise RevisionConflict("cancellation intent prevents resume")
-            _check_takeover_budget(connection, operation_id, gate_reader(source["run_id"]))
+            completed = connection.execute("SELECT orchestrator_receipt IS NOT NULL FROM sdk_revision_resumes "
+                                           "WHERE operation_id=?", (operation_id,)).fetchone()
+            _check_takeover_budget(connection, operation_id, gate_reader(source["run_id"]),
+                                   allow_claim_progress=bool(completed and completed[0]))
         receipt = resume(resume_credential, worker_credential=worker_credential, expected_decision=envelope)
         if (type(receipt) is not dict or receipt.get("kind") != "revision_resume" or type(receipt.get("decision")) is not dict or
                 _control_decision_without_lease(receipt["decision"]) != _control_decision_without_lease(envelope)):
@@ -1907,7 +1910,8 @@ class ManagedRunMixin:
             control = connection.execute("SELECT control_state,control_epoch,generation FROM sdk_managed_runs WHERE run_id=?", (source["run_id"],)).fetchone()
             gate_reader = getattr(participant, "get_run_control", None)
             gate = gate_reader(source["run_id"]) if callable(gate_reader) else None
-            _check_takeover_budget(connection, operation_id, gate)
+            _check_takeover_budget(connection, operation_id, gate,
+                                   allow_claim_progress=current is not None and current["orchestrator_receipt"] is not None)
             if (current is None or _control_decision_without_lease(json.loads(current["envelope"])) != _control_decision_without_lease(envelope) or
                     not _known_orchestrator_control_lease(connection, operation_id, json.loads(current["envelope"]), (receipt["decision"].get("lease_id"), receipt["decision"].get("lease_fence"))) or
                     _effective_orchestrator_control_lease(connection, operation_id, json.loads(current["envelope"])) != (lease["lease_id"], lease["lease_fence"]) or self.kernel is not participant or
@@ -2146,8 +2150,10 @@ class ManagedRunMixin:
         """Stage one host-attested membership page while keeping both gates closed.
 
         The host verifier must establish continuous exclusive writer isolation,
-        membership completeness and the authoritative consumed budget. A staged
-        page with no Kernel receipt is recoverable and may already be installed.
+        membership completeness and the authoritative integer consumed count.
+        Set ``max_claims`` to ``None`` for an attested unlimited legacy claim
+        policy. The absolute deadline still applies. A staged page with no
+        Kernel receipt is recoverable and may already be installed.
         """
         from .control_authorization import ControlAuthorizer
         required = {"operation_id", "run_id", "kernel_store_id", "orchestrator_store_id",
@@ -2162,9 +2168,13 @@ class ManagedRunMixin:
         identifier(run_id, "run_id")
         integer(page, "page_seq")
         integer(expected_run_revision, "expected_run_revision")
-        for key in ("generation", "claims_used", "max_claims"):
+        for key in ("generation", "claims_used"):
             integer(manifest[key], key)
-        if (manifest["claims_used"] > manifest["max_claims"] or type(manifest["membership"]) is not list
+        claim_limit = manifest["max_claims"]
+        if claim_limit is not None:
+            integer(claim_limit, "max_claims")
+        if ((claim_limit is not None and not manifest["claims_used"] <= claim_limit < (1 << 63))
+                or type(manifest["membership"]) is not list
                 or len(manifest["membership"]) > 512 or type(manifest["membership_complete"]) is not bool
                 or manifest["isolation_held"] is not True or type(manifest["deadline_at"]) not in (float, int)
                 or not math.isfinite(manifest["deadline_at"]) or manifest["deadline_at"] <= 0):
@@ -2178,7 +2188,7 @@ class ManagedRunMixin:
                 raise OrchestrationError("invalid adoption evidence identity")
         if (type(manifest["isolation_expires_at"]) not in (int, float) or
                 not math.isfinite(manifest["isolation_expires_at"]) or manifest["isolation_expires_at"] <= float(self.clock()) or
-                any(manifest[key] > (1 << 63) - 1 for key in ("generation", "claims_used", "max_claims", "page_seq"))):
+                any(manifest[key] >= (1 << 63) for key in ("generation", "claims_used", "page_seq"))):
             raise OrchestrationError("adoption evidence is expired or out of range")
         members = manifest["membership"]
         ids = []
@@ -2235,7 +2245,8 @@ class ManagedRunMixin:
                     raise OrchestrationError("legacy adoption must start with an unmanaged Run and page zero")
                 connection.execute("INSERT INTO sdk_managed_runs VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (run_id, "legacy-adoption:" + op, "legacy-adoption:" + op, "paused", 0,
-                     manifest["generation"], manifest["max_claims"], manifest["deadline_at"], now, now))
+                     manifest["generation"], 0 if claim_limit is None else claim_limit,
+                     manifest["deadline_at"], now, now))
                 connection.execute("INSERT INTO sdk_managed_control_transitions VALUES(?,?,?,?,?,?,?)",
                     (run_id, 0, "paused", manifest["generation"], "[]", None, now))
                 connection.execute("INSERT INTO sdk_legacy_adoptions VALUES(?,?,?,?,'staging',?,?)",
@@ -2297,12 +2308,9 @@ class ManagedRunMixin:
         if type(authorizer) is not ControlAuthorizer or authorizer.orchestrator is not self:
             raise OrchestrationError("trusted control authorizer is required")
         verified = authorizer.verify(credential)
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             operation = connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone()
             decision = connection.execute("SELECT * FROM sdk_revision_decisions WHERE operation_id=?", (operation_id,)).fetchone()
-        finally:
-            connection.close()
         if operation is None or decision is None or decision["kernel_install_receipt"] is None:
             raise OrchestrationError("Kernel revision installation receipt is required")
         participant = self.kernel
@@ -2376,8 +2384,7 @@ class ManagedRunMixin:
         """Replay the Kernel close; a missing or failed receipt remains preparing."""
         identifier(operation_id, "operation_id")
         authorizer, verified = self._authorize_control_continuation(operation_id, credential, delegation_id)
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             operation = connection.execute(
                 "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)
             ).fetchone()
@@ -2390,8 +2397,8 @@ class ManagedRunMixin:
                 (operation["run_id"], operation["source_epoch"] + 1),
             ).fetchone()
             adoption = connection.execute("SELECT phase FROM sdk_legacy_adoptions WHERE operation_id=?", (operation_id,)).fetchone()
-        finally:
-            connection.close()
+            if operation is not None:
+                operation = claim_control_value(connection, operation)
         if operation is None or operation["kind"] != "pause":
             raise OrchestrationError("unknown cross-store pause operation")
         if transition is None or transition["generation"] != operation["generation"]:
@@ -2431,7 +2438,7 @@ class ManagedRunMixin:
                     operation_id, operation["run_id"], operation["generation"],
                     operation["source_epoch"], operation["source_epoch"] + 1):
                 raise OrchestrationError("Kernel pause receipt does not match the control operation")
-            if (receipt.get("max_claims"), receipt.get("deadline_at")) != (
+            if "max_claims" not in receipt or (receipt["max_claims"], receipt.get("deadline_at")) != (
                     operation["max_claims"], operation["deadline_at"]):
                 raise OrchestrationError("Kernel pause receipt budget does not match the Run")
             if receipt.get("drain_execution_ids", []) != drain_ids:
@@ -2462,7 +2469,8 @@ class ManagedRunMixin:
                 "UPDATE sdk_control_operations SET kernel_receipt=?,error=NULL,updated_at=? WHERE operation_id=?",
                 (canonical(receipt), float(self.clock()), operation_id),
             )
-            return dict(connection.execute("SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
+            return claim_control_value(connection, connection.execute(
+                "SELECT * FROM sdk_control_operations WHERE operation_id=?", (operation_id,)).fetchone())
 
     def _managed_kernel_in_transaction(self, name: str):
         """Return the Kernel's participant writer for a co-located store.
@@ -2577,11 +2585,96 @@ class ManagedRunMixin:
             self._write_receipt(connection, run_id, "managed-create", spec_digest, state)
             return self._load(connection, run_id)
 
+    def register_cross_store_managed_run(
+        self, run_id: str, *, request_id: str,
+        definition: Any, max_claims: int | None, deadline_at: float,
+        input: Any = None, application_state: Any = None,
+        task_commands: Sequence[tuple[str, ExecutionCommandV2, list[str]]] = (),
+        credential, adoption_credential, worker_credential,
+        expected_adoption: dict[str, Any],
+        delegation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create and durably stage a paused split-store managed Run at generation 0."""
+        for label, value in (("run_id", run_id), ("request_id", request_id)):
+            identifier(value, label)
+        if max_claims is not None:
+            integer(max_claims, "max_claims")
+            if max_claims > (1 << 63) - 1:
+                raise OrchestrationError("max_claims exceeds SQLite integer range")
+        if (type(deadline_at) not in (int, float)
+                or not math.isfinite(deadline_at) or deadline_at <= 0):
+            raise OrchestrationError("deadline_at must be finite and positive")
+        kernel_path = getattr(self.kernel, "db_path", None)
+        if kernel_path is None or str(Path(kernel_path).resolve()) == self.db_path:
+            raise OrchestrationError("cross-store registration requires a separate durable Kernel")
+        frozen_definition = clone(definition)
+        frozen_input = clone(input)
+        frozen_app_state = clone(application_state)
+        frozen_commands = []
+        for task_id, command, dependencies in task_commands:
+            identifier(task_id, "task_id")
+            if type(command) is not ExecutionCommandV2:
+                raise OrchestrationError("managed task command must be ExecutionCommandV2")
+            if not command.execution_id.startswith("sdk-managed:") or command.correlation_id != run_id:
+                raise OrchestrationError("managed command identity differs from Run")
+            if type(dependencies) is not list:
+                raise OrchestrationError("dependencies must be a list")
+            frozen_commands.append([task_id, command.to_dict(), list(dependencies)])
+        frozen_commands = _topological_commands(frozen_commands)
+        spec_digest = digest({
+            "kind": "cross_store_managed_create",
+            "input": frozen_input, "definition": frozen_definition,
+            "application_state": frozen_app_state,
+            "commands": frozen_commands,
+            "max_claims": max_claims,
+            "deadline_at": float(deadline_at),
+        })
+        command_id = "managed-cross-store-create:" + request_id
+        with self._transaction() as connection:
+            replay = self._replay(connection, run_id, command_id, spec_digest)
+            if replay is None:
+                if connection.execute("SELECT 1 FROM sdk_runs WHERE run_id=?", (run_id,)).fetchone():
+                    raise CommandConflict("Run identity is already in use")
+                state: RunSnapshot = {
+                    "run_id": run_id, "revision": 0, "state": "running", "generation": 0,
+                    "input": frozen_input, "definition": frozen_definition,
+                    "application_state": frozen_app_state, "tasks": {}, "waits": {}, "signals": {},
+                }
+                connection.execute("INSERT INTO sdk_runs VALUES(?,?,?)", (run_id, 0, "running"))
+                registrations = []
+                for task_id, command, dependencies in frozen_commands:
+                    reduce_operation(state, {"kind": "add_task", "task_id": task_id,
+                                             "command": command, "dependencies": dependencies})
+                    registrations.append((task_id, 0, state["tasks"][task_id]["attempts"][0]))
+                self._register_executions(connection, state, registrations)
+                intents = []
+                for task_id, _, dependencies in frozen_commands:
+                    if not dependencies:
+                        intents.extend(reduce_operation(state, {"kind": "dispatch", "task_id": task_id}))
+                for ordinal, intent in enumerate(intents):
+                    intent["generation"] = 0
+                    connection.execute(
+                        "INSERT INTO sdk_outbox(run_id,command_id,ordinal,payload) VALUES(?,?,?,?)",
+                        (run_id, command_id, ordinal, canonical(intent)),
+                    )
+                self._save(connection, state)
+                self._event(connection, state, "managed.created", {
+                    "request_id": request_id, "spec_digest": spec_digest,
+                    "task_count": len(frozen_commands), "control_state": "paused",
+                    "cross_store": True,
+                })
+                self._write_receipt(connection, run_id, command_id, spec_digest, state)
+        adoption = self.adopt_legacy_page(
+            expected_adoption, expected_run_revision=0, credential=credential,
+            adoption_credential=adoption_credential, worker_credential=worker_credential,
+            delegation_id=delegation_id,
+        )
+        return {"snapshot": self.get_run(run_id), "adoption": adoption}
+
     def get_managed_control(self, run_id: str) -> dict[str, Any]:
         """Read the durable control row without loading task history."""
         identifier(run_id, "run_id")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             row = connection.execute(
                 "SELECT run_id,request_id,spec_digest,control_state,control_epoch,generation,"
                 "max_claims,deadline_at,created_at,updated_at FROM sdk_managed_runs WHERE run_id=?",
@@ -2589,9 +2682,7 @@ class ManagedRunMixin:
             ).fetchone()
             if row is None:
                 raise OrchestrationError("Run is not registered for managed control")
-            return dict(row)
-        finally:
-            connection.close()
+            return claim_control_value(connection, row)
 
     @staticmethod
     def _dispatch_accepted_tasks(state: RunSnapshot) -> tuple[list[dict], set[tuple[str, str]]]:
@@ -2644,7 +2735,13 @@ class ManagedRunMixin:
                 "SELECT digest,response FROM sdk_managed_commands WHERE run_id=? AND request_id=?",
                 (run_id, request_id),
             ).fetchone()
-            if receipt is not None:
+            if receipt is None:
+                if connection.execute(
+                    "SELECT 1 FROM sdk_retention_times WHERE category='expired_command' AND record_key=?",
+                    (canonical([run_id, request_id]),),
+                ).fetchone() is not None:
+                    raise CommandReceiptExpired(run_id, request_id)
+            else:
                 if receipt["digest"] != fingerprint:
                     raise CommandConflict("managed request identity already has different content")
                 return self._load_at(connection, run_id, json.loads(receipt["response"])["revision"])
@@ -2733,7 +2830,13 @@ class ManagedRunMixin:
                 "SELECT digest,response FROM sdk_managed_commands WHERE run_id=? AND request_id=?",
                 (run_id, request_id),
             ).fetchone()
-            if receipt is not None:
+            if receipt is None:
+                if connection.execute(
+                    "SELECT 1 FROM sdk_retention_times WHERE category='expired_command' AND record_key=?",
+                    (canonical([run_id, request_id]),),
+                ).fetchone() is not None:
+                    raise CommandReceiptExpired(run_id, request_id)
+            else:
                 if receipt["digest"] != fingerprint:
                     raise CommandConflict("managed request identity already has different content")
                 return json.loads(receipt["response"])
@@ -3065,8 +3168,7 @@ class ManagedRunMixin:
         integer(limit, "limit")
         if not 1 <= limit <= 100:
             raise OrchestrationError("limit must be between 1 and 100")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             rows = connection.execute(
                 "SELECT control_epoch,control_state,generation,drain_execution_ids,pause_mode "
                 "FROM sdk_managed_control_transitions WHERE run_id=? AND control_epoch>? "
@@ -3079,5 +3181,3 @@ class ManagedRunMixin:
                           "pause_mode": row["pause_mode"],
                           "drain_execution_ids": json.loads(row["drain_execution_ids"])}
                          for row in rows)
-        finally:
-            connection.close()

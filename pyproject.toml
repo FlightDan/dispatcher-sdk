@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dispatcher-sdk"
-version = "0.7.3"
+version = "0.8.0"
 description = "Durable local execution and explicit task orchestration with SQLite"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,7 +26,11 @@ Issues = "https://github.com/FlightDan/dispatcher-sdk/issues"
 Documentation = "https://github.com/FlightDan/dispatcher-sdk#readme"
 
 [project.optional-dependencies]
+agents = ["PyYAML>=6.0.2,<7"]
 opensandbox = ["opensandbox==0.1.16"]
+
+[project.scripts]
+dispatcher-agents = "dispatcher_sdk.agents.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -1,6 +1,7 @@
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import replace
+from types import SimpleNamespace
 import json
 import threading
 import time
@@ -221,10 +222,12 @@ class HostStopReportTests(unittest.TestCase):
 
     def test_runtime_stop_request_uses_the_original_monotonic_budget(self):
         now = [10.0]
+        requested = threading.Event()
 
         class Runtime(ClosingRuntime):
             def request_stop(self):
                 now[0] += 0.04
+                requested.set()
 
         class Coordinator:
             def __init__(self):
@@ -242,23 +245,46 @@ class HostStopReportTests(unittest.TestCase):
         host = RuntimeHost(runtime, Bridge())
         coordinator = Coordinator()
         host._coordinator = coordinator
+        # This synthetic coordinator represents a coordinator that entered.
+        host._coordinator_entered.set()
         host._state = "running"
-        with patch(
-            "dispatcher_sdk.execution_kernel.host.time.monotonic",
-            side_effect=lambda: now[0],
-        ):
-            self.assertFalse(host.stop(timeout=0.1))
+        request_once = host._request_runtime_stop_once
+
+        def request_and_observe(*, wait=True, deadline=None):
+            admitted = request_once(wait=wait, deadline=deadline)
+            if not requested.wait(1):
+                raise AssertionError("runtime stop request did not enter")
+            return admitted
+
+        try:
+            host_time = SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})
+            with patch("dispatcher_sdk.execution_kernel.host.time", host_time), \
+                    patch.object(host, "_request_runtime_stop_once", side_effect=request_and_observe):
+                self.assertFalse(host.stop(timeout=0.1))
+        finally:
+            owner = host._runtime_stop_owner
+            if owner is not None:
+                owner.join(1)
+                self.assertFalse(owner.is_alive())
         self.assertAlmostEqual(coordinator.joins[0], 0.05)
         self.assertAlmostEqual(coordinator.joins[1], 0.01)
 
     def test_runtime_close_timeout_report_is_live_json_and_retry_completes(self):
         runtime = ClosingRuntime(block_close=True)
+        startup_completed = threading.Event()
+
+        def observe_running():
+            startup_completed.set()
+            return False
+
         host = RuntimeHost(
             runtime, Bridge(), worker_count=1, pump_interval=0.01,
-            sweep_interval=1.0,
+            sweep_interval=1.0, progress_hook=observe_running,
         ).start()
         try:
+            self.assertTrue(startup_completed.wait(1))
             self.assertFalse(host.stop(timeout=0.05))
+            self.assertTrue(runtime.close_entered.is_set())
             report = host.stop_report
             self.assertIsNotNone(report)
             self.assertEqual(report.scope, "runtime_host")
@@ -285,6 +311,7 @@ class HostStopReportTests(unittest.TestCase):
             self.assertFalse(completed.can_continue_waiting)
         finally:
             runtime.close_release.set()
+            host.stop(timeout=1.0)
 
     def test_notification_only_timeout_attaches_scoped_report(self):
         runtime = ClosingRuntime()

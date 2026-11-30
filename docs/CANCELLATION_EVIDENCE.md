@@ -8,7 +8,7 @@ generation.
 ## Storage design
 
 The optional Runtime cancellation journal uses a separate SQLite file that the
-caller explicitly configures. Current Kernel storage uses schema 12 and
+caller explicitly configures. Current Kernel storage uses schema 19 and
 Orchestrator storage uses schema 6; existing sandbox storage uses schema 1.
 Enabling cancellation evidence creates
 a separate schema-1 journal without migrating an existing active
@@ -37,20 +37,55 @@ execution or replaces revision/fence checks.
   neither diagnostic store saves a phase, the same bounded local buffer retains
   its original capture time and marks it unpersisted, even when cancellation
   succeeds. This does not replace an explicitly configured cancellation journal.
-- Failure to record evidence after cancellation cannot prevent process cleanup.
-  The Runtime attempts cleanup and reports the evidence-write failure; callers
-  must re-read authority before retrying. Failure to persist the initial request
-  stops the journal-enabled operation before Kernel cancellation.
+- The Runtime can proceed with Kernel cancellation if the initial request
+  receipt could not be saved. After a confirmed Kernel commit, the Runtime uses
+  that transaction's execution snapshot to revoke local authority and attempt
+  cleanup. It reports evidence-write failures after attempting cleanup. Callers
+  must re-read authority before retrying.
+- If cancellation requires explicit effect recovery and a later evidence write
+  also fails, the exact `EffectRecoveryRequiredError` remains the raised error.
+  Its cause reports the evidence-write failure and retains that failure's cause.
+  Required cleanup is attempted first; neither error authorizes replay.
+- Diagnostic and receipt admission share the original control deadline, including
+  the final producer drain. Expired work remains pending or explicitly local;
+  a new storage admission does not receive a fresh timeout. In-flight operations
+  and required cleanup can still finish after that deadline, so it is not a hard
+  wall-clock limit on the entire cancellation call.
+- Optional phase diagnostics share one 0.1-second flush allowance within that
+  deadline. Later facts stay queued for a future drain, with bounded local facts
+  exposed when persistence is unconfirmed. The explicitly configured cancellation
+  journal keeps its required evidence contract and original remaining allowance.
+- Process completion callbacks and the parent's outcome notification retain
+  optional lifecycle facts without synchronous journal I/O. The owned background
+  and close drains preserve their producer identity and order; execution-claim
+  and pre-spawn obligations still require durable admission. A fact queued only
+  in memory is not durable proof: a crash before its outbox append leaves it
+  unknown. After an evidence-write error, physical reaping can therefore already
+  be complete while a read-only cleanup report remains unknown. Confirm it only
+  after the exact-generation receipt is actually persisted; result publication
+  and cancellation cleanup do not wait for an optional diagnostic writer.
 - Receipt identity includes the original fence. Old-generation cleanup evidence
   cannot establish cleanup for a newly claimed execution.
-- Cancellation reports can supplement cancellation receipts with a read-only
-  `process_cleanup` settlement note from the Kernel-bound Runtime journal. This
-  works after Runtime restart and without an attached Runtime. The report accepts
-  only a note bound to the same Kernel store and matching execution ID, attempt
-  and fence, with state `confirmed` and source `runtime_supervisor_reaped`. It
-  exposes the settlement note ID and source separately from cancellation receipt
-  IDs. Missing, malformed or foreign notes remain unknown; this evidence does
-  not resolve pending sandbox disposal or external effects.
+- After restart, cancellation reports can read the Kernel-bound settlement journal
+  for the original execution ID, attempt and fence. A `runtime_supervisor_reaped`
+  receipt records the Runtime parent's observation. On Linux the original
+  subreaper can also commit its empty worker-tree observation (`ECHILD`) and
+  its launch identity in one transaction. If the Runtime exits during a worker
+  wait, its surviving subreaper wakes to contain the worker and its descendants.
+- For `posix_containment_and_supervisor_gone`, the reader verifies that paired
+  receipt and checks the original supervisor PID via `pidfd_open` in the same
+  boot and PID namespace. Only `ESRCH` establishes absence. A still-allocated
+  PID (including a zombie or a reused PID), inaccessible identity, or missing
+  receipt leaves this check unknown. The report gives the containment note ID,
+  its commit time and the time of the absence check. Pending Effects keep their
+  own recovery requirements.
+- When the SDK's Linux OpenCode adapter launches a guard inside such a worker,
+  its original native authorization also records the enclosing launch. If the
+  guard's private receipt file is missing on reopen, the authenticated operation
+  binding and the enclosing subreaper's exact containment receipt can establish
+  physical cleanup. This permits workspace reconciliation. Model results and
+  Effect decisions require their own evidence. Historical operations without a
+  launch binding still require their original guard receipt.
 - Journal readers use a read-only connection and do not initialize a file,
   synchronize the Run, reap leases, or contact providers.
 - When both attempt and fence are supplied, execution inspection can expose

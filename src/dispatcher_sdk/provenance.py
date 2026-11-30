@@ -10,6 +10,7 @@ subscription, link, Kernel, or externally registered journal obligations.
 from __future__ import annotations
 
 from contextlib import closing
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -46,10 +47,15 @@ def _registry_schema_objects(connection: sqlite3.Connection) -> list[tuple[Any, 
     ]
 
 
-def _reference_registry_schema() -> list[tuple[Any, ...]]:
+@lru_cache(maxsize=1)
+def _cached_reference_registry_schema() -> tuple[tuple[Any, ...], ...]:
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.execute(_REGISTRY_SCHEMA)
-        return _registry_schema_objects(connection)
+        return tuple(_registry_schema_objects(connection))
+
+
+def _reference_registry_schema() -> list[tuple[Any, ...]]:
+    return list(_cached_reference_registry_schema())
 
 
 class ProvenanceError(RuntimeError):

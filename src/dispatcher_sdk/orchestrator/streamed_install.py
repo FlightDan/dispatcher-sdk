@@ -11,6 +11,7 @@ import json
 import math
 import tempfile
 
+from .claim_limit import claim_control_value
 from .contracts import OrchestrationError, RevisionConflict, canonical, identifier
 from .control_authorization import ControlAuthorizer
 from .control_lease import check_control_lease, observe_control_clock
@@ -47,7 +48,7 @@ def install_streamed_projection(orchestrator, operation_id, *, storage, credenti
         decision = db.execute('SELECT * FROM sdk_revision_decisions WHERE operation_id=?', (operation_id,)).fetchone()
         if operation is None or decision is None or decision['kernel_install_receipt'] is None:
             raise OrchestrationError('committed decision and Kernel receipt are required')
-        operation, decision = dict(operation), dict(decision)
+        operation, decision = claim_control_value(db, operation), dict(decision)
         run_id = operation['run_id']
         authorizer.check_in_transaction(db, verified, run_id, 'install_revision', delegation_id)
         expected = {'operation_id': operation_id, 'run_id': run_id, 'kernel_store_id': operation['kernel_store_id'],
@@ -83,6 +84,8 @@ def install_streamed_projection(orchestrator, operation_id, *, storage, credenti
     if (type(receipt) is not dict or receipt.get('kind') != 'paused_revision_install' or
             canonical(receipt.get('decision')) != canonical(envelope) or receipt.get('activation') != 'closed' or
             receipt.get('target_control_epoch') != decision['source_epoch'] + 1 or
+            'max_claims' not in receipt or
+            (operation['max_claims'] is None and ('max_claims' not in barrier or barrier['max_claims'] is not None)) or
             (receipt.get('claims_used'), receipt.get('max_claims'), receipt.get('deadline_at')) !=
             (barrier.get('claims_used'), operation['max_claims'], operation['deadline_at'])):
         raise OrchestrationError('Kernel revision receipt differs from streamed decision')
@@ -166,7 +169,7 @@ def install_streamed_projection(orchestrator, operation_id, *, storage, credenti
         identity = db.execute('SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1').fetchone()
         control = db.execute('SELECT control_state,control_epoch,generation FROM sdk_managed_runs WHERE run_id=?', (run_id,)).fetchone()
         run = db.execute('SELECT revision FROM sdk_runs WHERE run_id=?', (run_id,)).fetchone()
-        if (current is None or current_op is None or dict(current_op) != operation or
+        if (current is None or current_op is None or claim_control_value(db, current_op) != operation or
                 any(current[key] != decision[key] for key in decision if key != 'orchestrator_install_receipt') or
                 identity is None or tuple(identity) != (expected['orchestrator_store_id'], expected['orchestrator_incarnation']) or
                 orchestrator.kernel is not participant or identity_reader() != expected['kernel_store_id']):

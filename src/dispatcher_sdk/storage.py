@@ -12,6 +12,7 @@ import tempfile
 from typing import Any, Callable, Literal, Mapping
 
 from ._inspection import InspectionBudget, InspectionBudgetExceeded, ProgressCallbackError
+from .durability import _sync_directory
 from .execution_kernel._registry import Handler, handler_revision, normalize_handlers, registry_revision
 from .execution_kernel._sqlite_schema import (
     KERNEL_STORAGE_SCHEMA_VERSION, existing_table_names, validate_schema,
@@ -55,7 +56,14 @@ def _validate_kernel_schema_light(connection: sqlite3.Connection, kernel_tables:
     objects = connection.execute(
         "SELECT name,type,sql FROM sqlite_master WHERE name LIKE 'kernel_%' ORDER BY name"
     ).fetchall()
-    if {row["name"] for row in objects} != schema.KERNEL_TABLES | schema.KERNEL_INDEXES:
+    triggers = {
+        **schema.ADMISSION_TRIGGERS,
+        'kernel_completion_delivery_authority_no_replace': schema.DELIVERY_AUTHORITY_TRIGGER,
+        'kernel_completion_return_witness_no_replace': schema.RETURN_WITNESS_TRIGGER,
+        'kernel_copied_legacy_witness_no_replace': schema.COPIED_LEGACY_TRIGGER,
+        'kernel_budget_sample_receipts_no_replace': schema.BUDGET_SAMPLE_RECEIPT_TRIGGER,
+    }
+    if {row["name"] for row in objects} != schema.KERNEL_TABLES | schema.KERNEL_INDEXES | triggers.keys():
         raise ValueError("incompatible execution-kernel schema object set")
     for table, expected in schema.EXPECTED_COLUMNS.items():
         if schema._table_columns(connection, table) != expected:
@@ -63,6 +71,9 @@ def _validate_kernel_schema_light(connection: sqlite3.Connection, kernel_tables:
     sql_by_name = {row["name"]: schema._normalize_sql(row["sql"] or "") for row in objects}
     for name, expected in schema._expected_object_sql().items():
         if sql_by_name.get(name) != expected:
+            raise ValueError(f"incompatible exact schema definition: {name}")
+    for name, sql in triggers.items():
+        if sql_by_name.get(name) != schema._normalize_sql(sql):
             raise ValueError(f"incompatible exact schema definition: {name}")
     for table, fragments in schema.SQL_REQUIREMENTS.items():
         if any(schema._normalize_sql(fragment) not in sql_by_name[table] for fragment in fragments):
@@ -183,23 +194,15 @@ def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None
                 report["orchestrator_schema"] = "unsupported"
                 try:
                     from .orchestrator.engine import Orchestrator
-                    from .orchestrator.store import (SCHEMA, ORCHESTRATOR_SCHEMA_VERSION,
-                                                     execute_schema, initialize_storage_tracking)
+                    from .orchestrator.store import (ORCHESTRATOR_SCHEMA_VERSION,
+                                                     _expected_orchestrator_schema_objects)
                     marker = connection.execute("SELECT component,version FROM sdk_schema_meta").fetchall()
                     if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
                         raise ValueError("unsupported orchestration schema version")
-                    reference = sqlite3.connect(":memory:")
-                    try:
-                        execute_schema(reference, SCHEMA)
-                        Orchestrator._init_results(Orchestrator.__new__(Orchestrator), reference)
-                        Orchestrator._init_notifications(reference)
-                        initialize_storage_tracking(reference)
-                        expected = Orchestrator._schema_objects(reference)
-                        actual = Orchestrator._schema_objects(connection)
-                        if actual != expected:
-                            raise ValueError("orchestration schema differs from its declared version")
-                    finally:
-                        reference.close()
+                    expected = _expected_orchestrator_schema_objects()
+                    actual = Orchestrator._schema_objects(connection)
+                    if actual != expected:
+                        raise ValueError("orchestration schema differs from its declared version")
                     identity = connection.execute(
                         "SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1"
                     ).fetchone()
@@ -395,15 +398,6 @@ def inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None 
     return _inspect_storage(path, handlers=handlers, check=check, budget=budget)
 
 
-def _sync_directory(path: Path) -> None:
-    if os.name == "posix":
-        descriptor = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
-
 @contextmanager
 def _new_artifact(destination):
     target = Path(destination).absolute()
@@ -422,7 +416,7 @@ def _new_artifact(destination):
         # Same-directory hard link publishes atomically and refuses an existing
         # destination. No rename-overwrite race can replace the user's backup.
         os.link(temporary, target)
-        _sync_directory(target.parent)
+        _sync_directory(target.parent, close_on_exec=False)
     finally:
         temporary.unlink(missing_ok=True)
 

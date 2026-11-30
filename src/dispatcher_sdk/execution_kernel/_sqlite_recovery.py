@@ -31,6 +31,7 @@ class EffectRecoveryMixin:
         if type(recovery_id) is not str or not recovery_id.strip():
             raise ValueError("recovery_id must be a non-empty string")
         with self._transaction() as (connection, timestamp):
+            self._mark_sync_boundary()
             row = connection.execute(
                 "SELECT * FROM kernel_effects WHERE effect_id = ?", (effect_id,)
             ).fetchone()

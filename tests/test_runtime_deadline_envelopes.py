@@ -47,8 +47,9 @@ def _retained_deadline_runtime(test, root, handlers, mode, evidence):
     storage.start(include_kernel=True)
     runtime = None
     captures = []
+    settling = threading.local()
     evidence.update({"root": str(root), "mode": mode, "sdk_import": dispatcher_sdk.__file__,
-        "original_outcomes": [], "original_results": []})
+        "original_outcomes": [], "original_results": [], "settlement_results": []})
 
     def secondary(stage, error):
         evidence.setdefault("secondary_errors", []).append({"stage": stage, **_fixture_error(error)})
@@ -97,11 +98,18 @@ def _retained_deadline_runtime(test, root, handlers, mode, evidence):
         def settle(snapshot, lease, outcome, admission):
             evidence["original_outcomes"].append({"snapshot": snapshot.to_dict(),
                 "lease": lease.to_dict(), "outcome": deepcopy(outcome)})
-            return original_settle(snapshot, lease, outcome, admission)
+            previous = getattr(settling, 'active', False)
+            settling.active = True
+            try:
+                return original_settle(snapshot, lease, outcome, admission)
+            finally:
+                settling.active = previous
 
         def result(*args, **kwargs):
             actual = original_result(*args, **kwargs)
             evidence["original_results"].append(actual.to_dict())
+            if getattr(settling, 'active', False):
+                evidence["settlement_results"].append(actual.to_dict())
             return actual
 
         for name, wrapper in (("_settle_outcome", settle), ("_outcome_result", result)):
@@ -197,9 +205,16 @@ def _assert_original_result(test, original, canonical, evidence):
     test.assertIsNotNone(canonical)
     test.assertEqual((original.execution_id, original.attempt, original.fence),
         (canonical.execution_id, canonical.attempt, canonical.fence))
-    captured = next((item for item in evidence["original_results"]
-        if (item["execution_id"], item["attempt"], item["fence"]) ==
-        (original.execution_id, original.attempt, original.fence)), None)
+    # A monitor may construct a provisional refusal which its CAS rejects.
+    # Prefer results generated while consuming the actual published outcome;
+    # keep all provisional candidates in the raw evidence separately.
+    def matching(items):
+        return next((item for item in items
+            if (item["execution_id"], item["attempt"], item["fence"]) ==
+            (original.execution_id, original.attempt, original.fence)), None)
+    captured = matching(evidence.get("settlement_results", ()))
+    if captured is None:
+        captured = matching(evidence["original_results"])
     # A result may first be generated during deferred publication. Capture it
     # from the real SDK call; never fabricate an expected receipt from the final one.
     evidence["expected_original_result"] = deepcopy(captured)
@@ -262,9 +277,10 @@ def orphan_with_held_final_flush(payload, context):
         time.sleep(.002)
     if not Path(payload["orphan_ready"]).exists():
         raise TimeoutError("orphan did not become ready before business return")
-    Path(payload["business_returning"]).write_text(json.dumps({
-        "pid": os.getpid(), "returned_at": time.monotonic(),
-    }), encoding="ascii")
+    # A replay of the business handler must not silently overwrite its first
+    # return witness.
+    with Path(payload["business_returning"]).open("x", encoding="ascii") as witness:
+        witness.write(json.dumps({"pid": os.getpid(), "returned_at": time.monotonic()}))
     return {"completed": True}
 
 
@@ -292,7 +308,20 @@ def denied_child(payload, context):
 
 
 def uncaught_child_parent(payload, context):
-    return context.children.run("denied-child", {}, request_id="denied", timeout_seconds=5)
+    try:
+        return context.children.run("denied-child", {}, request_id="denied", timeout_seconds=5)
+    except sqlite3.OperationalError as error:
+        # Diagnostic only: recording a failure here can perturb its timing.
+        # Preserve the original exception even if the sidecar cannot be written.
+        try:
+            diagnostic = {**_fixture_error(error),
+                "sqlite_errorname": getattr(error, "sqlite_errorname", None),
+                "observed_monotonic": time.monotonic()}
+            path = Path(context._kernel.db_path).parent / "parent-sqlite-error-diagnostic.json"
+            path.write_text(json.dumps(diagnostic, indent=2), encoding="utf-8")
+        except BaseException:
+            pass
+        raise
 
 
 denied_child.__execution_kernel_revision__ = "portable-denied-child-v1"
@@ -311,6 +340,7 @@ class WorkerEntryProbe:
         root, mode = Path(self.directory), self.mode
 
         def confirmation(kernel, lease, envelope, **kwargs):
+            (root / "entry-envelope.json").write_text(json.dumps(envelope.to_dict()), encoding="utf-8")
             (root / "confirming").write_text("pending", encoding="ascii")
             if mode == "lock":
                 with (root / "attempts").open("a", encoding="utf-8") as attempts:
@@ -394,6 +424,11 @@ class WorkerEntryConfirmationTests(unittest.TestCase):
             self.assertEqual([], failures)
             capture("original-driver-return")
             result = _recover_original_publication(runtime, results[0], evidence)
+            if mode == "fail" and len(evidence["original_results"]) > len(evidence["settlement_results"]):
+                # A discarded monitor candidate must have an explicit failed
+                # decision; it must not silently disappear from the evidence.
+                self.assertTrue(any(item["outcome"].get("_sdk_completion_decision_error")
+                                    for item in evidence["original_outcomes"]), evidence)
             _assert_original_result(self, results[0], result, evidence)
             if mode in {"hold", "lock"}:
                 self.assertEqual("succeeded", None if result is None else result.state,
@@ -417,7 +452,16 @@ class WorkerEntryConfirmationTests(unittest.TestCase):
                 self.assertFalse((root / "business").exists())
                 limits = runtime.kernel.get_execution_limits("probe")
                 self.assertEqual("pending", limits["entry_state"])
-                self.assertEqual([], limits["envelope"]["constraints"])
+                attempted = json.loads((root / "entry-envelope.json").read_text(encoding="utf-8"))
+                evidence["attempted_entry_envelope"] = attempted
+                # Capturing the entry clock precedes acknowledgement. Failure
+                # retains that cutoff while leaving business entry unconfirmed.
+                self.assertEqual(attempted["constraints"], limits["envelope"]["constraints"])
+                self.assertEqual(attempted["started_at"], limits["envelope"]["started_at"])
+                cutoff = next(item for item in attempted["constraints"]
+                              if item["origin_id"] == "execution:probe")
+                self.assertEqual("execution", cutoff["source"])
+                self.assertEqual(attempted["started_at"] + 3, cutoff["deadline_at"])
 
     def test_worker_requires_durable_confirmation_before_business(self):
         self.execute("hold")
@@ -433,6 +477,30 @@ class WorkerEntryConfirmationTests(unittest.TestCase):
 
 
 class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires real POSIX isolation")
+    def test_native_start_reuses_published_admission_sample(self):
+        original_capture = process_runtime._capture_budget_until
+
+        def refuse_extra_pre_spawn_capture(envelope, capture, deadline, *, hard=False, on_capture=None, stop_retry=None):
+            if stop_retry is None:
+                from dispatcher_sdk.execution_kernel.errors import _ControlAdmissionTimeout
+                error = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
+                raise BudgetClockUnknownError("budget_clock_capture_failed") from error
+            return original_capture(envelope, capture, deadline, hard=hard, on_capture=on_capture, stop_retry=stop_retry)
+
+        with tempfile.TemporaryDirectory() as temp:
+            with Runtime(str(Path(temp) / "kernel.db"), {"echo": echo},
+                         isolation_mode="process") as runtime:
+                cmd = runtime.command("echo", execution_id="published-admission",
+                                      idempotency_key="published-admission", correlation_id="admission",
+                                      timeout_seconds=8, payload={})
+                runtime.submit(cmd)
+                with patch.object(process_runtime, "_capture_budget_until", refuse_extra_pre_spawn_capture):
+                    actual = runtime.run_once()
+                self.assertEqual(actual.state, "succeeded", actual.to_dict())
+                limits = runtime.kernel.get_execution_limits(cmd.execution_id)
+                self.assertEqual(actual.result.value["started_at"], limits["envelope"]["started_at"])
+
     def entry_context(self, timeout):
         effects = Mock()
         effects._kernel._wall_time.return_value = sample_clock().wall_at
@@ -745,10 +813,20 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
 
             return patch.object(windows_runtime.WindowsProcessHandle, "stop_descendants", stop_descendants)
 
+        if sys.flags.isolated:
+            raise RuntimeError(
+                "process instrumentation requires a non-isolated test interpreter: "
+                "spawned supervisors inherit -I and cannot load sitecustomize"
+            )
+        # Preserve the package already under test, whether source or an
+        # installed wheel; do not introduce the checkout's src directory.
+        package_origin = Path(dispatcher_sdk.__file__).resolve()
+        package_root = package_origin.parent.parent
         hook = root / "sitecustomize.py"
         hook.write_text(
             "import json, os\n"
             "from pathlib import Path\n"
+            "import dispatcher_sdk\n"
             "from dispatcher_sdk.execution_kernel import _process_runtime\n"
             "_original_stop = _process_runtime._stop_flush_descendants\n"
             "def _record_stop(root_pid, worker_pid):\n"
@@ -757,13 +835,14 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
             "    if not result.exists():\n"
             "        result.write_text(json.dumps({'supervisor_pid': root_pid, 'worker_pid': worker_pid, "
             "'contained': contained, "
-            "'returned_at': __import__('time').monotonic()}), encoding='ascii')\n"
+            "'returned_at': __import__('time').monotonic(), "
+            "'sdk_origin': str(Path(dispatcher_sdk.__file__).resolve())}), encoding='ascii')\n"
             "        Path(os.environ['DISPATCHER_SDK_TEST_STOP_RELEASE']).write_text('released', encoding='ascii')\n"
             "    return contained\n"
             "_process_runtime._stop_flush_descendants = _record_stop\n",
             encoding="utf-8")
         python_path = os.pathsep.join(filter(None, (
-            str(root), str(Path(__file__).resolve().parents[1] / "src"), os.environ.get("PYTHONPATH"),
+            str(root), str(package_root), os.environ.get("PYTHONPATH"),
         )))
         return patch.dict(os.environ, {
             "PYTHONPATH": python_path,
@@ -830,6 +909,8 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
         self.assertTrue(Path(paths["release"]).exists(), "descendant stop boundary never released the fixture")
         stop_result = json.loads(Path(paths["stop_result"]).read_text(encoding="ascii"))
         self.assertIs(stop_result["contained"], True, f"descendant stop failed: {stop_result!r}")
+        if os.name != "nt":
+            self.assertEqual(stop_result["sdk_origin"], str(Path(dispatcher_sdk.__file__).resolve()))
         self.assertTrue(Path(paths["flush_started"]).exists())
         self.assertTrue(Path(paths["flush_done"]).exists())
         ready = json.loads(Path(paths["orphan_ready"]).read_text(encoding="ascii"))
@@ -844,6 +925,160 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
         self.assertLess(flush_started["started_at"], flush_done["finished_at"])
         self.assertFalse(Path(paths["orphan"]).exists(), "orphan escaped after stop release")
         self.assertEqual(["job_empty" if os.name == "nt" else "tree_reaped"], receipts)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process supervisor and subreaper")
+    def test_return_stops_descendant_before_foreign_budget_sample_publication(self):
+        from dispatcher_sdk.execution_kernel.budget_capture import _KernelBudgetCapture
+
+        root = retained_directory("sdk-return-foreign-sampling-")
+        keys = ("orphan", "orphan_ready", "release", "business_returning", "stop_result",
+                "flush_started", "flush_done")
+        paths = {key: str(root / key) for key in keys}
+        received, armed, blocked = (root / name for name in ('returned_packet', 'sample_armed', 'sample_blocked'))
+        stop_boundary = self.capture_actual_descendant_stop(paths, root)
+        with (root / 'sitecustomize.py').open('a', encoding='utf-8') as hook:
+            hook.write('''
+import time
+_original_receive = _process_runtime._receive_packet
+_original_capture = _process_runtime._capture_budget_floor
+_observed_return = False
+def _hold_return_packet(channel):
+    global _observed_return
+    packet = _original_receive(channel)
+    if isinstance(packet, dict) and packet.get('kind') == 'worker_returned':
+        _observed_return = True
+        Path(os.environ['DISPATCHER_TEST_RETURNED']).write_text('received')
+        while not Path(os.environ['DISPATCHER_TEST_ARMED']).exists():
+            time.sleep(.002)
+    return packet
+def _observe_capture(*args, **kwargs):
+    try:
+        return _original_capture(*args, **kwargs)
+    except _process_runtime.BudgetClockUnknownError as error:
+        if _observed_return and str(error) == 'budget_clock_sample_unresolved:sampling':
+            marker = Path(os.environ['DISPATCHER_TEST_BLOCKED'])
+            temporary = marker.with_name(marker.name + '.tmp')
+            temporary.write_text(str(error))
+            temporary.replace(marker)
+        raise
+_process_runtime._receive_packet = _hold_return_packet
+_process_runtime._capture_budget_floor = _observe_capture
+''')
+        result, errors, receipts = [], [], []
+        def wait_file(path, timeout=3):
+            deadline = time.monotonic() + timeout
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertTrue(path.exists(), f'missing event {path.name}')
+
+        evidence = {"bounds": {"command_timeout": 5, "publication_timeout": .5}}
+        with patch.dict(os.environ, {'DISPATCHER_TEST_RETURNED': str(received),
+                                    'DISPATCHER_TEST_ARMED': str(armed),
+                                    'DISPATCHER_TEST_BLOCKED': str(blocked)}), stop_boundary, \
+                _retained_deadline_runtime(self, root, {'held-flush': orphan_with_held_final_flush},
+                                           'process', evidence) as (runtime, capture):
+            sampler = SQLiteKernel(str(root / 'kernel.db'))
+            thread = None
+            owner = None
+            try:
+                runtime.submit(runtime.command('held-flush', execution_id='held-flush', idempotency_key='held-flush',
+                    correlation_id='held-flush', timeout_seconds=5, payload=paths))
+                def run():
+                    try:
+                        result.append(runtime.run_once())
+                    except BaseException as exc:
+                        errors.append(exc)
+                with self.capture_process_cleanup(receipts):
+                    thread = threading.Thread(target=run)
+                    thread.start()
+                    wait_file(received)
+                    envelope = BudgetEnvelope.from_dict(sampler.get_execution_limits('held-flush', timeout_seconds=1)['envelope'])
+                    owner = _KernelBudgetCapture(sampler, 'held-flush')
+                    execution_deadline = envelope.deadline_monotonic(sample=sample_clock())
+                    self.assertIsNotNone(execution_deadline)
+                    arm_deadline = min(time.monotonic() + 1, execution_deadline)
+                    evidence['sample_arm'] = {'deadline': arm_deadline, 'attempts': []}
+                    last_refusal = None
+                    while True:
+                        remaining = arm_deadline - time.monotonic()
+                        if remaining <= 0:
+                            if last_refusal is not None:
+                                raise last_refusal
+                            raise TimeoutError('sample arm deadline elapsed')
+                        attempt = {'began': time.monotonic(), 'timeout_seconds': remaining}
+                        evidence['sample_arm']['attempts'].append(attempt)
+                        try:
+                            token = sampler._begin_budget_sample('held-flush', timeout_seconds=remaining, _owner=owner)
+                            attempt['result'] = 'armed'
+                            attempt['returned_at'] = time.monotonic()
+                            break
+                        except BudgetClockUnknownError as error:
+                            attempt['error'] = _fixture_error(error)
+                            if (str(error) != 'budget_clock_sample_unresolved:sampling'
+                                    or getattr(error, 'budget_sample_token', None) is not None
+                                    or owner._pending is not None):
+                                raise
+                            last_refusal = error
+                            if time.monotonic() >= arm_deadline:
+                                raise
+                            time.sleep(min(.005, max(0., arm_deadline - time.monotonic())))
+                    captured = envelope.recheckpoint(sample=sample_clock(wall_time=time.time()))
+                    owner._captured(token, captured)
+                    if attempt['returned_at'] > arm_deadline:
+                        raise TimeoutError('sample armed after the fixture deadline')
+                    armed.write_text('armed', encoding='ascii')
+                    wait_file(blocked)
+                    self.assertEqual(blocked.read_text(encoding='ascii'),
+                                     'budget_clock_sample_unresolved:sampling')
+                    self.assertTrue(Path(paths['stop_result']).exists(), 'descendant stop was delayed by sampling')
+                    stop = json.loads(Path(paths['stop_result']).read_text(encoding='ascii'))
+                    self.assertIs(stop['contained'], True)
+                    self.assertEqual(stop['sdk_origin'], str(Path(dispatcher_sdk.__file__).resolve()))
+                    self.assertTrue(Path(paths['release']).exists())
+                    self.assertEqual('unknown', sampler.get_execution_limits('held-flush', timeout_seconds=1)['clock_status'])
+                    owner.finish_pending(captured, timeout_seconds=1)
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(result), 1)
+                self.assertIsNotNone(result[0])
+                evidence['original_return'] = result[0].to_dict()
+                evidence['cleanup_receipts'] = list(receipts)
+                self.assertEqual(receipts, ['tree_reaped'])
+                self.assertFalse(Path(paths['orphan']).exists())
+                canonical = _recover_original_publication(runtime, result[0], evidence)
+                _assert_original_result(self, result[0], canonical, evidence)
+                self.assertEqual(canonical.state, 'succeeded')
+                self.assertEqual(canonical.result.value, {'completed': True})
+                capture('after-publication')
+            except BaseException as error:
+                evidence['fixture_error_before_cleanup'] = _fixture_error(error)
+                raise
+            finally:
+                def cleanup(stage, operation):
+                    try:
+                        operation()
+                    except BaseException as error:
+                        evidence.setdefault('fixture_cleanup_errors', []).append(
+                            {'stage': stage, **_fixture_error(error)})
+                        def report(error=error):
+                            raise error.with_traceback(error.__traceback__)
+                        self.addCleanup(report)
+                cleanup('release supervisor', lambda: armed.touch(exist_ok=True))
+                if owner is not None and owner._pending is not None and owner._pending[1] is not None:
+                    cleanup('finish owned sample', lambda: owner.finish_pending(owner._pending[1], timeout_seconds=1))
+                if thread is not None:
+                    def join_driver():
+                        thread.join(6)
+                        if thread.is_alive():
+                            raise RuntimeError('driver did not stop during fixture cleanup')
+                    cleanup('join driver', join_driver)
+                def record_driver():
+                    evidence['driver_errors_after_cleanup'] = [_fixture_error(error) for error in errors]
+                    evidence['driver_returns_after_cleanup'] = [None if item is None else item.to_dict()
+                                                               for item in result]
+                cleanup('record driver observations', record_driver)
+                cleanup('close sampler', sampler.close)
 
     @unittest.skipUnless(sys.platform.startswith("linux") or os.name == "nt", "requires supported real process containment")
     def test_real_child_stops_at_inherited_parent_deadline(self):
@@ -934,10 +1169,80 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
             # assertion; diagnostic failure must not replace its traceback.
             self.addCleanup(raise_secondary, error, error.__traceback__)
 
+        # In-memory host boundaries: no tracing every Python call, no I/O,
+        # and never hold the evidence lock while calling SDK code.
+        from dispatcher_sdk.execution_kernel import children as child_module
+        boundary_events = []
+        boundary_owner_pid = os.getpid()
+        boundary_counts = {"dropped": 0}
+
+        def boundary(original, label):
+            def observed(*args, **kwargs):
+                # Never acquire a host lock inherited across a fork. Worker
+                # observations would be process-private and unavailable anyway.
+                if os.getpid() != boundary_owner_pid:
+                    return original(*args, **kwargs)
+                identity = kwargs.get("execution_id")
+                for value in args:
+                    if isinstance(value, dict) and "child_execution_id" in value:
+                        identity = value["child_execution_id"]
+                        break
+                    if isinstance(getattr(value, "execution_id", None), str):
+                        identity = value.execution_id
+                        break
+                event = {"stage": label, "execution_id": identity,
+                    "began": time.monotonic(), "thread": threading.current_thread().name,
+                    "thread_ident": threading.get_ident(), "pid": os.getpid()}
+                with evidence_lock:
+                    if len(boundary_events) < 512:
+                        boundary_events.append(event)
+                    else:
+                        boundary_counts["dropped"] += 1
+                try:
+                    return original(*args, **kwargs)
+                except BaseException as error:
+                    event["error_type"] = type(error).__name__
+                    raise
+                finally:
+                    event["ended"] = time.monotonic()
+            return observed
+
+        for target, method in (
+                (child_module.ChildService, "_execute"),
+                (child_module._Store, "attach"),
+                (child_module, "_wait_parent_entry"),
+                (Runtime, "submit_child"),
+                (Runtime, "run_once"),
+                (Runtime, "recover_completions"),
+                (Runtime, "_diagnostic_note"),
+                (Runtime, "_prepare_handler_admission"),
+                (SQLiteKernel, "claim_and_start")):
+            label = getattr(target, "__name__", type(target).__name__) + "." + method
+            current = patch.object(target, method, boundary(getattr(target, method), label))
+            current.start()
+            self.addCleanup(current.stop)
+        evidence["host_boundaries"] = boundary_events
+        evidence["host_boundary_limit"] = 512
+        evidence["host_boundary_counts"] = boundary_counts
+        evidence["host_boundary_owner_pid"] = boundary_owner_pid
+
         runtime = None
         try:
-            runtime = Runtime(str(root / "kernel.db"), {"deadline-parent": inherited_deadline_parent,
-                "deadline-child": inherited_deadline_child}, isolation_mode="process")
+            handlers = {"deadline-parent": inherited_deadline_parent,
+                "deadline-child": inherited_deadline_child}
+            if os.name == "posix" and os.environ.get("DISPATCHER_TEST_WORKER_ENTRY_EVIDENCE") == "1":
+                from tests._worker_entry_evidence import ProbedHandler, observe_all
+                self.addCleanup(observe_all(root).close)
+                handlers = {key: ProbedHandler(handler, root) for key, handler in handlers.items()}
+                evidence["worker_entry_probe"] = {"enabled": True, "roles": ["host", "supervisor", "worker"],
+                    "event_limits": {"sampling": 1024, "entry": 128},
+                    "host_sampling_tail": {"capacity": 1024,
+                        "files": str(root / "worker-entry-*-sampling-tail.json"),
+                        "flush": "observation teardown; abnormal exit can lose final tail"},
+                    "truncation": "one best-effort probe_truncated write per exhausted category; missing marker does not prove no truncation",
+                    "files": str(root / "worker-entry-*.jsonl"),
+                    "limitation": "worker-local sidecar I/O adds overhead; absent or truncated events are unknown"}
+            runtime = Runtime(str(root / "kernel.db"), handlers, isolation_mode="process")
             with patch.object(backend, name, capture_invocation), self.capture_process_cleanup(receipts):
                 original_result = runtime._outcome_result
 
@@ -1402,7 +1707,7 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
                 cmd = command()
                 kernel.submit(cmd)
                 lease = kernel.claim_and_start("deadline-test-owner")
-                envelope = kernel.admission_budget(lease)
+                envelope = kernel.prepare_execution_budget(lease)
                 entries = []
 
                 def observe_entry(packet):
@@ -1433,6 +1738,7 @@ class RuntimeDeadlineEnvelopeTests(unittest.TestCase):
                 cmd = command({"pid": str(pidfile), "late": str(late)})
                 kernel.submit(cmd)
                 lease = kernel.claim_and_start("deadline-test-owner")
+                kernel.prepare_execution_budget(lease)
                 native = sample_clock()
                 envelope = BudgetEnvelope((DeadlineConstraint("parent-a", "parent", native.wall_at + 2, .5),), native)
                 begun = time.monotonic()

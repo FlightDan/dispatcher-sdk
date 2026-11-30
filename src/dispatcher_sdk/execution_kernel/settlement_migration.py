@@ -86,6 +86,7 @@ def copy_rebind_settlement(source: str | Path, destination: str | Path, *,
                 source_db.backup(target_db, pages=64, progress=progress, sleep=.01)
         target = SettlementJournal.__new__(SettlementJournal)
         target._bind(temporary, source_id=source_id, kernel_path=old_kernel)
+        target._intent_connection = False  # private temp artifact under maintenance exclusion
         with target._connection(max(.001, deadline - time.monotonic()), write=True, initialize=True) as db:
             if target._validate(db) != version:
                 raise SettlementBindingError('source schema changed during migration')
@@ -114,4 +115,5 @@ def copy_rebind_settlement(source: str | Path, destination: str | Path, *,
                 os.close(directory)
         return {**claim, 'automatic_activation': False, 'source_preserved': True}
     finally:
-        temporary.unlink(missing_ok=True)
+        for suffix in ('', '-wal', '-shm', '-journal', '.sdk-lock', '.sdk-lock-anchor', '.sdk-maintenance.json'):
+            Path(str(temporary) + suffix).unlink(missing_ok=True)

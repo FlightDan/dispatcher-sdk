@@ -15,10 +15,10 @@ class PackagingTests(unittest.TestCase):
     def test_project_metadata_names_dependency_free_sdk(self):
         metadata = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertRegex(metadata, r'(?m)^name = "dispatcher-sdk"$')
-        self.assertRegex(metadata, r'(?m)^version = "0\.7\.3"$')
+        self.assertRegex(metadata, r'(?m)^version = "0\.8\.0"$')
         self.assertRegex(metadata, r'(?m)^dependencies = \[\]$')
         source_version = (SOURCE / "_version.py").read_text(encoding="utf-8")
-        self.assertRegex(source_version, r'(?m)^SOURCE_VERSION = "0\.7\.3"$')
+        self.assertRegex(source_version, r'(?m)^SOURCE_VERSION = "0\.8\.0"$')
 
     def test_core_is_dependency_free_and_provider_imports_are_lazy(self):
         sources = list(SOURCE.rglob("*.py"))
@@ -29,6 +29,11 @@ class PackagingTests(unittest.TestCase):
             if source == SOURCE / "adapters" / "opensandbox.py":
                 sdk_loader = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_sdk")
                 lazy_provider_nodes = set(ast.walk(sdk_loader))
+            yaml_nodes = set()
+            if source == SOURCE / "agents" / "spec.py":
+                yaml_loader = next(node for node in ast.walk(tree)
+                                   if isinstance(node, ast.FunctionDef) and node.name == "from_yaml")
+                yaml_nodes = set(ast.walk(yaml_loader))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     modules = [alias.name for alias in node.names]
@@ -45,6 +50,9 @@ class PackagingTests(unittest.TestCase):
                     if module.split(".")[0] == "opensandbox":
                         self.assertIn(node, lazy_provider_nodes, "provider SDK imports must stay inside the optional loader")
                         continue
+                    if module.split(".")[0] == "yaml":
+                        self.assertIn(node, yaml_nodes, "YAML imports must stay inside the optional loader")
+                        continue
                     self.assertIn(module.split(".")[0], sys.stdlib_module_names | {"dispatcher_sdk"},
                                   f"external dependency in {source.relative_to(ROOT)}:{node.lineno}: {module}")
 
@@ -56,6 +64,11 @@ class PackagingTests(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom):
                     modules = [node.module or ""]
                     allowed_core = {"durability", "storage_connection", "_inspection", "_sqlite_errors", "_sqlite_admission", "observability"}
+                    # The settlement journal participates in the same storage
+                    # maintenance lifecycle as the Kernel connection. Keep
+                    # this direct dependency limited to that exact module.
+                    if source.name == "settlement.py":
+                        allowed_core.add("maintenance")
                     module = node.module or ""
                     if node.level > 1 and not (node.level == 2 and module.split(".")[0] in allowed_core):
                         self.fail(f"Kernel reaches outside its package: {source}:{node.lineno}")

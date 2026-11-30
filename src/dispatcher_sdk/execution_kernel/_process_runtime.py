@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 import json
 import math
 import multiprocessing
+from multiprocessing.connection import Connection, wait as wait_connections
 import os
 import pickle
 import signal
@@ -21,13 +22,16 @@ import sys
 import threading
 import time
 import traceback
+from types import FunctionType, MethodType
 from typing import Any, Callable, Mapping, Optional
 
 from .._sqlite_errors import is_sqlite_contention
 from .context import HandlerContext, HandlerEffects
-from .budget import BudgetClockUnknownError, BudgetEnvelope, sample_clock
+from .budget import BudgetClockUnknownError, BudgetEnvelope, ExecutionBudget, sample_clock
 from .budget_capture import _KernelBudgetCapture
-from .completion_clock import capture_completion_time
+from .completion_clock import (_capture_completion_observation,
+                               _capture_serialized_completion_observation,
+                               _completion_clock_diagnostic)
 from .contracts import ExecutionCommandV2, ExecutionLease
 from .errors import EffectRecoveryRequiredError, HandlerExecutionError
 from ._registry import Handler
@@ -39,6 +43,52 @@ _PR_SET_CHILD_SUBREAPER = 36
 _WAIT_ALL = 0x40000000
 _CLEANUP_GRACE_SECONDS = 1.0
 _TREE_QUIET_SECONDS = 0.05
+
+
+# Installed only in the forked handler worker. A subprocess that inherits the
+# Python module cannot enroll its own native operations under this worker.
+_worker_containment: tuple[int, dict[str, Any]] | None = None
+
+
+def _current_worker_containment() -> dict[str, Any] | None:
+    if _worker_containment is None or _worker_containment[0] != os.getpid():
+        return None
+    binding = _worker_containment[1]
+    return {**binding, "journal": dict(binding["journal"])}
+
+
+class _RuntimeOwnerExited(Exception):
+    """The launching Runtime exited while its subreaper was awaiting worker IPC."""
+
+
+class _IncompleteWorkerFrame(Exception):
+    """Only a prefix of a worker frame was ready at the original cutoff."""
+
+
+class _OwnerBoundWorkerChannel(Connection):
+    """Keep the parent's death sentinel active across partial POSIX pipe frames."""
+
+    def __init__(self, channel: Connection, parent_sentinel: int | None) -> None:
+        super().__init__(os.dup(channel.fileno()))
+        self._parent_sentinel = parent_sentinel
+        self.ready_only = False
+
+    def _recv(self, size: int):
+        # Keep multiprocessing's own length framing, checking liveness before
+        # each native read. A readable frame header does not imply its full
+        # body has arrived, especially if the worker dies with a writer open.
+        if self._parent_sentinel is None and not self.ready_only:
+            return super()._recv(size)
+        return super()._recv(size, self._read_while_owned)
+
+    def _read_while_owned(self, fd: int, size: int) -> bytes:
+        watched = [fd] if self._parent_sentinel is None else [fd, self._parent_sentinel]
+        ready = wait_connections(watched, timeout=0 if self.ready_only else None)
+        if self._parent_sentinel in ready:
+            raise _RuntimeOwnerExited("runtime owner exited")
+        if fd not in ready:
+            raise _IncompleteWorkerFrame()
+        return os.read(fd, size)
 
 
 class _DeadlineExpired(BaseException):
@@ -79,30 +129,93 @@ def _receive_packet(receiver: Any) -> Optional[dict[str, Any]]:
     return value if type(value) is dict else None
 
 
+def _bounded_diagnostic_text(value: str, limit: int) -> tuple[str, bool]:
+    # Limit before encoding so oversized messages do not require another
+    # equally large allocation just to retain their prefix.
+    raw = value[:limit + 1].encode('utf-8', errors='replace')
+    return raw[:limit].decode('utf-8', errors='ignore'), len(value) > limit or len(raw) > limit
+
+
+def _diagnostic_exception_type(error: BaseException) -> tuple[str, bool, bool]:
+    try:
+        name, truncated = _bounded_diagnostic_text(type.__getattribute__(type(error), '__name__'), 512)
+        return name, truncated, False
+    except BaseException:
+        return '<unavailable>', False, True
+
+
 def _bootstrap_diagnostic(error: BaseException, stage: str) -> dict[str, Any]:
     """Bound raw worker failure diagnostics without granting entry authority."""
+    exception_type, type_truncated, type_unavailable = _diagnostic_exception_type(error)
     try:
-        raw_message = str(error).encode("utf-8", errors="replace")
+        message, message_truncated = _bounded_diagnostic_text(str(error), 4096)
     except BaseException as formatting_error:
-        raw_message = f"{type(error).__name__} (message unavailable: {type(formatting_error).__name__})".encode()
+        format_type, format_type_truncated, format_type_unavailable = _diagnostic_exception_type(formatting_error)
+        message, message_truncated = _bounded_diagnostic_text(
+            f"{exception_type} (message unavailable: {format_type})", 4096)
+        message_truncated = (message_truncated or type_truncated or format_type_truncated
+                             or type_unavailable or format_type_unavailable)
     limit = 16 * 1024
     parts = []
     used = 0
     truncated = False
-    formatted = traceback.TracebackException.from_exception(error, limit=20, capture_locals=False)
-    for part in formatted.format():
-        raw = part.encode("utf-8", errors="replace")
-        remaining = limit - used
-        parts.append(raw[:remaining])
-        used += min(len(raw), remaining)
-        if len(raw) > remaining:
-            truncated = True
-            break
-    return {"exception_type": type(error).__name__,
-        "message": raw_message[:4096].decode("utf-8", errors="ignore"),
-        "message_truncated": len(raw_message) > 4096,
+    # Chains and exception groups can contain additional bounded stacks. Do not
+    # assert completeness without traversing arbitrary exception graphs.
+    traceback_complete = None
+    try:
+        original_tb = BaseException.__traceback__.__get__(error)
+        for _ in range(20):
+            if original_tb is None:
+                break
+            original_tb = original_tb.tb_next
+        truncated = original_tb is not None
+    except BaseException:
+        pass
+    try:
+        formatted = traceback.TracebackException.from_exception(error, limit=20, capture_locals=False)
+        for part in formatted.format():
+            remaining = limit - used
+            bounded, exceeds = _bounded_diagnostic_text(part, remaining)
+            raw = bounded.encode('utf-8')
+            parts.append(raw)
+            used += len(raw)
+            if exceeds:
+                truncated = True
+                break
+    except BaseException as formatting_error:
+        # Error attributes, chained exceptions, or a source loader may fail
+        # while formatting. Preserve the original exception identity and mark
+        # the traceback incomplete rather than dropping the failure packet.
+        format_type, _, _ = _diagnostic_exception_type(formatting_error)
+        traceback_complete = False
+        fallback = [f"Traceback formatting unavailable: {format_type}\n"]
+        try:
+            tb = BaseException.__traceback__.__get__(error)
+            for _ in range(20):
+                if tb is None:
+                    break
+                code = tb.tb_frame.f_code
+                filename, filename_truncated = _bounded_diagnostic_text(code.co_filename, 512)
+                function, function_truncated = _bounded_diagnostic_text(code.co_name, 512)
+                truncated = truncated or filename_truncated or function_truncated
+                fallback.append(f'  File "{filename}", line {tb.tb_lineno}, in {function}\n')
+                tb = tb.tb_next
+            truncated = truncated or tb is not None
+        except BaseException:
+            fallback.append('Original traceback unavailable\n')
+        fallback.append(message + '\n')
+        bounded, fallback_truncated = _bounded_diagnostic_text(''.join(fallback), limit)
+        truncated = truncated or fallback_truncated
+        parts = [bounded.encode('utf-8')]
+    return {"exception_type": exception_type,
+        "exception_type_truncated": type_truncated, "exception_type_unavailable": type_unavailable,
+        "message": message,
+        "message_truncated": message_truncated,
         "traceback": b"".join(parts).decode("utf-8", errors="ignore"),
-        "traceback_truncated": truncated, "stage": stage,
+        # False is retained for existing consumers but does not establish
+        # that nested causes or exception groups had no omitted frames.
+        "traceback_truncated": truncated, "traceback_truncation_known": truncated,
+        "traceback_complete": traceback_complete, "stage": stage,
         "worker_pid": os.getpid(), "observed_at": time.time()}
 
 
@@ -119,32 +232,71 @@ def _report_worker_tree_cleanup(callback, *packets) -> None:
     """Retain only explicit containment from this invocation's supervisor."""
     kinds = {"handler_contained", "handler_completed", "handler_entry_failed",
              "handler_timed_out", "handler_failed", "handler_start_failed"}
-    if any(type(packet) is dict and packet.get("kind") in kinds
-           and packet.get("cleanup_confirmed") is True
-           and packet.get("worker_tree_existed") is True for packet in packets):
-        _observe_phase(callback, 'worker_tree_cleanup_observed', {
-            'state': 'confirmed', 'source': 'posix_supervisor_containment'})
+    confirmed = [packet for packet in packets if type(packet) is dict and packet.get("kind") in kinds
+                 and packet.get("cleanup_confirmed") is True and packet.get("worker_tree_existed") is True]
+    if confirmed:
+        evidence = {"state": "confirmed", "source": "posix_supervisor_containment"}
+        # At this point the parent has reaped the original supervisor. Retain
+        # its exact launch token if direct journal delivery was interrupted.
+        if not any(packet.get("worker_tree_cleanup_handoff") == {"state": "recorded"} for packet in confirmed):
+            for packet in confirmed:
+                launch_id = packet.get("containment_launch_id")
+                if isinstance(launch_id, str):
+                    _observe_phase(callback, "posix_worker_containment_handoff",
+                                   {**evidence, "launch_id": launch_id})
+                    break
+        _observe_phase(callback, "worker_tree_cleanup_observed", evidence)
 
 
 def _serialize_handler_outcome(
     outcome: dict[str, Any], effects: HandlerEffects
 ) -> str:
     try:
-        return json.dumps(
+        serialized = json.dumps(
             outcome,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
         )
-    except BaseException as exc:
+        # The worker protocol carries this string in a UTF-8 encoded packet.
+        # json.dumps(ensure_ascii=False) accepts isolated surrogates, which
+        # otherwise fail only after we have left this error handling boundary.
+        serialized.encode('utf-8')
+        return serialized
+    except Exception as exc:
+        # Exception formatting is arbitrary user code.  In particular, catching
+        # a KeyboardInterrupt from __str__ would also swallow a real interrupt.
+        # Only format ordinary JSON encoder exceptions with bounded, plain text
+        # arguments; retain the type for all other serialization failures.
+        args = BaseException.args.__get__(exc, type(exc))
+        safe_message = (type(exc) in (TypeError, ValueError, OverflowError, RecursionError)
+                        and len(args) <= 8
+                        and all(type(arg) is str and len(arg) <= 4096 for arg in args))
+        details: dict[str, Any] = {}
+        try:
+            name, truncated = _bounded_diagnostic_text(type.__getattribute__(type(exc), '__name__'), 512)
+            details['exception_type'] = name
+            if truncated:
+                details['exception_type_truncated'] = True
+        except Exception:
+            details['exception_type'] = '<unavailable>'
+            details['exception_type_unavailable'] = True
+        message = 'handler result is not strict JSON'
+        if safe_message:
+            formatted, truncated = _bounded_diagnostic_text(str(exc), 4096)
+            message += ': ' + formatted
+            if truncated:
+                details['exception_message_truncated'] = True
+        else:
+            details['exception_message_unavailable'] = True
         return json.dumps(
             {
                 "kind": "error",
                 "code": "invalid_handler_result",
-                "message": f"handler result is not strict JSON: {exc}",
+                "message": message,
                 "retryable": False,
-                "details": {"exception_type": type(exc).__name__},
+                "details": details,
                 "effect_ids": effects.effect_ids,
                 "budget_envelope": outcome.get("budget_envelope"),
                 "started_at": outcome.get("started_at"),
@@ -162,9 +314,14 @@ def invoke_handler(
     context: HandlerContext,
     *,
     on_entered: Optional[Callable[[HandlerContext], None]] = None,
+    on_returned: Optional[Callable[[dict[str, Any]], None]] = None,
+    on_failed: Optional[Callable[[BaseException], Optional[dict[str, Any]]]] = None,
+    on_entry_failed: Optional[Callable[[BaseException, dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Normalize one handler call for both process and thread runtimes."""
-    outcome = _invoke_handler(handler, command, context, on_entered=on_entered)
+    outcome = _invoke_handler(handler, command, context, on_entered=on_entered,
+                              on_returned=on_returned, on_failed=on_failed,
+                              on_entry_failed=on_entry_failed)
     envelope = getattr(context, "_budget_envelope", None)
     if isinstance(envelope, BudgetEnvelope):
         outcome.update(budget_envelope=envelope.to_dict(), started_at=envelope.started_at)
@@ -177,46 +334,39 @@ def _invoke_handler(
     context: HandlerContext,
     *,
     on_entered: Optional[Callable[[HandlerContext], None]] = None,
+    on_returned: Optional[Callable[[dict[str, Any]], None]] = None,
+    on_failed: Optional[Callable[[BaseException], Optional[dict[str, Any]]]] = None,
+    on_entry_failed: Optional[Callable[[BaseException, dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
 
     entered = False
-    try:
-        context._enter_handler()
-        entered = True
-        if on_entered is not None:
-            on_entered(context)
-        value = handler(command.payload, context)
-        return {
-            "kind": "ok",
-            "value": value,
-            "effect_ids": context.effects.effect_ids,
-        }
-    except EffectRecoveryRequiredError as exc:
-        return {
-            "kind": "recovery_required",
-            "effect_id": exc.effect_id,
-            "effect_ids": context.effects.effect_ids,
-        }
-    except HandlerExecutionError as exc:
-        outcome: dict[str, Any] = {
-            "kind": "timeout" if exc.code == "execution_deadline_exhausted" else "error",
-            "code": exc.code,
-            "message": str(exc),
-            "retryable": exc.retryable,
-            "details": exc.details,
-            "effect_ids": context.effects.effect_ids,
-        }
-        if exc.code == "execution_deadline_exhausted":
-            outcome["phase"] = "execution" if entered else "entry_authority"
-            if type(exc.details) is dict:
-                source = exc.details.get("limiting_source")
-                if type(source) is str and source in {"run", "execution", "parent", "tool"}:
-                    outcome["limiting_source"] = source
-                phase = exc.details.get("phase")
-                if type(phase) is str and phase.strip() and len(phase) <= 128:
-                    outcome["phase"] = phase
-        return outcome
-    except BaseException as exc:
+
+    def failure_outcome(exc: BaseException) -> dict[str, Any]:
+        if isinstance(exc, EffectRecoveryRequiredError):
+            return {
+                "kind": "recovery_required",
+                "effect_id": exc.effect_id,
+                "effect_ids": context.effects.effect_ids,
+            }
+        if isinstance(exc, HandlerExecutionError):
+            outcome: dict[str, Any] = {
+                "kind": "timeout" if exc.code == "execution_deadline_exhausted" else "error",
+                "code": exc.code,
+                "message": str(exc),
+                "retryable": exc.retryable,
+                "details": exc.details,
+                "effect_ids": context.effects.effect_ids,
+            }
+            if exc.code == "execution_deadline_exhausted":
+                outcome["phase"] = "execution" if entered else "entry_authority"
+                if type(exc.details) is dict:
+                    source = exc.details.get("limiting_source")
+                    if type(source) is str and source in {"run", "execution", "parent", "tool"}:
+                        outcome["limiting_source"] = source
+                    phase = exc.details.get("phase")
+                    if type(phase) is str and phase.strip() and len(phase) <= 128:
+                        outcome["phase"] = phase
+            return outcome
         from .children import ChildExecutionError
         if isinstance(exc, ChildExecutionError):
             details = {"child_execution_id": exc.execution_id, "child_result": exc.result}
@@ -233,19 +383,113 @@ def _invoke_handler(
             "effect_ids": context.effects.effect_ids,
         }
 
+    try:
+        context._enter_handler()
+        entered = True
+        if on_entered is not None:
+            on_entered(context)
+    except BaseException as exc:
+        outcome = failure_outcome(exc)
+        if outcome.get("code") == "handler_error":
+            # Entry failures are otherwise indistinguishable from user-code
+            # errors after the worker serializes the outcome. Preserve the
+            # bounded original stack without changing its classification.
+            outcome["details"]["entry_failure"] = _bootstrap_diagnostic(exc, "handler_entry")
+        if not entered and on_entry_failed is not None:
+            on_entry_failed(exc, outcome)
+        return outcome
 
-def _capture_completion_time(outcome: dict[str, Any], context: HandlerContext) -> None:
+    def unknown_failure(original: BaseException, stage: str, error: Exception,
+                        captured: dict[str, Any] | None = None) -> dict[str, Any]:
+        # Never format the original or the diagnostic exception here. Either
+        # can implement a failing or side-effecting __str__ method.
+        fact = {'kind': 'handler_failure_unknown', 'reason': 'handler_failure_unavailable',
+                'effect_ids': [], 'completion_time_known': False,
+                'failure_diagnostic': {'original_exception_type': type(original).__name__,
+                    'stage': stage, 'diagnostic_exception_type': type(error).__name__}}
+        if captured is not None and '_sdk_failure_observation' in captured:
+            fact['captured_failure'] = captured['_sdk_failure_observation']
+        return fact
+
+    try:
+        function, offset = (handler.__func__, 1) if type(handler) is MethodType else (handler, 0)
+        if type(function) is FunctionType and function.__code__.co_argcount >= offset + 2:
+            code = function.__code__
+            context._handler_call_signature = (code, *code.co_varnames[offset:offset + 2])
+        context._handler_thread_id = threading.get_ident()
+        context._handler_invocation_frame_id = id(sys._getframe())
+        context._handler_invocation_active = True
+        try:
+            value = handler(command.payload, context)
+        finally:
+            context._handler_invocation_active = False
+            context._handler_invocation_frame_id = None
+            context._handler_call_signature = None
+    except BaseException as exc:
+        if on_failed is not None:
+            try:
+                outcome = on_failed(exc)
+            except Exception as error:
+                return unknown_failure(exc, 'failure_observation', error)
+            if outcome is not None:
+                try:
+                    outcome['effect_ids'] = context.effects.effect_ids
+                except Exception as error:
+                    return unknown_failure(exc, 'effect_collection', error, outcome)
+                outcome.pop('_sdk_failure_observation', None)
+                return outcome
+        try:
+            return failure_outcome(exc)
+        except BaseException as error:
+            if on_failed is None or getattr(on_failed, "_legacy_reraise_formatting", False):
+                raise
+            if not isinstance(error, Exception):
+                raise
+            return unknown_failure(exc, 'failure_normalization', error)
+
+    outcome = {"kind": "ok", "value": value}
+    # SDK return observation is outside the business exception boundary.
+    if on_returned is not None:
+        on_returned(outcome)
+    try:
+        outcome["effect_ids"] = context.effects.effect_ids
+    except BaseException as exc:
+        failure = failure_outcome(exc)
+        outcome.pop("value", None)
+        outcome.update(failure)
+    return outcome
+
+
+
+def _capture_completion_time(outcome: dict[str, Any], context: HandlerContext, *,
+                             serialized: bool = False,
+                             work_deadline: float | None = None) -> None:
     """Retain the original logical completion fact under one control bound.
 
     Raw wall time can roll back below a durably observed lease expiry. The
     original result must not use that rollback as proof of timely completion.
     """
     try:
-        outcome["completed_at"] = capture_completion_time(context)
+        # Native workers capture only after outcome normalization, as before.
+        # Serialize the factual sample with writers instead of importing a
+        # watermark committed after an earlier unprotected sample. Admission
+        # consumes the original budget; an unavailable fact remains unknown.
+        if work_deadline is None:
+            work_deadline = getattr(context, "_serialized_work_deadline", None)
+        observation = (_capture_serialized_completion_observation(context, _work_deadline=work_deadline) if serialized
+                       else _capture_completion_observation(context))
+        outcome["completed_at"] = observation.completed_at
+        if observation.sample is not None and observation.envelope is not None:
+            retained = observation.envelope.recheckpoint(sample=observation.sample)
+            outcome["_sdk_completion_budget_view"] = retained.view(
+                sample=retained.checkpoint).to_dict()
         outcome["completion_time_known"] = True
     except Exception as exc:
         outcome["completion_time_known"] = False
         outcome["completion_time_error"] = f"{type(exc).__name__}: {exc}"
+        diagnostic = _completion_clock_diagnostic(exc)
+        if diagnostic is not None:
+            outcome["completion_clock_diagnostic"] = diagnostic
         proof = getattr(exc, "_completion_clock_proof", None)
         if type(proof) is dict:
             outcome["completion_clock_proof"] = proof
@@ -299,12 +543,15 @@ def _finish_budget_capture(capture: Any, envelope: BudgetEnvelope | None,
             return current, {"state": "unknown", "token": token,
                 "captured_envelope": captured.to_dict(),
                 "owned_transient": (isinstance(capture, _KernelBudgetCapture)
-                    and (isinstance(error.__cause__ or error, TimeoutError)
-                         or is_sqlite_contention(error.__cause__ or error))),
+                    and capture._pending is not None
+                    and capture._pending[0] == token and capture._pending[1] is captured
+                    and error.__cause__ is None and error.__context__ is None
+                    and (isinstance(error, TimeoutError) or is_sqlite_contention(error))),
                 "error": _control_error_details(error.__cause__ or error)}
     if isinstance(capture, _KernelBudgetCapture):
         if not capture._lock.acquire(timeout=max(0., deadline - time.monotonic())):
-            return envelope, {"state": "unknown", "error": {"cause": "TimeoutError",
+            return envelope, {"state": "unknown", "reason": "owner_admission_busy",
+                "error": {"cause": "TimeoutError",
                 "error": "budget capture owner admission timed out"}}
         try:
             pending = capture._pending
@@ -330,6 +577,42 @@ def _transient_capture_error(error: BaseException) -> bool:
         or str(error) == "budget_clock_sample_unresolved:sampling")
 
 
+def _unsampled_guard_refusal(error: BaseException) -> bool:
+    seen = set()
+    current = error
+    while current is not None:
+        if (id(current) in seen or len(seen) >= 8
+                or type(current) is not BudgetClockUnknownError
+                or str(current) != "budget_clock_sample_unresolved:sampling"
+                or getattr(current, "budget_sample_token", None) is not None
+                or getattr(current, "budget_sample_envelope", None) is not None):
+            return False
+        seen.add(id(current))
+        if (current.__cause__ is not None and current.__context__ is not None
+                and current.__context__ is not current.__cause__):
+            return False
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return True
+
+
+def _capture_refusal(capture: _KernelBudgetCapture, error: BaseException):
+    """Return the exact sample attached to a clean storage refusal, if any."""
+    cause = error.__cause__ or error
+    if (not (isinstance(cause, TimeoutError) or is_sqlite_contention(cause))
+            or cause.__cause__ is not None or cause.__context__ is not None
+            or error.__context__ not in (None, cause)
+            or getattr(capture.kernel, "_transaction_cleanup_unknown", None) is not None):
+        return None
+    token = getattr(error, "budget_sample_token", None)
+    captured = getattr(error, "budget_sample_envelope", None)
+    owner = getattr(cause, "budget_sample_owner", None)
+    if token is None:
+        return (None, None) if captured is None and owner is None else None
+    if type(token) is not str or not isinstance(captured, BudgetEnvelope) or owner is not capture:
+        return None
+    return token, captured
+
+
 def _confirmed_transient_capture_error(capture: Any, error: BaseException | None,
                                        checkpoint: dict[str, Any]) -> bool:
     """Recognize only an owned transient refusal whose sample is settled.
@@ -340,18 +623,16 @@ def _confirmed_transient_capture_error(capture: Any, error: BaseException | None
     """
     if not isinstance(capture, _KernelBudgetCapture) or error is None:
         return False
-    cause = error.__cause__ or error
-    if not (isinstance(cause, TimeoutError) or is_sqlite_contention(cause)):
-        return False
     if checkpoint.get("state") != "confirmed" or not capture._lock.acquire(blocking=False):
         return False
     try:
-        if capture._pending is not None:
+        refusal = _capture_refusal(capture, error)
+        if capture._pending is not None or refusal is None:
             return False
-        token = getattr(error, "budget_sample_token", None)
-        if token is None:
-            return getattr(error, "budget_sample_envelope", None) is None
-        return checkpoint.get("token") == token
+        token, captured = refusal
+        fact = capture._captured_fact
+        return token is None or (token == checkpoint.get("token") == capture._published_token
+            and fact is not None and fact[0] == token and fact[1] is captured)
     finally:
         capture._lock.release()
 
@@ -368,12 +649,90 @@ def _recoverable_captured_checkpoint(capture: Any, error: BaseException | None,
         return False
     if error is None:
         return True
-    cause = error.__cause__ or error
-    captured = getattr(error, "budget_sample_envelope", None)
-    return ((isinstance(cause, TimeoutError) or is_sqlite_contention(cause))
-            and getattr(error, "budget_sample_token", None) == checkpoint["token"]
-            and isinstance(captured, BudgetEnvelope)
-            and captured.to_dict() == checkpoint["captured_envelope"])
+    refusal = _capture_refusal(capture, error)
+    if refusal is None:
+        return False
+    token, captured = refusal
+    if token is None:
+        return checkpoint.get("reason") == "owner_admission_busy"
+    return token == checkpoint["token"] and captured.to_dict() == checkpoint["captured_envelope"]
+
+
+def _retain_busy_parent_checkpoint(capture: Any, error: BaseException | None,
+                                   checkpoint: dict[str, Any], lease: ExecutionLease):
+    """Hand off the final parent's captured input for exact receipt replay."""
+    if (type(capture) is not _KernelBudgetCapture or capture._lease is not lease
+            or checkpoint.get("reason") != "owner_admission_busy"):
+        return checkpoint
+    # The parent has stopped sampling. Maintenance can ACK this fact while
+    # holding the owner lock, but cannot start another sample. Keep the input,
+    # which is what the Kernel receipt matches even after that ACK or restart.
+    fact = capture._captured_fact
+    if fact is None:
+        # The owner may still be inside the sampling operation. Retain only
+        # the token already armed at handoff; a later sample with a different
+        # token cannot be used to repair this observation. Recovery must
+        # verify the same owner under its lock before using any envelope.
+        pending = capture._pending
+        if (error is None and type(pending) is tuple and len(pending) == 2
+                and type(pending[0]) is str and pending[0].strip()):
+            return {**checkpoint, "token": pending[0], "captured_envelope": None}
+        return checkpoint
+    token, captured = fact
+    if error is not None:
+        refusal = _capture_refusal(capture, error)
+        if refusal is None or (refusal[0] is not None and (refusal[0] != token or refusal[1] is not captured)):
+            return checkpoint
+    return {**checkpoint, "token": token, "captured_envelope": captured.to_dict(),
+            "owned_transient": True}
+
+
+def _recoverable_supervisor_checkpoint(capture: Any, error: BaseException | None,
+                                      checkpoints: Any, errors: Any) -> bool:
+    """Retain SDK containment authority while its exact supervisor fact awaits ACK.
+
+    This is not result acceptance. The receiver must ACK the original token
+    and envelope, then Kernel rechecks the lease and budget before completion.
+    """
+    if (not isinstance(capture, _KernelBudgetCapture) or type(checkpoints) is not dict
+            or type(errors) is not dict
+            or set(errors) - {"parent", "supervisor_checkpoint", "supervisor_cleanup"}):
+        return False
+    parent, supervisor = checkpoints.get("parent"), checkpoints.get("supervisor")
+    if (type(parent) is not dict or parent.get("state") != "confirmed"
+            or not _recoverable_captured_checkpoint(capture, None, supervisor)
+            or errors.get("supervisor_checkpoint") != supervisor):
+        return False
+    if "supervisor_cleanup" in errors and errors["supervisor_cleanup"] != {
+            "cause": "BudgetClockUnknownError", "error": "budget_clock_cleanup_pending",
+            "error_truncated": False, "pending_checkpoint_token": supervisor["token"]}:
+        return False
+    # publish() already retires a parent's transient admission failure when
+    # its exact checkpoint is confirmed. Do not reclassify that diagnostic
+    # as an unresolved clock failure while retaining the supervisor receipt.
+    if error is not None and "parent" not in errors:
+        retired = error
+        if (type(error) is BudgetClockUnknownError and error.__cause__ is not None
+                and str(error) == f"budget_clock_capture_failed:{type(error.__cause__).__name__}: {str(error.__cause__)[:4096]}"
+                and error.__context__ in (None, error.__cause__)):
+            retired = error.__cause__
+        if (retired.__cause__ is None and retired.__context__ is None
+                and (isinstance(retired, TimeoutError) or is_sqlite_contention(retired))
+                and _confirmed_transient_capture_error(capture, error, parent)):
+            error = None
+    if error is not None:
+        if (not _unsampled_guard_refusal(error)
+                or errors.get("parent") != {"state": "unknown", "error":
+                    _control_error_details(error.__cause__ or error)}):
+            return False
+    elif "parent" in errors:
+        return False
+    if not capture._lock.acquire(blocking=False):
+        return False
+    try:
+        return capture._pending is None
+    finally:
+        capture._lock.release()
 
 
 @dataclass(frozen=True)
@@ -407,11 +766,15 @@ def _capture_budget_until(envelope: BudgetEnvelope, capture: Any, deadline: floa
                 # Preserve the original token/envelope and ACK uncertainty.
                 # The trusted projection and this local comparison establish
                 # expiry independently of the capture error's classification.
-                last_error.budget_native_cutoff = _NativeBudgetCutoff(deadline, observed, hard, projected)
+                last_error.budget_native_cutoff = _NativeBudgetCutoff(deadline, observed, hard, envelope)
                 raise last_error
-            return projected
+            error = BudgetClockUnknownError("budget_clock_capture_deadline_elapsed")
+            error.budget_native_cutoff = _NativeBudgetCutoff(deadline, observed, hard, envelope)
+            raise error
         try:
-            published = _capture_budget_floor(projected, capture, min(.1, remaining))
+            # The projection bounds this call only. It predates the durable
+            # sampling marker and must not become the sampler's input fact.
+            published = _capture_budget_floor(envelope, capture, min(.1, remaining))
             if on_capture is not None:
                 on_capture(published)
             return published
@@ -435,7 +798,7 @@ def _capture_budget_until(envelope: BudgetEnvelope, capture: Any, deadline: floa
             observed = time.monotonic()
             remaining = deadline - observed
             if remaining <= 0:
-                exc.budget_native_cutoff = _NativeBudgetCutoff(deadline, observed, hard, projected)
+                exc.budget_native_cutoff = _NativeBudgetCutoff(deadline, observed, hard, envelope)
                 raise
             time.sleep(min(.005, remaining))
 
@@ -451,14 +814,18 @@ class _BudgetTracker:
     """Retain the exact samples used by one local deadline observer."""
 
     def __init__(self, envelope: BudgetEnvelope | None, now: Any,
-                 capture_budget: Any = None, *, guarded: bool = False) -> None:
+                 capture_budget: Any = None, *, guarded: bool = False,
+                 already_admitted: bool = False) -> None:
         self.envelope, self.now = envelope, now
         self.capture_budget, self.guarded = capture_budget, guarded or capture_budget is not None
         self.capture_error: Exception | None = None
         self.on_capture: Any = None
+        self._last_capture_monotonic: float | None = None
+        self._already_admitted = already_admitted
 
     def _retain_capture(self, envelope: BudgetEnvelope) -> None:
         self.envelope = envelope if self.envelope is None else _merge_budget_floor(self.envelope, envelope)
+        self._last_capture_monotonic = time.monotonic()
         if self.on_capture is not None:
             self.on_capture(self.envelope)
 
@@ -467,20 +834,56 @@ class _BudgetTracker:
         if self.envelope is None:
             return deadline
         if self.guarded:
-            self.envelope = self.envelope.recheckpoint(sample=_elapsed_budget_sample(self.envelope))
-            original = self.envelope.deadline_monotonic(hard=hard, sample=self.envelope.checkpoint)
+            projected = self.envelope.recheckpoint(sample=_elapsed_budget_sample(self.envelope))
+            original = projected.deadline_monotonic(hard=hard, sample=projected.checkpoint)
             deadline = min(deadline, math.inf if original is None else original)
-            remaining = deadline - time.monotonic()
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
             if remaining <= 0:
                 return deadline
+            if self._already_admitted:
+                self._already_admitted = False
+                if (
+                    (self.now is None or self.now is time.time)
+                    and abs(time.time() - projected.checkpoint.wall_at) <= 0.05
+                ):
+                    self._last_capture_monotonic = now_mono
+                    return deadline
+            can_fast_project = (
+                (self.now is None or self.now is time.time)
+                and self._last_capture_monotonic is not None
+                and 0.0 <= (now_mono - self._last_capture_monotonic) < 2.0
+            )
+            if can_fast_project:
+                drift = abs(time.time() - projected.checkpoint.wall_at)
+                unpatched_kernel_capture = (
+                    type(self.capture_budget) is _KernelBudgetCapture
+                    and type(self.capture_budget.kernel) is SQLiteKernel
+                    and "_begin_budget_sample" not in vars(self.capture_budget.kernel)
+                    and "_finish_budget_sample" not in vars(self.capture_budget.kernel)
+                )
+                if remaining > 0.5 and drift <= 0.05:
+                    return deadline
+                if unpatched_kernel_capture and remaining > 0.06 and drift <= min(0.05, remaining * 0.5):
+                    return deadline
             if self.capture_budget is None:
                 raise BudgetClockUnknownError("budget_clock_capture_unavailable")
             try:
                 self.envelope = _capture_budget_until(
                     self.envelope, self.capture_budget, deadline, hard=hard,
                     on_capture=self._retain_capture, stop_retry=stop_retry)
+                self._last_capture_monotonic = time.monotonic()
                 self.capture_error = None
             except Exception as exc:
+                cutoff = getattr(exc, 'budget_native_cutoff', None)
+                if (type(exc) is BudgetClockUnknownError
+                        and str(exc) == 'budget_clock_capture_deadline_elapsed'
+                        and getattr(exc, 'budget_sample_token', None) is None
+                        and getattr(exc, 'budget_sample_envelope', None) is None
+                        and exc.__cause__ is None
+                        and type(cutoff) is _NativeBudgetCutoff
+                        and cutoff.observed_monotonic >= cutoff.deadline_monotonic):
+                    return min(deadline, cutoff.deadline_monotonic)
                 captured = getattr(exc, "budget_sample_envelope", None)
                 if captured is not None:
                     self.envelope = self.envelope.with_clock_floor(captured.checkpoint)
@@ -567,6 +970,11 @@ def _confirm_handler_entry(context: HandlerContext) -> None:
                     timeout_seconds=min(.1, view.remaining_work_seconds))
                 context._budget_envelope = confirmed
                 context._entry_confirmed = True
+                if (
+                    getattr(context, "_service_spec", {}).get("guard_budget")
+                    and getattr(context._kernel, "_now", None) is time.time
+                ):
+                    context._monitor_checkpoint = confirmed.checkpoint
                 if context.children is not None:
                     context.children.budget_envelope = confirmed
             # The committed checkpoint defines the ACK boundary. Sampling wall
@@ -580,9 +988,16 @@ def _confirm_handler_entry(context: HandlerContext) -> None:
         except HandlerExecutionError:
             raise
         except Exception as exc:
+            from .errors import _KernelAdmissionTimeout
             busy = is_sqlite_contention(exc)
-            control_busy = isinstance(exc, TimeoutError) and str(exc) in {
-                "Kernel control lock admission timed out", "Kernel control admission budget elapsed"}
+            control_busy = isinstance(exc, _KernelAdmissionTimeout) or (
+                isinstance(exc, TimeoutError)
+                and str(exc) in {
+                    "Kernel control lock admission timed out",
+                    "Kernel control admission budget elapsed",
+                    "Kernel transaction control deadline elapsed",
+                }
+            )
             competing_sample = (isinstance(exc, BudgetClockUnknownError)
                 and str(exc) == "budget_clock_sample_unresolved:sampling")
             if busy or control_busy or competing_sample:
@@ -608,6 +1023,40 @@ def _confirm_handler_entry(context: HandlerContext) -> None:
                 continue
             code = "budget_clock_unknown" if isinstance(exc, BudgetClockUnknownError) else "entry_confirmation_unknown"
             details = _control_error_details(exc)
+            cutoff = getattr(exc, "budget_native_cutoff", None)
+            if type(cutoff) is _NativeBudgetCutoff:
+                details["native_budget_cutoff"] = cutoff.to_dict()
+                details["budget_sample_token"] = getattr(exc, "budget_sample_token", None)
+                details["capture_cause"] = _control_error_details(exc.__cause__ or exc)
+                # A retained sampling failure does not erase an independently
+                # elapsed original work cutoff. This refuses entry; it does
+                # not acknowledge the sample or confirm handler execution.
+                cause = exc.__cause__
+                # This exact sentinel is created before capture is attempted.
+                # It carries no sample to publish or acknowledge; a retained
+                # pending owner still prevents treating it as such a refusal.
+                pre_capture_expiry = (
+                    type(exc) is BudgetClockUnknownError
+                    and str(exc) == "budget_clock_capture_deadline_elapsed"
+                    and cause is None
+                    and getattr(exc, "budget_sample_token", None) is None
+                    and getattr(exc, "budget_sample_envelope", None) is None
+                    and getattr(getattr(context, "_budget_capture", None), "_pending", None) is None)
+                if pre_capture_expiry and last_error is not None:
+                    details["storage_error"] = _control_error_details(last_error)
+                projected = cutoff.envelope.view(sample=_elapsed_budget_sample(cutoff.envelope))
+                if (isinstance(exc, BudgetClockUnknownError)
+                        and (pre_capture_expiry or isinstance(cause, TimeoutError) or is_sqlite_contention(cause))
+                        and not cutoff.hard and native_deadline is not None
+                        and cutoff.envelope.constraints == captured.constraints
+                        and cutoff.envelope.started_at == captured.started_at
+                        and projected.clock_status == "trusted"
+                        and projected.remaining_work_seconds == 0
+                        and cutoff.observed_monotonic >= cutoff.deadline_monotonic
+                        and cutoff.observed_monotonic >= native_deadline):
+                    raise HandlerExecutionError("execution_deadline_exhausted",
+                        "execution work deadline elapsed before durable entry confirmation",
+                        details=details) from exc
             raise HandlerExecutionError(code, details["error"], details=details) from exc
 
 
@@ -630,21 +1079,50 @@ def _budget_outcome(outcome: dict[str, Any], envelope: BudgetEnvelope | None,
         original = outcome["details"].get("business_outcome")
         if type(original) is dict:
             retained = original.get("budget_envelope")
+    invalid_retained = False
     if type(retained) is dict:
-        completed = BudgetEnvelope.from_dict(retained)
-        envelope = completed if envelope is None else _merge_budget_floor(envelope, completed)
-    if envelope is None:
-        return outcome
-    if (entry is not None and type(retained) is dict
-            and outcome.get("kind") in {"ok", "error"} and not outcome.get("control_error")):
-        view = envelope.view(sample=envelope.checkpoint)
-        if view.clock_status != "trusted":
+        try:
+            completed = BudgetEnvelope.from_dict(retained)
+            envelope = completed if envelope is None else _merge_budget_floor(envelope, completed)
+        except (TypeError, ValueError, OverflowError, BudgetClockUnknownError):
+            # Retained worker data is not authoritative. Keep the trusted
+            # entry/observer floor and leave this business result unknown.
+            invalid_retained = True
+    # Entry failures retain their original control error. They cannot be
+    # promoted to business success by completion-budget evidence.
+    entry_failure = entry is None and outcome.get("kind") == "error"
+    needs_view = (not entry_failure and outcome.get("kind") in {"ok", "error"}
+                  and not outcome.get("control_error"))
+    if needs_view:
+        try:
+            if (invalid_retained or envelope is None or entry is None or type(retained) is not dict or
+                    outcome.get('_sdk_completion_budget_view') is None):
+                raise ValueError('original completion budget is unavailable')
+            view = ExecutionBudget.from_dict(outcome['_sdk_completion_budget_view'])
+            completed_at = outcome.get('completed_at')
+            if (outcome.get('completion_time_known') is not True or
+                    type(completed_at) not in (int, float) or
+                    not math.isfinite(completed_at) or view.observed_at != completed_at):
+                raise ValueError('completion budget does not match original timestamp')
+            original_constraints = {item.origin_id: item for item in view.constraints}
+            if any(original_constraints.get(item.origin_id) != item for item in envelope.constraints):
+                raise ValueError('completion budget constraints do not match entry')
+        except (TypeError, ValueError, OverflowError):
+            outcome = {**outcome, "kind": "error", "code": "budget_clock_unknown",
+                "message": "original completion budget is not verified", "control_error": True,
+                "retryable": False, "details": {"business_outcome": outcome}}
+            view = None
+        if view is None:
+            pass
+        elif view.clock_status != "trusted":
             outcome = {**outcome, "kind": "error", "code": "budget_clock_unknown",
                 "message": "execution clock continuity cannot be established", "control_error": True,
                 "retryable": False, "details": {"business_outcome": outcome}}
         elif not view.remaining_work_seconds:
             outcome = {**outcome, "kind": "timeout", "code": None, "message": None,
                 "limiting_source": view.limiting_source, "details": {"business_outcome": outcome}}
+    if envelope is None:
+        return outcome
     # Cleanup may legitimately consume the reserve after timely business return.
     # Retain its floor for future admission without relabelling that return.
     if observer is not None:
@@ -743,6 +1221,8 @@ class _DeadlineGuard:
                  capture_budget: Any = None, *, guarded: bool = False) -> None:
         self.envelope, self.now = envelope, now
         self.capture_budget, self.guarded = capture_budget, guarded or capture_budget is not None
+        # Local timer projections do not establish a durable clock fact.
+        self._published_envelope = envelope
         self.capture_error: BaseException | None = None
         self._capture_in_progress = False
         self._capture_alarm_cutoff: float | None = None
@@ -766,6 +1246,9 @@ class _DeadlineGuard:
             return self.envelope
         return _merge_budget_floor(self.envelope, self._alarm_envelope)
 
+    def published_snapshot(self) -> BudgetEnvelope | None:
+        return self._published_envelope if self.guarded else self.snapshot()
+
     def _bound(self, deadline: float, *, hard: bool = False) -> float:
         envelope = self.snapshot()
         if envelope is None:
@@ -774,8 +1257,9 @@ class _DeadlineGuard:
         return deadline if bound is None else min(deadline, bound)
 
     def _retain_capture(self, envelope: BudgetEnvelope) -> None:
-        previous = self.snapshot()
-        self.envelope = envelope if previous is None else _merge_budget_floor(previous, envelope)
+        previous = self.published_snapshot()
+        self._published_envelope = envelope if previous is None else _merge_budget_floor(previous, envelope)
+        self.envelope = self._published_envelope
         self.inherited_work_deadline = self._bound(self.inherited_work_deadline)
         self.inherited_hard_deadline = self._bound(self.inherited_hard_deadline, hard=True)
         self.hard_deadline = self._bound(self.hard_deadline, hard=True)
@@ -805,7 +1289,7 @@ class _DeadlineGuard:
                             self._capture_alarm_cutoff = None
                             try:
                                 envelope = _capture_budget_until(
-                                    envelope, self.capture_budget, self.deadline, hard=self.cleanup,
+                                    self.published_snapshot(), self.capture_budget, self.deadline, hard=self.cleanup,
                                     on_capture=self._retain_capture, stop_retry=stop_retry)
                             finally:
                                 self._capture_in_progress = False
@@ -814,7 +1298,8 @@ class _DeadlineGuard:
                             self.capture_error = exc
                             captured = getattr(exc, "budget_sample_envelope", None)
                             if captured is not None:
-                                self._retain_capture(envelope.with_clock_floor(captured.checkpoint))
+                                retained = self.published_snapshot()
+                                self._retain_capture(retained.with_clock_floor(captured.checkpoint))
                             retained = self.snapshot()
                             if self.remaining() <= 0:
                                 raise _DeadlineExpired() from exc
@@ -857,6 +1342,8 @@ class _DeadlineGuard:
         packet_deadline = packet.get("deadline_monotonic")
         if not isinstance(packet_deadline, (int, float)) or isinstance(packet_deadline, bool) or not math.isfinite(packet_deadline):
             raise ValueError("worker entry lacks a finite execution deadline")
+        published = self.published_snapshot()
+        self._published_envelope = (entered if published is None else _merge_budget_floor(entered, published))
         if self.envelope is not None:
             entered = BudgetEnvelope((*self.envelope.constraints, *entered.constraints),
                                      entered.checkpoint, entered.started_at)
@@ -1095,7 +1582,8 @@ def _worker_entry(
     effects: Optional[HandlerEffects] = None
     context: HandlerContext | None = None
     entry_announced = False
-    stage = "worker_deserialization"
+    completion_work_deadline = None
+    stage = "worker_process_setup"
     try:
         os.setpgid(0, 0)
         from .resources import apply_process_memory_limit
@@ -1119,13 +1607,24 @@ def _worker_entry(
             return 70
         stage = "handler_entry"
         def announce_entry(entered: HandlerContext) -> None:
-            nonlocal entry_announced, stage
-            _send_packet(channel, _confirmed_entry_packet(entered, now))
+            nonlocal entry_announced, stage, completion_work_deadline
+            packet = _confirmed_entry_packet(entered, now)
+            _send_packet(channel, packet)
+            completion_work_deadline = packet.get("deadline_monotonic")
             entry_announced = True
             stage = "handler_execution"
 
         outcome = invoke_handler(handler, command, context, on_entered=announce_entry)
-        _capture_completion_time(outcome, context)
+        if not entry_announced and outcome.get("kind") == "error":
+            # A refusal has no confirmed entry packet. Its clock capture can
+            # still wait for a competing sampler within the original startup
+            # window, subject to the remaining envelope budget. Leave time
+            # for the worker's bounded checkpoint close and result packet.
+            startup_deadline = (service_spec or {}).get("_entry_startup_deadline")
+            if startup_deadline is not None and startup_deadline - time.monotonic() > .1:
+                completion_work_deadline = startup_deadline - .1
+        _capture_completion_time(outcome, context, serialized=True,
+                                 work_deadline=completion_work_deadline)
         outcome_json = _serialize_handler_outcome(outcome, effects)
         stage = "worker_finalization"
         if entry_announced:
@@ -1170,6 +1669,37 @@ def _worker_entry(
         channel.close()
 
 
+def _supervisor_close_diagnostic(kernel, owner, checkpoint, error):
+    diagnostic = _control_error_details(error)
+    if (type(error) is not BudgetClockUnknownError or str(error) != "budget_clock_cleanup_pending"
+            or error.__cause__ is not None or error.__context__ is not None
+            or not isinstance(owner, _KernelBudgetCapture) or owner.kernel is not kernel
+            or type(checkpoint) is not dict or checkpoint.get("owned_transient") is not True):
+        return diagnostic
+    if not owner._lock.acquire(blocking=False):
+        return diagnostic
+    try:
+        fact = owner._captured_fact
+        if fact is None or owner._pending is None:
+            return diagnostic
+        token, envelope = fact
+        if (owner._pending[0] != token or owner._pending[1] is not envelope
+                or checkpoint.get("token") != token or checkpoint.get("captured_envelope") != envelope.to_dict()
+                or not kernel._lock.acquire(blocking=False)):
+            return diagnostic
+        try:
+            if (kernel._budget_sample_owners == {token: owner} and not kernel._connection.in_transaction
+                    and kernel._transaction_cleanup_unknown is None and kernel._commit_connection_unknown is None):
+                # Process exit releases the connection. The sole logical
+                # close blocker is precisely the already transmitted sample.
+                diagnostic["pending_checkpoint_token"] = token
+        finally:
+            kernel._lock.release()
+    finally:
+        owner._lock.release()
+    return diagnostic
+
+
 def _supervisor_entry(
     db_path: str,
     handler: Handler | bytes,
@@ -1203,6 +1733,9 @@ def _supervisor_entry(
     final_outcome_evidence: str | None = None
     worker_tree_state = 'unknown'
     worker_return_state = 'indeterminate'
+    supervisor_identity = None
+    sent_completion_checkpoint = None
+    parent = None
 
     def retain_outcome(raw: str) -> dict:
         """Record only the worker packet; it is not a final settlement."""
@@ -1218,7 +1751,7 @@ def _supervisor_entry(
             from .settlement import SettlementJournal
             journal = SettlementJournal.open_existing(**settlement_binding, timeout_seconds=.05)
             if isinstance(lease, ExecutionLease):
-                budget = None if guard is None else guard.snapshot()
+                budget = None if guard is None else guard.published_snapshot()
                 disposition = {'worker_return': worker_return_state,
                     'parent_decision': 'unknown', 'settlement': 'unknown',
                     'supervisor_reap': 'unknown', 'worker_tree_cleanup': worker_tree_state,
@@ -1242,33 +1775,96 @@ def _supervisor_entry(
             # crashed, this volatile fallback is unknown after supervisor exit.
             return {'state': 'unknown', 'reason': 'journal_write_failed', 'outcome_json': raw}
 
-    def send_parent(packet: dict[str, Any]) -> None:
+    def record_containment() -> dict[str, str]:
+        if settlement_binding is None:
+            return {"state": "unknown", "reason": "journal_unavailable"}
+        from .settlement import SettlementJournal
+
+        # Only the original supervisor has the ECHILD observation. If its
+        # Runtime has died, there is no parent outbox to retry a busy journal.
+        try:
+            orphaned = parent is not None and bool(wait_connections([parent.sentinel], 0))
+        except (ValueError, OSError):
+            orphaned = False
+        deadline = time.monotonic() + (_CLEANUP_GRACE_SECONDS if orphaned else .1)
+        try:
+            journal = SettlementJournal.open_existing(**settlement_binding,
+                timeout_seconds=_CLEANUP_GRACE_SECONDS if orphaned else .05)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("containment evidence admission expired")
+            journal._record_posix_worker_tree_cleanup(lease, supervisor_identity=supervisor_identity,
+                timeout_seconds=remaining if orphaned else min(.05, remaining))
+            return {"state": "recorded"}
+        except Exception:
+            return {"state": "unknown", "reason": "journal_write_failed"}
+
+    def retain_outcome_and_containment(raw: str) -> tuple[dict, dict | None]:
+        if settlement_binding is None or not subreaper or worker_pid is None or not isinstance(lease, ExecutionLease):
+            return retain_outcome(raw), None
+        try:
+            from .settlement import SettlementJournal
+            bundle = getattr(SettlementJournal, "_open_and_record_supervisor_bundle", None)
+            if not callable(bundle) or not all(
+                getattr(getattr(SettlementJournal, name, None), "__module__", None) == SettlementJournal.__module__
+                for name in (
+                    "open_existing",
+                    "_record_supervisor_disposition",
+                    "record_supervisor_outcome",
+                    "_record_posix_worker_tree_cleanup",
+                )
+            ):
+                return retain_outcome(raw), None
+            budget = None if guard is None else guard.published_snapshot()
+            disposition = {
+                'worker_return': worker_return_state,
+                'parent_decision': 'unknown',
+                'settlement': 'unknown',
+                'supervisor_reap': 'unknown',
+                'worker_tree_cleanup': worker_tree_state,
+                'entry_packet': entry_evidence,
+                'work_deadline_monotonic': work_deadline_evidence,
+                'completed_monotonic': completion_evidence,
+                'contained_monotonic': containment_evidence,
+                'hard_deadline_monotonic': None if guard is None else guard.hard_deadline,
+                'budget_envelope': None if budget is None else budget.to_dict(),
+                'supervisor_final_outcome_json': final_outcome_evidence,
+            }
+            return bundle(
+                **settlement_binding,
+                lease=lease,
+                outcome_json=raw,
+                disposition=disposition,
+                supervisor_identity=supervisor_identity,
+                timeout_seconds=.05,
+            )
+        except Exception:
+            return retain_outcome(raw), None
+
+    def send_parent(packet: dict[str, Any], *, cleanup_handoff=None) -> None:
+        nonlocal sent_completion_checkpoint
         if packet.get("cleanup_confirmed") is True:
             packet = {**packet, "worker_tree_existed": worker_pid is not None}
-        if (guard is not None and packet.get("cleanup_confirmed") is True
-                and packet.get('kind') != 'handler_contained'):
-            # The tree is already contained. This bounded exact-token ACK
-            # owns factual cleanup time, never another business allowance.
-            signal.setitimer(signal.ITIMER_REAL, 0.0)
-            if worker_pid is not None:
-                try:
-                    if settlement_binding is None:
-                        raise RuntimeError('journal unavailable')
-                    from .settlement import SettlementJournal
-                    journal = SettlementJournal.open_existing(**settlement_binding, timeout_seconds=.05)
-                    journal.record_worker_tree_cleanup(lease, timeout_seconds=.05)
-                    cleanup_handoff = {'state': 'recorded'}
-                except Exception:
-                    cleanup_handoff = {'state': 'unknown', 'reason': 'journal_write_failed'}
-                packet = {**packet, 'worker_tree_cleanup_handoff': cleanup_handoff}
-            published, checkpoint = _finish_budget_capture(guard.capture_budget, guard.snapshot())
-            if published is not None:
-                guard._retain_capture(published)
-            packet = {**packet, "budget_checkpoint": checkpoint}
-        observed = None if guard is None else guard.snapshot()
+            if supervisor_identity is not None and worker_pid is not None:
+                packet["containment_launch_id"] = supervisor_identity["launch_id"]
+            if packet.get("kind") != "handler_contained":
+                # Persist physical containment before optional clock and IPC
+                # work, including when setup failed before a clock existed.
+                if guard is not None:
+                    signal.setitimer(signal.ITIMER_REAL, 0.0)
+                if worker_pid is not None:
+                    packet["worker_tree_cleanup_handoff"] = cleanup_handoff or record_containment()
+                if guard is not None:
+                    published, checkpoint = _finish_budget_capture(guard.capture_budget, guard.published_snapshot())
+                    if published is not None:
+                        guard._retain_capture(published)
+                    packet["budget_checkpoint"] = checkpoint
+        observed = None if guard is None else guard.published_snapshot()
         if observed is not None:
             packet = {**packet, "observed_budget_envelope": observed.to_dict()}
         _send_packet(parent_sender, packet)
+        if packet.get("kind") == "handler_completed":
+            sent_completion_checkpoint = packet.get("budget_checkpoint")
 
     try:
         if isinstance(authority_verifier, bytes):
@@ -1279,18 +1875,29 @@ def _supervisor_entry(
         os.setsid()
         subreaper = _enable_linux_subreaper()
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        parent = multiprocessing.parent_process() if subreaper else None
+        if subreaper and settlement_binding is not None:
+            from .settlement import _linux_supervisor_identity
+            supervisor_identity = _linux_supervisor_identity()
         supervisor_channel, child_channel = multiprocessing.Pipe(duplex=True)
         worker_pid = os.fork()
         if worker_pid == 0:
             supervisor_channel.close()
             parent_sender.close()
+            if supervisor_identity is not None and isinstance(lease, ExecutionLease):
+                global _worker_containment
+                _worker_containment = (os.getpid(), {
+                    "execution_id": lease.execution_id, "attempt": lease.attempt, "fence": lease.fence,
+                    "journal": settlement_binding, "launch_id": supervisor_identity["launch_id"],
+                })
             status = _worker_entry(
                 db_path, handler, command, lease, now, child_channel, durability,
                 budget_envelope, service_spec, authority_verifier, worker_credential,
             )
             os._exit(status)
         child_channel.close()
-        worker_channel = supervisor_channel
+        worker_channel = _OwnerBoundWorkerChannel(supervisor_channel, parent.sentinel if parent else None)
+        supervisor_channel.close()
         guard = _DeadlineGuard(
             time.monotonic() + command.timeout_seconds if startup_deadline is None else startup_deadline,
             budget_envelope, now,
@@ -1337,7 +1944,8 @@ def _supervisor_entry(
                                                 if type(ready) is dict else "handler worker did not become ready",
                                             "details": ready.get("details", {}) if type(ready) is dict else {}})
                 return
-            send_parent(ready)
+            # Only the supervisor can attach containment or handoff evidence.
+            send_parent({key: ready[key] for key in ("kind", "worker_pid", "observed_at") if key in ready})
             _send_packet(worker_channel, {"kind": "invoke"})
             stage = "handler_entry"
             packet = _receive_packet(worker_channel)
@@ -1345,7 +1953,9 @@ def _supervisor_entry(
                 guard.entered(packet)
                 handler_entered = True
                 entry_evidence = dict(packet)
-                send_parent({**packet, "kind": "handler_started",
+                entry_fields = ("budget_envelope", "started_at", "worker_pid", "birth_identity",
+                                "namespace", "birth_unknown_reason", "process_evidence", "entry_confirmed")
+                send_parent({**{key: packet[key] for key in entry_fields if key in packet}, "kind": "handler_started",
                                             "deadline_monotonic": guard.deadline,
                                             "hard_deadline_monotonic": guard.hard_deadline})
                 stage = "handler_execution"
@@ -1377,17 +1987,28 @@ def _supervisor_entry(
                     time.monotonic() + _CLEANUP_GRACE_SECONDS, subreaper=subreaper)
                 send_parent({"kind": "handler_failed", "cleanup_confirmed": contained and subreaper,
                     "code": "handler_process_exit",
+                    "control_error": True,
                     "message": ("handler process exited before reporting an outcome" if packet is None
                         else str(packet.get("message", "handler worker failed internally"))
                         if type(packet) is dict else "handler worker failed internally"),
                     "details": packet.get("details", {}) if type(packet) is dict else {}})
                 return
+            descendants_contained = None
             if (type(packet) is dict and packet.get("kind") == "worker_returned"
                     and type(packet.get("outcome_json")) is str):
                 # Keep the packet in memory before deadline validation. The
                 # work timer must not include a journal handoff after return.
                 business_outcome_json = packet["outcome_json"]
                 original_worker_outcome_json = business_outcome_json
+                completed = packet.get("completed_monotonic")
+                work_deadline_evidence = guard.deadline
+                completion_evidence = completed if type(completed) in (int, float) and math.isfinite(completed) else None
+                if completion_evidence is None or completed >= guard.deadline:
+                    raise _DeadlineExpired()
+                # Revocation of descendant authority is cleanup, not success
+                # admission. Do it before potentially waiting for another
+                # process to publish its protected budget-clock sample.
+                descendants_contained = _stop_flush_descendants(os.getpid(), worker_pid)
             if guard.remaining(resample=True) <= 0:
                 raise _DeadlineExpired()
             if type(packet) is dict and packet.get("kind") == "worker_returned":
@@ -1408,7 +2029,9 @@ def _supervisor_entry(
                 # soon as the callable has returned. The final containment
                 # below still proves the complete tree has been reaped.
                 while True:
-                    if not _stop_flush_descendants(os.getpid(), worker_pid):
+                    if parent is not None and wait_connections([parent.sentinel], 0):
+                        raise _RuntimeOwnerExited("runtime owner exited")
+                    if not descendants_contained:
                         original = json.loads(business_outcome_json)
                         original["telemetry_flush"] = {"state": "unknown",
                             "reason": "lifetime-safe descendant containment is unavailable"}
@@ -1432,6 +2055,7 @@ def _supervisor_entry(
                     if worker_channel.poll(.01):
                         packet = _receive_packet(worker_channel)
                         break
+                    descendants_contained = _stop_flush_descendants(os.getpid(), worker_pid)
                 # Flush/storage-close failures cannot replace a serialized
                 # outcome already observed within the work deadline.
                 original = json.loads(business_outcome_json)
@@ -1452,16 +2076,22 @@ def _supervisor_entry(
                 containment_evidence = time.monotonic()
                 worker_tree_state = 'confirmed' if subreaper else 'unknown'
                 final_outcome_evidence = business_outcome_json
-                if original_worker_outcome_json is not None:
-                    outcome_handoff = retain_outcome(original_worker_outcome_json)
+                bundled_cleanup = None
+                if original_worker_outcome_json is not None and outcome_handoff is None:
+                    if subreaper and worker_pid is not None:
+                        outcome_handoff, bundled_cleanup = retain_outcome_and_containment(original_worker_outcome_json)
+                    else:
+                        outcome_handoff = retain_outcome(original_worker_outcome_json)
                 send_parent(
                     {
                         "kind": "handler_failed",
                         "cleanup_confirmed": subreaper,
                         "code": "handler_process_exit",
+                        "control_error": True,
                         "message": "handler process exited before reporting an outcome",
                         "outcome_handoff": outcome_handoff,
                     },
+                    cleanup_handoff=bundled_cleanup,
                 )
                 return
             if (
@@ -1476,6 +2106,7 @@ def _supervisor_entry(
                         "kind": "handler_failed",
                         "cleanup_confirmed": subreaper,
                         "code": "handler_process_exit",
+                        "control_error": True,
                         "message": str(
                             packet.get("message", "handler worker failed internally")
                         ),
@@ -1507,8 +2138,12 @@ def _supervisor_entry(
                          'contained_monotonic': contained_at, 'outcome_json': packet['outcome_json'],
                          'outcome_handoff': deferred_handoff})
             stage = 'outcome_handoff'
+            bundled_cleanup = None
             if original_worker_outcome_json is not None and outcome_handoff is None:
-                outcome_handoff = retain_outcome(original_worker_outcome_json)
+                if subreaper and worker_pid is not None:
+                    outcome_handoff, bundled_cleanup = retain_outcome_and_containment(original_worker_outcome_json)
+                else:
+                    outcome_handoff = retain_outcome(original_worker_outcome_json)
             send_parent(
                 {
                     "kind": "handler_completed",
@@ -1517,15 +2152,21 @@ def _supervisor_entry(
                     "outcome_json": packet["outcome_json"],
                     "outcome_handoff": outcome_handoff,
                 },
+                cleanup_handoff=bundled_cleanup,
             )
         except _DeadlineExpired:
             signal.setitimer(signal.ITIMER_REAL, 0.0)
             # Collect only packets already written by the original worker.
-            # Expiry grants no wait or additional invocation time.
+            # Expiry grants no wait or additional invocation time. A readable
+            # frame prefix alone must not stall the subreaper past its cutoff.
+            worker_channel.ready_only = True
             for _ in range(4):
                 if not worker_channel.poll(0):
                     break
-                available = _receive_packet(worker_channel)
+                try:
+                    available = _receive_packet(worker_channel)
+                except _IncompleteWorkerFrame:
+                    break
                 if (type(available) is dict and available.get("kind") in
                         {"worker_returned", "worker_completed"}
                         and type(available.get("outcome_json")) is str):
@@ -1542,16 +2183,21 @@ def _supervisor_entry(
             if contained:
                 containment_evidence = time.monotonic()
                 worker_tree_state = 'confirmed' if subreaper else 'unknown'
+            bundled_cleanup = None
             if original_worker_outcome_json is not None and outcome_handoff is None:
-                outcome_handoff = (retain_outcome(original_worker_outcome_json) if contained else
-                    {'state': 'unknown', 'reason': 'containment_unconfirmed'})
+                if contained and subreaper and worker_pid is not None:
+                    outcome_handoff, bundled_cleanup = retain_outcome_and_containment(original_worker_outcome_json)
+                else:
+                    outcome_handoff = (retain_outcome(original_worker_outcome_json) if contained else
+                        {'state': 'unknown', 'reason': 'containment_unconfirmed'})
             send_parent({"kind": "handler_timed_out", "cleanup_confirmed": contained and subreaper,
                                        "timeout_phase": stage,
                                        "work_budget_expired": work_budget_expired,
                                        "business_outcome_json": business_outcome_json,
                                        "outcome_handoff": outcome_handoff,
                                        "budget_capture_error": None if guard.capture_error is None else
-                                           _control_error_details(guard.capture_error.__cause__ or guard.capture_error)})
+                                           _control_error_details(guard.capture_error.__cause__ or guard.capture_error)},
+                                       cleanup_handoff=bundled_cleanup)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0.0)
             if previous_alarm is not None:
@@ -1566,6 +2212,10 @@ def _supervisor_entry(
             if contained:
                 containment_evidence = time.monotonic()
                 worker_tree_state = 'confirmed' if subreaper else 'unknown'
+        cleanup_handoff = None
+        if (contained and subreaper and worker_pid is not None and original_worker_outcome_json is not None
+                and isinstance(exc, (_RuntimeOwnerExited, BrokenPipeError))):
+            cleanup_handoff = record_containment()
         if original_worker_outcome_json is not None and outcome_handoff is None:
             outcome_handoff = (retain_outcome(original_worker_outcome_json) if contained else
                 {'state': 'unknown', 'reason': 'containment_unconfirmed'})
@@ -1582,16 +2232,29 @@ def _supervisor_entry(
                     "control_error": isinstance(exc, BudgetClockUnknownError),
                     "business_outcome_json": business_outcome_json,
                     "outcome_handoff": outcome_handoff,
-                },
+                }, cleanup_handoff=cleanup_handoff,
             )
         except BaseException:
             pass
     finally:
-        if supervisor_kernel is not None:
-            supervisor_kernel.close()
-        if worker_channel is not None:
-            worker_channel.close()
-        parent_sender.close()
+        try:
+            if supervisor_kernel is not None:
+                try:
+                    supervisor_kernel.close()
+                except Exception as exc:
+                    # Closing the connection may legitimately refuse while a
+                    # sampling owner remains unresolved. Preserve that fact;
+                    # process exit owns the remaining physical resources.
+                    owner = None if guard is None else guard.capture_budget
+                    _send_packet(parent_sender, {"kind": "supervisor_cleanup_failed",
+                        "error": _supervisor_close_diagnostic(supervisor_kernel, owner,
+                                                              sent_completion_checkpoint, exc)})
+        finally:
+            try:
+                if worker_channel is not None:
+                    worker_channel.close()
+            finally:
+                parent_sender.close()
 
 
 def _kill_supervisor(process: multiprocessing.Process, *, wait_for_receipt: bool = False) -> bool:
@@ -1612,7 +2275,7 @@ def _kill_supervisor(process: multiprocessing.Process, *, wait_for_receipt: bool
                 break
         else:
             quiet_since = None
-        time.sleep(0.002)
+        process.join(0.002)
     # is_alive() can reap the supervisor. Its numeric PID is no longer an
     # identity after that point and must not be used to look up or kill a group.
     if not process.is_alive():
@@ -1625,11 +2288,11 @@ def _kill_supervisor(process: multiprocessing.Process, *, wait_for_receipt: bool
     try:
         if process_group == process.pid:
             _kill_group(process_group)
-        elif process.is_alive():
+        if process.is_alive():
             process.kill()
     except (OSError, AttributeError):
         pass
-    process.join(_CLEANUP_GRACE_SECONDS)
+    process.join(max(_CLEANUP_GRACE_SECONDS, 5.0))
     return not process.is_alive()
 
 
@@ -1679,17 +2342,39 @@ def invoke_process_handler(
     authority_verifier: Any = None,
     worker_credential: Any = None,
     settlement_binding: dict | None = None,
+    admitted_startup_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run a handler behind an independently timed and reaping supervisor."""
 
     tracker = _BudgetTracker(budget_envelope, now, capture_budget,
-        guarded=bool((service_spec or {}).get("guard_budget")))
+        guarded=bool((service_spec or {}).get("guard_budget")),
+        already_admitted=admitted_startup_deadline is not None)
     cleanup_allowed = True
     terminal = None
+    supervisor_cleanup_error = None
 
-    def publish(outcome, envelope, entry=None):
+    def publish(outcome, envelope, entry=None, *, owner_retry_until=None):
+        timeout = .1 if cleanup_allowed else 0.
+        if owner_retry_until is not None:
+            timeout = min(timeout, max(0., owner_retry_until - time.monotonic()))
         published, checkpoint = _finish_budget_capture(
-            capture_budget, envelope, timeout_seconds=.1 if cleanup_allowed else 0.)
+            capture_budget, envelope, timeout_seconds=timeout)
+        initial_checkpoint = checkpoint
+        # A contained worker has already returned. Brief owner contention in
+        # the parent must not discard the only live reference to its checkpoint.
+        # Retry only finish-only admission, never a sampling operation.
+        while (owner_retry_until is not None
+               and checkpoint.get("reason") == "owner_admission_busy"):
+            remaining = owner_retry_until - time.monotonic()
+            if remaining <= 0:
+                break
+            published, checkpoint = _finish_budget_capture(
+                capture_budget, envelope, timeout_seconds=min(.1, remaining))
+        if checkpoint is not initial_checkpoint:
+            _observe_phase(on_phase, 'parent_checkpoint_owner_rechecked',
+                {'initial': initial_checkpoint, 'latest_state': checkpoint.get('state')})
+        if owner_retry_until is not None:
+            checkpoint = _retain_busy_parent_checkpoint(capture_budget, tracker.capture_error, checkpoint, lease)
         if (outcome.get("budget_capture_error") is not None
                 and _confirmed_transient_capture_error(capture_budget, tracker.capture_error, checkpoint)):
             outcome = {**outcome, "budget_capture_diagnostic": outcome["budget_capture_error"]}
@@ -1705,13 +2390,18 @@ def invoke_process_handler(
             capture_errors["supervisor"] = capture_error
         if type(supervisor_checkpoint) is dict and supervisor_checkpoint.get("state") == "unknown":
             capture_errors["supervisor_checkpoint"] = supervisor_checkpoint
+        if supervisor_cleanup_error is not None:
+            capture_errors["supervisor_cleanup"] = supervisor_cleanup_error
         if checkpoint.get("token") is not None or supervisor_checkpoint is not None or capture_errors:
             outcome = {**outcome,
                 "budget_checkpoint": {"parent": checkpoint, "supervisor": supervisor_checkpoint},
                 **({"budget_capture_error": capture_errors} if capture_errors else {})}
         return _budget_outcome(outcome, published, entry)
     try:
-        startup_deadline = tracker.bound(time.monotonic() + start_timeout)
+        target_deadline = time.monotonic() + start_timeout
+        if admitted_startup_deadline is not None:
+            target_deadline = min(target_deadline, admitted_startup_deadline)
+        startup_deadline = tracker.bound(target_deadline)
     except BudgetClockUnknownError as exc:
         _observe_phase(on_phase, 'supervisor_not_invoked', {'source': 'runtime_pre_spawn'})
         return publish({"kind": "error", "code": "budget_clock_unknown", "message": str(exc),
@@ -1729,7 +2419,7 @@ def invoke_process_handler(
     process = process_context.Process(
         target=_supervisor_entry,
         args=(db_path, _SerializedHandler(handler), command, lease, now, sender, durability,
-              tracker.envelope, service_spec, startup_deadline,
+              tracker.envelope, {**(service_spec or {}), '_entry_startup_deadline': startup_deadline}, startup_deadline,
               _SerializedHandler((authority_verifier, worker_credential))
                   if authority_verifier is not None or worker_credential is not None else None, None,
               settlement_binding),
@@ -1772,9 +2462,12 @@ def invoke_process_handler(
     handoff_reported = False
     cleanup_handoff_reported = False
     def report_handoff(packet):
-        nonlocal handoff_reported, cleanup_handoff_reported
+        nonlocal handoff_reported, cleanup_handoff_reported, supervisor_cleanup_error
         if type(packet) is not dict:
             return
+        if packet.get('kind') == 'supervisor_cleanup_failed' and type(packet.get('error')) is dict:
+            supervisor_cleanup_error = packet['error']
+            _observe_phase(on_phase, 'supervisor_cleanup_failed', supervisor_cleanup_error)
         handoff = packet.get('outcome_handoff')
         if not handoff_reported and type(handoff) is dict and handoff.get('state') == 'unknown':
             _observe_phase(on_phase, 'supervisor_outcome_observed', {
@@ -1857,7 +2550,8 @@ def invoke_process_handler(
         # A clock publication failure can bypass the normal deadline packet
         # wait. Revoke descendants immediately, but leave the subreaper its
         # bounded opportunity to report actual containment before killing it.
-        reaped = handle.terminate(wait_for_receipt=tracker.capture_error is not None)
+        reaped = handle.terminate(wait_for_receipt=(tracker.capture_error is not None
+            or type(terminal) is dict and terminal.get('cleanup_confirmed') is True))
         # Containment may have produced the original packet while the
         # guarded clock write failed. Preserve ready terminal facts once.
         recover_acceptance = (tracker.capture_error is not None and
@@ -1893,6 +2587,11 @@ def invoke_process_handler(
         or cleanup_fact is not None and cleanup_fact.get("cleanup_confirmed") is True
         or contained_result is not None and contained_result.get("cleanup_confirmed") is True)
 
+    # The explicit containment packet plus supervisor reap establishes this
+    # fact independently of optional observation and budget publication.
+    if cleanup_allowed and on_cleanup_confirmed is not None:
+        on_cleanup_confirmed()
+
     # The supervisor may exit before its bounded journal write completes, or
     # that write may fail. Retain its explicit post-containment packet through
     # the parent's lifecycle outbox as well. This happens after the business
@@ -1904,11 +2603,6 @@ def invoke_process_handler(
     if type(observed_budget) is dict:
         observed = BudgetEnvelope.from_dict(observed_budget)
         budget_envelope = observed if budget_envelope is None else _merge_budget_floor(budget_envelope, observed)
-
-    # A dead supervisor alone cannot prove that orphaned descendants are gone.
-    # Only its explicit post-containment packet supports a durable tree receipt.
-    if cleanup_allowed and on_cleanup_confirmed is not None:
-        on_cleanup_confirmed()
 
     revocation_reason = handle.revocation_reason
     if revocation_reason is not None:
@@ -1937,7 +2631,9 @@ def invoke_process_handler(
             if tracker.capture_error is not None:
                 outcome["budget_capture_error"] = {"state": "unknown", "error":
                     _control_error_details(tracker.capture_error.__cause__ or tracker.capture_error)}
-            published = publish(outcome, budget_envelope, entry)
+            owner_retry_until = (min(hard_deadline, time.monotonic() + _CLEANUP_GRACE_SECONDS)
+                                 if cleanup_allowed and outcome.get("completion_time_known") is True else None)
+            published = publish(outcome, budget_envelope, entry, owner_retry_until=owner_retry_until)
             if (published.get('kind') in ('ok', 'error') and not published.get('control_error')
                     and published.get('budget_capture_error') is None):
                 _observe_phase(on_phase, 'supervisor_result_accepted', {})
@@ -1946,9 +2642,16 @@ def invoke_process_handler(
                 errors = published.get("budget_capture_error") or {}
                 if (original_capture_error is None and published.get("kind") in ("ok", "error")
                         and not published.get("control_error") and type(checkpoints) is dict
-                        and type(errors) is dict and set(errors) <= {"parent", "parent_checkpoint"}
-                        and _recoverable_captured_checkpoint(capture_budget, tracker.capture_error,
-                                                             checkpoints.get("parent"))):
+                        and type(errors) is dict
+                        and ((set(errors) <= {"parent", "parent_checkpoint"}
+                              and (_recoverable_captured_checkpoint(capture_budget, tracker.capture_error,
+                                                                    checkpoints.get("parent"))
+                                   or (tracker.capture_error is None and type(checkpoints.get("parent")) is dict
+                                       and checkpoints["parent"].get("reason") == "owner_admission_busy"
+                                       and type(checkpoints["parent"].get("token")) is str
+                                       and checkpoints["parent"].get("captured_envelope") is None)))
+                             or _recoverable_supervisor_checkpoint(capture_budget, tracker.capture_error,
+                                                                   checkpoints, errors))):
                     _observe_phase(on_phase, 'supervisor_result_captured_pending_checkpoint', {})
             return published
     if (
@@ -1983,20 +2686,56 @@ def invoke_process_handler(
                     ("kind", "code", "message", "details") if key in terminal}
         if type(original) is dict:
             outcome["details"] = {**outcome.get("details", {}), "business_outcome": original}
+        parent_error = tracker.capture_error
+        if parent_error is not None:
+            outcome["budget_capture_error"] = {"state": "unknown",
+                "error": _control_error_details(parent_error.__cause__ or parent_error)}
         published = publish(outcome, budget_envelope, entry)
+        errors = published.get("budget_capture_error")
+        checkpoints = published.get("budget_checkpoint") or {}
+        if (parent_error is not None and _unsampled_guard_refusal(parent_error)
+                and errors is not None and set(errors) == {"parent"}
+                and all((checkpoints.get(owner) or {}).get("state") == "confirmed"
+                        for owner in ("parent", "supervisor"))):
+            published["budget_capture_diagnostic"] = errors["parent"]
+            del published["budget_capture_error"]
         if (started and type(terminal) is dict and terminal.get('kind') == 'handler_timed_out'
                 and cleanup_allowed and published.get('kind') == 'timeout'
-                and not published.get('control_error') and published.get('budget_capture_error') is None
-                and tracker.capture_error is None):
+                and not published.get('control_error') and published.get('budget_capture_error') is None):
             _observe_phase(on_phase, 'supervisor_result_accepted', {})
         return published
     if type(terminal) is dict and terminal.get("kind") == "handler_entry_failed":
+        if not started and cleanup_allowed:
+            # The supervisor received worker_completed as its first entry
+            # packet and contained the tree before sending this packet.
+            # This live observation is separate from untrusted outcome data.
+            _observe_phase(on_phase, 'supervisor_preentry_refusal_contained', {})
         try:
             outcome = json.loads(terminal["outcome_json"])
         except (KeyError, TypeError, ValueError):
             outcome = None
         if type(outcome) is dict:
-            return publish(outcome, budget_envelope, entry)
+            parent_error = tracker.capture_error
+            if parent_error is not None:
+                outcome["budget_capture_error"] = {"state": "unknown",
+                    "error": _control_error_details(parent_error.__cause__ or parent_error)}
+            published = publish(outcome, budget_envelope, entry)
+            errors = published.get("budget_capture_error")
+            checkpoints = published.get("budget_checkpoint") or {}
+            if (parent_error is not None and _unsampled_guard_refusal(parent_error)
+                    and errors is not None and set(errors) == {"parent"}
+                    and all((checkpoints.get(owner) or {}).get("state") == "confirmed"
+                            for owner in ("parent", "supervisor"))
+                    and published.get("completion_time_known") is True):
+                # Both observers finished and the worker serialized its
+                # refusal. The parent's guard never sampled or owned a token.
+                published["budget_capture_diagnostic"] = errors["parent"]
+                del published["budget_capture_error"]
+            if (not started and cleanup_allowed and published.get("kind") == "error"
+                    and published.get("completion_time_known") is True
+                    and not published.get("control_error") and published.get("budget_capture_error") is None):
+                _observe_phase(on_phase, "supervisor_result_accepted", {})
+            return published
     if (type(terminal) is dict and (terminal.get("kind") == "handler_failed"
             or (terminal.get("kind") == "handler_start_failed" and terminal.get("control_error")))):
         details = {**(terminal.get("details") or {}), "exitcode": process.exitcode}
@@ -2021,6 +2760,7 @@ def invoke_process_handler(
             "code": "handler_process_exit",
             "message": f"handler supervisor exited with code {process.exitcode}",
             "retryable": False,
+            "control_error": True,
             "details": {"exitcode": process.exitcode},
             "effect_ids": [],
         }, budget_envelope, entry)

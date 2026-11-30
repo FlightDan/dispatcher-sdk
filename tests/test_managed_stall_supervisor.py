@@ -71,6 +71,78 @@ def _changed_supervise(notice, context):
 _changed_supervise.__execution_kernel_revision__ = "managed-supervisor-agent-v2"
 
 
+def _retained_prove_absence(kernel, execution_id, timeout):
+    # Check live owners and the durable execution/ancestor guard under the
+    # same Kernel lock. This does not prove global marker absence.
+    with kernel._control_lock(timeout):
+        if kernel._connection.in_transaction or kernel._budget_sample_owners:
+            return False
+        remaining = kernel._control_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("budget floor proof admission elapsed")
+        floor = kernel._read_budget_floor(execution_id, timeout_seconds=remaining)
+        return floor.unknown_reason is None
+
+
+def _retained_capture_setup(capture, envelope, trace, writers, attempts, prove_absence,
+                            *, clock=time.monotonic):
+    """Retry only proved pre-arm timeouts within a 0.5s attempt-start window."""
+    deadline = clock() + .5
+    for index in range(3):
+        started = clock()
+        try:
+            capture(envelope, timeout_seconds=.05)
+        except BaseException as error:
+            pending = capture._pending
+            token = getattr(error, "budget_sample_token", None)
+            arms = [event for event in trace if event.get("operation") == "arm"]
+            record = {"attempt": index + 1, "started_monotonic": started,
+                      "ended_monotonic": clock(), "error_type": type(error).__name__,
+                      "message": str(error), "sample_token": token,
+                      "exception_owner": getattr(error, "budget_sample_owner", None) is not None,
+                      "exception_envelope": getattr(error, "budget_sample_envelope", None) is not None,
+                      "capture_pending": pending is not None, "arm_recorded": bool(arms),
+                      "writer_count": len(writers), "absence_proof": None}
+            attempts.append(record)
+            # A target failure is usable only after the held writer and exact
+            # captured fact are established. Preserve any other raw error.
+            try:
+                established = (isinstance(error, (sqlite3.OperationalError, TimeoutError))
+                    and len(writers) == 1 and writers[0].in_transaction
+                    and len(arms) == 1 and pending is not None
+                    and pending[1] is not None and token == pending[0] == arms[0].get("token")
+                    and getattr(error, "budget_sample_envelope", None) is not None
+                    and error.budget_sample_envelope.to_dict() == pending[1].to_dict())
+            except Exception as inspection_error:
+                record["target_inspection_error_type"] = type(inspection_error).__name__
+                raise error from inspection_error
+            if established:
+                return error
+            pre_arm = (((type(error) is TimeoutError and str(error) == "Kernel control admission budget elapsed")
+                    or (isinstance(error, sqlite3.OperationalError) and str(error) == "database is locked"
+                        and error.__cause__ is None))
+                and token is None and getattr(error, "budget_sample_owner", None) is None
+                and getattr(error, "budget_sample_envelope", None) is None
+                and pending is None and not arms and not writers)
+            if not pre_arm or index == 2 or deadline - clock() < .05:
+                raise
+            try:
+                record["absence_proof"] = prove_absence(min(.05, max(.000001, deadline-clock()-.05)))
+            except Exception as proof_error:
+                record["proof_error_type"] = type(proof_error).__name__
+                raise error from proof_error
+            if record["absence_proof"] is not True or deadline - clock() < .05:
+                raise error
+        else:
+            attempts.append({"attempt": index + 1, "started_monotonic": started,
+                             "ended_monotonic": clock(), "outcome": "unexpected_success",
+                             "capture_pending": capture._pending is not None,
+                             "arm_recorded": any(event.get("operation") == "arm" for event in trace),
+                             "writer_count": len(writers)})
+            raise AssertionError("capture unexpectedly succeeded before establishing held writer")
+    raise AssertionError("unreachable setup loop exit")
+
+
 class ManagedStallSupervisorTests(unittest.TestCase):
     def setUp(self):
         self.root = retained_directory("sdk-managed-stalls-")
@@ -793,7 +865,11 @@ class ManagedStallSupervisorTests(unittest.TestCase):
         notice_id = "retained-admission-clock-fact"
         app, managed, snapshot = self.direct_reserved_worker(notice_id)
         self.assertEqual(snapshot.state, "succeeded", snapshot.to_dict())
+        self.wait_for_diagnostics_to_settle(managed.runtime)
         managed.runtime.request_stop()
+        thread = getattr(managed.runtime, "_settlement_thread", None)
+        if thread is not None:
+            thread.join(timeout=5)
         kernel = managed.runtime.kernel
         envelope = BudgetEnvelope.from_dict(kernel.get_execution_limits(snapshot.execution_id)["envelope"])
         original_deadline = envelope.deadline_monotonic(
@@ -807,8 +883,8 @@ class ManagedStallSupervisorTests(unittest.TestCase):
             token = begin(execution_id, **kwargs)
             trace.append({"operation": "arm", "phase": phase[0], "token": token})
             writer = sqlite3.connect(kernel.db_path, timeout=.1, isolation_level=None)
-            writer.execute("BEGIN IMMEDIATE")
             writers.append(writer)
+            writer.execute("BEGIN IMMEDIATE")
             return token
 
         def acknowledge(token, execution_id, retained, **kwargs):
@@ -824,27 +900,30 @@ class ManagedStallSupervisorTests(unittest.TestCase):
 
         evidence = {"scope": "real_reserved_process_then_actual_kernel_admission_checkpoint",
                     "original_result": snapshot.to_dict(), "trace": trace,
-                    "capture_window": .05, "cleanup_attempt_window": .1}
+                    "capture_window": .05, "cleanup_attempt_window": .1,
+                    "setup_attempt_start_window_seconds": .5, "setup_attempts": []}
         try:
             with patch.object(kernel, "_begin_budget_sample", arm_and_hold), patch.object(
                     kernel, "_finish_budget_sample", acknowledge):
-                with self.assertRaises((sqlite3.OperationalError, TimeoutError)) as raised:
-                    capture(envelope, timeout_seconds=.05)
-                if isinstance(raised.exception, TimeoutError):
-                    self.assertEqual(str(raised.exception), "Kernel control admission budget elapsed")
+                original_error = _retained_capture_setup(capture, envelope, trace, writers,
+                    evidence["setup_attempts"],
+                    lambda timeout: _retained_prove_absence(kernel, snapshot.execution_id, timeout))
+                if isinstance(original_error, TimeoutError):
+                    self.assertEqual(str(original_error), "Kernel control admission budget elapsed")
                 self.assertTrue(writers, "original sample never armed the actual held writer")
                 self.assertTrue(writers[0].in_transaction)
                 self.assertEqual(writers[0].execute("SELECT 1").fetchone()[0], 1)
                 self.assertIsNotNone(capture._pending)
                 token, captured = capture._pending
-                self.assertEqual(token, raised.exception.budget_sample_token)
+                self.assertEqual(token, original_error.budget_sample_token)
                 self.assertIsNotNone(captured)
-                self.assertEqual(captured.to_dict(), raised.exception.budget_sample_envelope.to_dict())
-                self.assertEqual(kernel._connection.execute(
-                    "SELECT token FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()[0], token)
+                self.assertEqual(captured.to_dict(), original_error.budget_sample_envelope.to_dict())
+                with kernel._lock:
+                    self.assertEqual(kernel._connection.execute(
+                        "SELECT token FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()[0], token)
                 self.assertEqual(captured.constraints, envelope.constraints)
                 self.assertEqual(captured.started_at, envelope.started_at)
-                evidence["raw_error"] = {"type": type(raised.exception).__name__, "message": str(raised.exception)}
+                evidence["raw_error"] = {"type": type(original_error).__name__, "message": str(original_error)}
                 evidence["captured"] = captured.to_dict()
                 with managed._lock:
                     managed._admissions[notice_id] = {"capture": capture, "pending_owner": None,
@@ -853,7 +932,8 @@ class ManagedStallSupervisorTests(unittest.TestCase):
                 with self.assertRaises(_AdmissionError) as pending:
                     app.close(timeout=2)
                 self.assertEqual(pending.exception.code, "supervisor_checkpoint_pending")
-                self.assertEqual(kernel._connection.execute("SELECT 1").fetchone()[0], 1)
+                with kernel._lock:
+                    self.assertEqual(kernel._connection.execute("SELECT 1").fetchone()[0], 1)
                 report = app.stall_supervisor_status()
                 evidence["pending"] = report
                 self.assertEqual(report["active"], 1)
@@ -904,11 +984,138 @@ class ManagedStallSupervisorTests(unittest.TestCase):
                 self.assertEqual(len(self.invocations()), 1)
                 self.assertEqual(app.health()["state"], "closed")
         finally:
+            primary_in_flight = sys.exc_info()[0] is not None
+            cleanup_error = None
             for writer in writers:
-                writer.rollback()
-                writer.close()
-            (self.root / "retained-admission-checkpoint.json").write_text(
-                json.dumps(evidence, indent=2), encoding="utf-8")
+                try:
+                    writer.rollback()
+                except Exception as error:
+                    cleanup_error = cleanup_error or error
+                try:
+                    writer.close()
+                except Exception as error:
+                    cleanup_error = cleanup_error or error
+            try:
+                (self.root / "retained-admission-checkpoint.json").write_text(
+                    json.dumps(evidence, indent=2), encoding="utf-8")
+            except Exception as error:
+                cleanup_error = cleanup_error or error
+            if cleanup_error is not None:
+                if primary_in_flight:
+                    print("retained admission fixture cleanup error: " + type(cleanup_error).__name__, file=sys.stderr)
+                else:
+                    raise cleanup_error
+
+    def test_retained_admission_setup_retry_paths(self):
+        class FakeCapture:
+            def __init__(self, outcomes):
+                self.outcomes, self._pending, self.windows = iter(outcomes), None, []
+            def __call__(self, envelope, *, timeout_seconds):
+                self.windows.append(timeout_seconds)
+                action = next(self.outcomes)
+                if callable(action):
+                    action(self)
+                raise action
+
+        class Envelope:
+            def to_dict(self):
+                return {"same": "fact"}
+
+        class Writer:
+            in_transaction = True
+
+        def prearm():
+            return TimeoutError("Kernel control admission budget elapsed")
+
+        def target(capture):
+            value = Envelope()
+            capture._pending = ("same-token", value)
+            trace.append({"operation": "arm", "token": "same-token"})
+            writers.append(Writer())
+            error = sqlite3.OperationalError("database is locked")
+            error.budget_sample_token, error.budget_sample_envelope = "same-token", value
+            raise error
+
+        trace, writers, attempts = [], [], []
+        capture = FakeCapture([prearm(), target])
+        result = _retained_capture_setup(capture, None, trace, writers, attempts, lambda _: True)
+        self.assertEqual(result.budget_sample_token, "same-token")
+        self.assertEqual(capture.windows, [.05, .05])
+        self.assertEqual(len(attempts), 2)
+        self.assertIs(attempts[0]["absence_proof"], True)
+
+        trace, writers, attempts = [], [], []
+        capture = FakeCapture([prearm(), prearm(), prearm()])
+        with self.assertRaisesRegex(TimeoutError, "Kernel control admission budget elapsed"):
+            _retained_capture_setup(capture, None, trace, writers, attempts, lambda _: True)
+        self.assertEqual(capture.windows, [.05, .05, .05])
+        self.assertEqual(len(attempts), 3)
+        ticks = iter([0.0, 0.0, .46, .46])
+        capture, attempts = FakeCapture([prearm()]), []
+        with self.assertRaises(TimeoutError):
+            _retained_capture_setup(capture, None, [], [], attempts, lambda _: True, clock=lambda: next(ticks))
+        self.assertEqual(capture.windows, [.05])
+        for proof in (lambda _: False, lambda _: None):
+            capture, attempts = FakeCapture([prearm()]), []
+            with self.assertRaises(TimeoutError):
+                _retained_capture_setup(capture, None, [], [], attempts, proof)
+            self.assertEqual(capture.windows, [.05])
+        class ActiveConnection:
+            in_transaction = True
+            def execute(self, _):
+                self.fail_if_queried = True
+                raise AssertionError("active transaction must not query markers")
+        class ActiveKernel:
+            _budget_sample_owners = {}
+            _connection = ActiveConnection()
+            @contextmanager
+            def _control_lock(self, _):
+                yield
+        active_kernel = ActiveKernel()
+        capture, attempts = FakeCapture([prearm()]), []
+        with self.assertRaises(TimeoutError):
+            _retained_capture_setup(capture, None, [], [], attempts,
+                lambda timeout: _retained_prove_absence(active_kernel, "execution", timeout))
+        self.assertEqual(capture.windows, [.05])
+        self.assertIs(attempts[0]["absence_proof"], False)
+        self.assertFalse(getattr(active_kernel._connection, "fail_if_queried", False))
+        class Floor:
+            unknown_reason = None
+        class ProofKernel(ActiveKernel):
+            _connection = type("IdleConnection", (), {"in_transaction": False})()
+            _control_deadline = float("inf")
+            def _read_budget_floor(self, execution_id, *, timeout_seconds):
+                self.seen = (execution_id, timeout_seconds)
+                return Floor()
+        proof_kernel = ProofKernel()
+        self.assertTrue(_retained_prove_absence(proof_kernel, "execution", .05))
+        self.assertEqual(proof_kernel.seen[0], "execution")
+        proof_kernel._budget_sample_owners = {"token": object()}
+        self.assertFalse(_retained_prove_absence(proof_kernel, "execution", .05))
+        proof_kernel._budget_sample_owners = {}
+        with patch.object(Floor, "unknown_reason", "untrusted"):
+            self.assertFalse(_retained_prove_absence(proof_kernel, "execution", .05))
+        def unavailable(_):
+            raise sqlite3.OperationalError("inspection unavailable")
+        original = prearm()
+        capture, attempts = FakeCapture([original]), []
+        with self.assertRaises(TimeoutError) as caught:
+            _retained_capture_setup(capture, None, [], [], attempts, unavailable)
+        self.assertIs(caught.exception, original)
+        self.assertEqual(attempts[0]["proof_error_type"], "OperationalError")
+        error = prearm()
+        error.budget_sample_token = "uncertain"
+        capture, attempts = FakeCapture([error]), []
+        with self.assertRaises(TimeoutError) as caught:
+            _retained_capture_setup(capture, None, [], [], attempts, lambda _: True)
+        self.assertIs(caught.exception, error)
+        writer = Writer()
+        writer.in_transaction = False
+        error = sqlite3.OperationalError("BEGIN failed")
+        capture, attempts = FakeCapture([error]), []
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            _retained_capture_setup(capture, None, [{"operation": "arm", "token": "x"}], [writer], attempts, lambda _: True)
+        self.assertIs(caught.exception, error)
 
     def test_actual_preentry_registry_fact_retains_capacity_without_context_or_process(self):
         from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope

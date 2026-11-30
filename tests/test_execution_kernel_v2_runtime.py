@@ -116,6 +116,11 @@ def spawn_late_child(payload, context):
         start_new_session=payload["new_session"],
     )
     _SPAWNED_TEST_CHILDREN.append(child)
+    if payload.get("ready_path"):
+        Path(payload["ready_path"]).write_text(json.dumps({
+            "worker_pid": os.getpid(), "child_pid": child.pid,
+            "new_session": payload["new_session"],
+        }), encoding="utf-8")
     time.sleep(payload["handler_sleep"])
     return {"unexpected": True, "child_pid": child.pid}
 
@@ -930,12 +935,41 @@ class RuntimeTests(unittest.TestCase):
                 finally:
                     stack.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux subreaper isolation")
+    def test_timeout_contains_actually_started_detached_child(self) -> None:
+        with self.runtime_case_evidence("sdk-started-detached-timeout-") as (root, evidence):
+            marker, release, ready = (root / name for name in ("late", "release", "ready.json"))
+            stack = Kernel.open_sqlite(root / "kernel.sqlite3", {("spawn", 1): spawn_late_child},
+                                      isolation_mode="process")
+            try:
+                stack.submit(make_command("started-detached", stack.registry_revision,
+                    handler_id="spawn", timeout=5.0, payload={"path": str(marker),
+                    "child_sleep": 10, "handler_sleep": 10, "new_session": True,
+                    "release_path": str(release), "ready_path": str(ready)}))
+                result = stack.run_once()
+                evidence["returned"] = result.to_dict()
+                self.assertTrue(ready.exists(), "descendant was never created")
+                evidence["descendant"] = json.loads(ready.read_text())
+                self.assertEqual(result.state, "timed_out")
+                release.touch()
+                time.sleep(.25)
+                self.assertFalse(marker.exists())
+            finally:
+                stack.close()
+        callbacks = [callback for invocation in evidence["native_invocations"]
+                     for callback in invocation["callbacks"]]
+        entered = [item["arguments"][0] for item in callbacks if item["callback"] == "on_entered"]
+        self.assertTrue(entered, "actual handler entry was never confirmed")
+        self.assertEqual(entered[0]["worker_pid"], evidence["descendant"]["worker_pid"])
+        self.assertTrue(any(item["callback"] == "on_cleanup_confirmed" for item in callbacks),
+                        "physical containment was not independently confirmed")
+
     @unittest.skipUnless(
         os.name == "posix" and "fork" in multiprocessing.get_all_start_methods(),
         "requires POSIX fork isolation",
     )
     def test_posix_timeout_kills_late_execution(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
+        with self.runtime_case_evidence("sdk-posix-late-timeout-") as (temp, evidence):
             marker = Path(temp) / "late.txt"
             stack = Kernel.open_sqlite(
                 Path(temp) / "kernel.sqlite3",
@@ -953,6 +987,7 @@ class RuntimeTests(unittest.TestCase):
                     )
                 )
                 result = stack.run_once()
+                evidence["returned"] = result.to_dict()
                 self.assertEqual(result.state, "timed_out")
                 time.sleep(0.25)
                 self.assertFalse(marker.exists())
@@ -1084,7 +1119,9 @@ class RuntimeTests(unittest.TestCase):
                 },
             ))
         for handler_id, handler, timing in handlers:
-            with self.subTest(handler_id=handler_id), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(handler_id=handler_id), self.runtime_case_evidence(
+                    "sdk-process-group-timeout-") as (temp, evidence):
+                evidence["handler_id"] = handler_id
                 marker = Path(temp) / f"{handler_id}.txt"
                 stack = Kernel.open_sqlite(
                     Path(temp) / "kernel.sqlite3",
@@ -1102,6 +1139,7 @@ class RuntimeTests(unittest.TestCase):
                         )
                     )
                     result = stack.run_once()
+                    evidence["returned"] = result.to_dict()
                     self.assertEqual(result.state, "timed_out")
                     time.sleep(0.25)
                     self.assertFalse(marker.exists())
@@ -1113,7 +1151,7 @@ class RuntimeTests(unittest.TestCase):
         "requires POSIX fork isolation",
     )
     def test_posix_deadline_includes_strict_json_result_serialization(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
+        with self.runtime_case_evidence("sdk-json-timeout-") as (temp, evidence):
             marker = Path(temp) / "late-serialization.txt"
             stack = Kernel.open_sqlite(
                 Path(temp) / "kernel.sqlite3",
@@ -1134,6 +1172,7 @@ class RuntimeTests(unittest.TestCase):
                 # Completion publication may still be pending after the
                 # execution deadline. Recover this execution's receipt without
                 # claiming or invoking the handler again.
+                evidence["initial_return"] = result.to_dict()
                 deadline = time.monotonic() + 5
                 while result.state == "running" and time.monotonic() < deadline:
                     remaining = deadline - time.monotonic()
@@ -1147,6 +1186,7 @@ class RuntimeTests(unittest.TestCase):
                         result = stack.kernel.get("slow-json")
                     if result.state == "running":
                         time.sleep(min(.01, max(0., deadline - time.monotonic())))
+                evidence["returned"] = result.to_dict()
                 self.assertEqual(result.state, "timed_out")
                 self.assertEqual((result.attempt, result.fence), (1, 1))
                 time.sleep(0.25)
@@ -2008,7 +2048,7 @@ class RuntimeTests(unittest.TestCase):
         "requires POSIX fork isolation",
     )
     def test_early_process_exit_is_failure_not_timeout(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
+        with self.runtime_case_evidence("sdk-abrupt-process-exit-") as (temp, evidence):
             stack = Kernel.open_sqlite(
                 Path(temp) / "kernel.sqlite3",
                 {("abrupt", 1): abrupt_process_exit},
@@ -2024,8 +2064,13 @@ class RuntimeTests(unittest.TestCase):
                     )
                 )
                 result = stack.run_once()
+                evidence["returned"] = result.to_dict()
+                evidence["supervision"] = stack.kernel.supervision_status("abrupt")
+                evidence["limits"] = stack.kernel.get_execution_limits("abrupt")
                 self.assertEqual(result.state, "failed")
                 self.assertEqual(result.result.error.code, "handler_process_exit")
+                self.assertFalse(result.result.error.retryable)
+                self.assertEqual(result.attempt, 1)
             finally:
                 stack.close()
 

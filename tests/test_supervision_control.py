@@ -111,6 +111,22 @@ class SupervisionControlTests(unittest.TestCase):
             upgrade_kernel_schema_v10_to_v11(connection)
             from dispatcher_sdk.execution_kernel._sqlite_schema import upgrade_kernel_schema_v11_to_v12
             upgrade_kernel_schema_v11_to_v12(connection)
+            from dispatcher_sdk.execution_kernel._sqlite_schema import (
+                upgrade_kernel_schema_v12_to_v13,
+                upgrade_kernel_schema_v13_to_v14,
+                upgrade_kernel_schema_v14_to_v15,
+                upgrade_kernel_schema_v15_to_v16,
+                upgrade_kernel_schema_v16_to_v17,
+                upgrade_kernel_schema_v17_to_v18,
+                upgrade_kernel_schema_v18_to_v19,
+            )
+            upgrade_kernel_schema_v12_to_v13(connection)
+            upgrade_kernel_schema_v13_to_v14(connection)
+            upgrade_kernel_schema_v14_to_v15(connection)
+            upgrade_kernel_schema_v15_to_v16(connection)
+            upgrade_kernel_schema_v16_to_v17(connection)
+            upgrade_kernel_schema_v17_to_v18(connection)
+            upgrade_kernel_schema_v18_to_v19(connection)
             self.assertEqual(connection.execute(
                 "SELECT watermark FROM kernel_clock"
             ).fetchone()[0], 12)

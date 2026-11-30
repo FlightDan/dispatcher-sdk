@@ -18,6 +18,11 @@ import time
 from typing import Any
 import uuid
 
+from .journal import ObservationJournal
+
+_BASE_OJ_REGISTER_PROCESS = ObservationJournal.register_process
+_BASE_OJ_OBSERVE_PROCESS = ObservationJournal.observe_process
+
 
 def _birth(pid: int) -> tuple[dict[str, Any] | None, str | None, str | None]:
     if os.name != "posix":
@@ -191,13 +196,26 @@ class ObservedProcess:
             return
         try:
             journal, identity = self.owner.activity.journal, self.owner.activity.identity
-            if not self._registered:
-                journal.register_process(identity, self.process_id, role=self.role, pid=self.pid,
+            if (not self._registered and type(journal) is ObservationJournal
+                    and ObservationJournal.register_process is _BASE_OJ_REGISTER_PROCESS
+                    and ObservationJournal.observe_process is _BASE_OJ_OBSERVE_PROCESS
+                    and "register_process" not in vars(journal)
+                    and "observe_process" not in vars(journal)):
+                journal.register_and_observe_process(
+                    identity, self.process_id, role=self.role, pid=self.pid,
                     birth_identity=self.birth_identity, namespace=self.namespace,
-                    source=self.owner.activity.source_id)
+                    source=self.owner.activity.source_id, state=report["state"],
+                    observed_at=report["observed_at"], evidence=report["evidence"],
+                    unknown_reason=report["unknown_reason"])
                 self._registered = True
-            journal.observe_process(identity, self.process_id, report["state"], observed_at=report["observed_at"],
-                evidence=report["evidence"], unknown_reason=report["unknown_reason"])
+            else:
+                if not self._registered:
+                    journal.register_process(identity, self.process_id, role=self.role, pid=self.pid,
+                        birth_identity=self.birth_identity, namespace=self.namespace,
+                        source=self.owner.activity.source_id)
+                    self._registered = True
+                journal.observe_process(identity, self.process_id, report["state"], observed_at=report["observed_at"],
+                    evidence=report["evidence"], unknown_reason=report["unknown_reason"])
             self._last_persisted_state, self._last_persisted_monotonic = key, now
             with self._lock:
                 self._report.update(persisted_at=float(self.owner._clock()), collection_error=None)
@@ -224,6 +242,8 @@ class ProcessObserver:
         self._processes: dict[str, ObservedProcess] = {}
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
+        self._defer_final_persist = False
+        self._deferred_final_samples: list[Any] = []
         if start:
             self.start()
 
@@ -264,6 +284,11 @@ class ProcessObserver:
         return observed
 
     def _run(self) -> None:
+        initial_deferred = False
+        defer_initial_driver_persist = (
+            getattr(self.activity, "_defer_collector_registration", False)
+            and getattr(self.activity, "source_scope", None) == "driver"
+        )
         while not self._stop.is_set():
             with self._lock:
                 processes = tuple(self._processes.values())
@@ -274,6 +299,11 @@ class ProcessObserver:
                     observed._sample()
                 except Exception as exc:
                     self._last_error = f"{type(exc).__name__}: {exc}"[:2048]
+            if not initial_deferred and processes:
+                initial_deferred = True
+                if defer_initial_driver_persist:
+                    if self._stop.wait(min(0.03, self.poll_interval)):
+                        break
             for observed in processes:
                 if self._stop.is_set():
                     break
@@ -292,7 +322,20 @@ class ProcessObserver:
                 with observed._lock:
                     if observed._report["state"] == "alive":
                         observed._report.update(state="unknown", unknown_reason="collector_closed")
-                observed._persist()
+                if (
+                    self._defer_final_persist
+                    and isinstance(observed, ObservedProcess)
+                    and type(observed)._persist is ObservedProcess._persist
+                    and "_persist" not in getattr(observed, "__dict__", {})
+                ):
+                    with observed._lock:
+                        report = deepcopy(observed._report)
+                    key = (report["state"], report["unknown_reason"], report["evidence"].get("returncode"))
+                    if observed._registered and key == observed._last_persisted_state and report["state"] == "exited":
+                        continue
+                    self._deferred_final_samples.append((observed, report, key, self._monotonic()))
+                else:
+                    observed._persist()
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"[:2048]
 

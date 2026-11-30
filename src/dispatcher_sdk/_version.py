@@ -1,3 +1,3 @@
 """Version declared by this source distribution; not installed metadata."""
 
-SOURCE_VERSION = "0.7.3"
+SOURCE_VERSION = "0.8.0"

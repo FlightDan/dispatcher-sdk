@@ -7,11 +7,13 @@ from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Sequence, TypeVar, cast
+import weakref
 
 from ..durability import Durability, validate_durability
-from ..content import decode_value
-from ..storage_connection import connect as storage_connect
-from .contracts import (RevisionConflict, OrchestrationError, canonical, clone,
+from ..content import decode_value, encode_value
+from ..storage_connection import SQLiteWALPool, connect as storage_connect
+from .contracts import (ApplicationStateTooLargeError, MAX_APPLICATION_STATE_BYTES,
+                        RevisionConflict, OrchestrationError, _top_state_keys, canonical, clone,
                         digest, identifier, integer, validate_operation)
 from .reducer import reduce_operation
 from .store import SCHEMA, LEGACY_SCHEMA, StoreMixin, execute_schema
@@ -22,6 +24,7 @@ from .recovery import RecoveryMixin
 from .runs import RunHistoryMixin
 from .convenience import ConvenienceMixin
 from .managed import ManagedRunMixin
+from .upgrade import UpgradeRunMixin
 from .types import Observation, Operation, RunEvent, RunSnapshot
 from .availability import WorkAvailabilityReport, inspect_work_availability
 from .cancellation import CancellationRecoveryReport, inspect_cancellation
@@ -30,15 +33,31 @@ from .cancellation import CancellationRecoveryReport, inspect_cancellation
 _UNSET = object()
 _OperationInput = TypeVar("_OperationInput", bound=Operation | dict[str, Any])
 
+# A failed close must not discard the exact Runtime owner. Entries are kept
+# until process exit; an unknown close outcome is not retried implicitly.
+_FAILED_INITIALIZATION_RUNTIMES = {}
+
+
+class _RuntimeInitializationCleanupError(RuntimeError):
+    def __init__(self, original, cleanup, previous_cause, previous_context):
+        super().__init__("orchestrator initialization cleanup is unconfirmed")
+        self.original_error = original
+        self.cleanup_error = cleanup
+        self.previous_cause = previous_cause
+        self.previous_context = previous_context
+
 
 def _event_payload(connection, raw: str):
     payload = decode_value(connection, raw)
     if isinstance(payload, dict):
+        if "_sdk_application_state_ref" in payload:
+            encoded_ref = payload.pop("_sdk_application_state_ref")
+            payload["application_state"] = decode_value(connection, encoded_ref)
         payload.setdefault("generation", 0)
     return payload
 
 
-class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin, RecoveryMixin, RunHistoryMixin, ConvenienceMixin, ManagedRunMixin):
+class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin, RecoveryMixin, RunHistoryMixin, ConvenienceMixin, ManagedRunMixin, UpgradeRunMixin):
     """Use explicit commands to manage tasks backed by a public Kernel instance.
 
     Each call opens its own SQLite connection. Application callbacks and Kernel
@@ -54,8 +73,21 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
     def __init__(self, db_path, kernel, *, runtime=None, clock=time.time,
                  failpoint=None, max_result_deliveries=5, durability: Durability = "full",
                  control_verifier=None, control_lease_verifier=None, projection_verifier=None,
-                 settlement_journal_path=None):
+                 settlement_journal_path=None, retention_policy: Any = None,
+                 max_application_state_bytes: int | None = MAX_APPLICATION_STATE_BYTES):
         self.durability = validate_durability(durability)
+        if max_application_state_bytes is not None and (
+            type(max_application_state_bytes) is not int or max_application_state_bytes < 1
+        ):
+            raise OrchestrationError("max_application_state_bytes must be a positive integer or None")
+        self._max_application_state_bytes = max_application_state_bytes
+        if retention_policy is not None:
+            from ..retention import RetentionPolicy
+
+            if type(retention_policy) is not RetentionPolicy:
+                raise TypeError("retention_policy must be a RetentionPolicy or None")
+        self.retention_policy = retention_policy
+        self._retention_cursor_run_id: str | None = None
         if str(db_path) == ":memory:":
             raise OrchestrationError("orchestration requires a durable SQLite file")
         self.db_path = str(Path(db_path).resolve())
@@ -76,7 +108,8 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         self.settlement_journal_path = selected_path
         self.clock = clock
         self.max_result_deliveries = max_result_deliveries
-        self._failpoint = failpoint or (lambda name: None)
+        if failpoint is not None:
+            self._failpoint = failpoint
         from .control_authorization import ControlAuthorizer
         self.control_authorizer = (ControlAuthorizer(self, control_verifier)
                                    if control_verifier is not None else None)
@@ -86,7 +119,37 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         if projection_verifier is not None and not callable(projection_verifier):
             raise TypeError("projection_verifier must be callable")
         self.projection_verifier = projection_verifier
-        self._initialize_store()
+        self._pool = SQLiteWALPool(
+            self.db_path,
+            durability=self.durability,
+            timeout=30.0,
+            use_participant=True,
+            auto_vacuum_incremental=True,
+        )
+        try:
+            self._initialize_store()
+        except BaseException:
+            self._pool.close()
+            raise
+        self._pool_finalizer = weakref.finalize(self, self._pool.close)
+        self._idle_prune_dirty_hooks: list[Any] = []
+
+    def _register_idle_prune_hook(self, hook: Any) -> None:
+        self._idle_prune_dirty_hooks.append(hook)
+
+    def _notify_idle_prune_dirty(self) -> None:
+        alive: list[Any] = []
+        for hook in list(self._idle_prune_dirty_hooks):
+            fn = hook() if isinstance(hook, weakref.ReferenceType) else hook
+            if fn is None:
+                continue
+            alive.append(hook)
+            try:
+                fn()
+            except Exception:
+                pass
+        if len(alive) != len(self._idle_prune_dirty_hooks):
+            self._idle_prune_dirty_hooks = alive
 
     def iter_installed_application_projection(self, run_id, *, revision, storage, credential):
         """Stream an installed current or historical projection under host retention proof.
@@ -98,9 +161,12 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         return iter_installed_projection(self, run_id, revision=revision, storage=storage, credential=credential)
 
     def close(self):
-        """Close a runtime created by open_sqlite; injected runtimes stay caller-owned."""
-        if self._owns_runtime:
-            self.runtime.close()
+        """Close pooled connections and a runtime created by open_sqlite."""
+        try:
+            self._pool.close()
+        finally:
+            if self._owns_runtime:
+                self.runtime.close()
 
     @classmethod
     def upgrade_schema(cls, path, *, durability: Durability = "full") -> dict:
@@ -175,9 +241,91 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         finally:
             connection.close()
 
+    def prune_idle(
+        self,
+        *,
+        min_age_seconds: float = 5.0,
+        batch_limit: int = 256,
+        inbox: Any = None,
+    ) -> int:
+        """Execute bounded Tier-1 transport pruning and opt-in Tier-2 sliding-window retention."""
+        total, _ = self._prune_idle_with_status(
+            min_age_seconds=min_age_seconds,
+            batch_limit=batch_limit,
+            inbox=inbox,
+        )
+        return total
+
+    def _prune_idle_with_status(
+        self,
+        *,
+        min_age_seconds: float = 5.0,
+        batch_limit: int = 256,
+        inbox: Any = None,
+    ) -> tuple[int, bool]:
+        """Run Tier-1/Tier-2 idle pruning and return ``(deleted_count, all_clean)``."""
+        from ..retention import apply_retention_in_process, prune_internal_transport_ledgers_with_status
+
+        removed, all_clean = prune_internal_transport_ledgers_with_status(
+            kernel=self.kernel,
+            orchestrator=self,
+            inbox=inbox,
+            batch_limit=batch_limit,
+            min_age_seconds=min_age_seconds,
+        )
+        total = sum(removed.values())
+        if self.retention_policy is None:
+            return total, all_clean
+        try:
+            with self._pool.writer(busy_timeout_ms=0, participant_timeout=0.05) as conn:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cursor = self._retention_cursor_run_id
+                    if cursor is not None:
+                        run_rows = conn.execute(
+                            "SELECT r.run_id FROM sdk_runs r "
+                            "WHERE r.run_id > ? AND NOT EXISTS "
+                            "(SELECT 1 FROM sdk_disposed_runs d WHERE d.run_id=r.run_id) "
+                            "ORDER BY r.run_id LIMIT 8",
+                            (cursor,),
+                        ).fetchall()
+                    else:
+                        run_rows = []
+                    if len(run_rows) < 8:
+                        more = conn.execute(
+                            "SELECT r.run_id FROM sdk_runs r "
+                            "WHERE (? IS NULL OR r.run_id <= ?) AND NOT EXISTS "
+                            "(SELECT 1 FROM sdk_disposed_runs d WHERE d.run_id=r.run_id) "
+                            "ORDER BY r.run_id LIMIT ?",
+                            (cursor, cursor, 8 - len(run_rows)),
+                        ).fetchall()
+                        run_rows = list(run_rows) + list(more)
+                    seen_last: str | None = None
+                    db_path = Path(self.db_path)
+                    retention_deleted = 0
+                    for r in run_rows:
+                        rid = str(r[0])
+                        seen_last = rid
+                        deleted = apply_retention_in_process(conn, db_path, rid, self.retention_policy)
+                        retention_deleted += sum(deleted.values())
+                    total += retention_deleted
+                    self._retention_cursor_run_id = seen_last
+                    conn.commit()
+                    if retention_deleted > 0:
+                        all_clean = False
+                except Exception:
+                    all_clean = False
+                    if conn.in_transaction:
+                        conn.rollback()
+        except Exception:
+            all_clean = False
+        return total, all_clean
+
     @classmethod
     def open_sqlite(cls, path, handlers, *, durability: Durability = "full",
-                    clock=time.time, projection_verifier=None, **runtime_options) -> Orchestrator:
+                    clock=time.time, projection_verifier=None, retention_policy: Any = None,
+                    max_application_state_bytes: int | None = MAX_APPLICATION_STATE_BYTES,
+                    **runtime_options) -> Orchestrator:
         """Open one durable stack; this Orchestrator owns its Runtime lifetime."""
         from ..execution_kernel import Runtime
 
@@ -190,17 +338,28 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                 cls.__new__(cls)._validate_existing_store(connection)
         runtime_options.setdefault("now", clock)
         runtime = Runtime(str(path), handlers, durability=durability, **runtime_options)
+        # Protect the locally assigned Runtime before invoking constructor or
+        # close. This does not cover interruption before assignment, nor a
+        # Runtime constructor that fails before returning its partial owner.
+        _FAILED_INITIALIZATION_RUNTIMES[id(runtime)] = runtime
         try:
             sdk = cls(path, runtime.kernel, runtime=runtime, clock=clock, durability=durability,
-                      projection_verifier=projection_verifier)
-        except BaseException as error:
+                      projection_verifier=projection_verifier, retention_policy=retention_policy,
+                      max_application_state_bytes=max_application_state_bytes)
+        except BaseException as original:
             try:
                 runtime.close()
-            except BaseException as cleanup_error:
-                if hasattr(error, "add_note"):
-                    error.add_note(f"Runtime cleanup also failed: {cleanup_error}")
+            except BaseException as cleanup:
+                priority = (cleanup if not isinstance(cleanup, Exception)
+                            and isinstance(original, Exception) else original)
+                evidence = _RuntimeInitializationCleanupError(
+                    original, cleanup, priority.__cause__, priority.__context__)
+                BaseException.__context__.__set__(evidence, None)
+                raise priority from evidence
+            del _FAILED_INITIALIZATION_RUNTIMES[id(runtime)]
             raise
         sdk._owns_runtime = True
+        del _FAILED_INITIALIZATION_RUNTIMES[id(runtime)]
         return sdk
 
     def __enter__(self) -> Orchestrator:
@@ -214,6 +373,15 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         identifier(run_id, "run_id")
         identifier(command_id, "command_id")
         fingerprint = digest({"kind": "create_run", "input": input, "definition": definition})
+        # Replaying an accepted command needs a consistent historical read,
+        # not writer admission. Recheck inside the write transaction on a miss:
+        # another caller may create the Run after this snapshot is released.
+        with self._readonly() as connection:
+            replay = self._replay(connection, run_id, command_id, fingerprint)
+            if replay is not None:
+                self._failpoint("before_commit")
+                self._check_caller_deadline(self._caller_deadline())
+                return replay
         with self._transaction() as connection:
             replay = self._replay(connection, run_id, command_id, fingerprint)
             if replay is not None:
@@ -232,27 +400,19 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
 
     def get_run(self, run_id: str) -> RunSnapshot:
         identifier(run_id, "run_id")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             return self._load(connection, run_id)
-        finally:
-            connection.rollback()
-            connection.close()
 
     def get_command_receipt(self, run_id: str, command_id: str) -> RunSnapshot | None:
         """Return the original committed response, or None if not yet accepted."""
         identifier(run_id, "run_id")
         identifier(command_id, "command_id")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             self._assert_not_disposed(connection, run_id)
             row = connection.execute(
                 "SELECT response FROM sdk_commands WHERE run_id=? AND command_id=?",
                 (run_id, command_id)).fetchone()
             return self._receipt(connection, row["response"]) if row else None
-        finally:
-            connection.close()
 
     def inspect_work_availability(self, run_id: str, *, registry_revision: str | None = None,
                                   registry_revisions: Sequence[str] | None = None,
@@ -409,6 +569,14 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             replay = self._replay(connection, run_id, command_id, fingerprint)
             if replay is not None:
                 return replay
+            if application_state is not _UNSET and self._max_application_state_bytes is not None:
+                app_bytes = len(canonical(request["application_state"]).encode("utf-8"))
+                if app_bytes > self._max_application_state_bytes:
+                    raise ApplicationStateTooLargeError(
+                        app_bytes,
+                        self._max_application_state_bytes,
+                        _top_state_keys(request["application_state"]),
+                    )
             state = self._load(connection, run_id)
             if managed is None and connection.execute(
                 "SELECT 1 FROM sdk_managed_runs WHERE run_id=?", (run_id,)
@@ -464,6 +632,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                         changes.add(("signals", op["signal_id"]))
             if application_state is not _UNSET:
                 state["application_state"] = clone(application_state)
+                changes.add(("root", "application_state"))
             self._register_executions(connection, state, registrations)
             for ordinal, intent in enumerate(intents):
                 intent["generation"] = generation
@@ -471,8 +640,19 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                     "INSERT INTO sdk_outbox(run_id,command_id,ordinal,payload) VALUES(?,?,?,?)",
                     (run_id, command_id, ordinal, canonical(intent)))
             state["revision"] += 1
-            self._save(connection, state, changes=changes)
-            self._event(connection, state, "application.decided", request)
+            self._save(connection, state, changes=changes, _skip_unchanged_roots=True)
+            event_payload = request
+            if "application_state" in request:
+                app_row = connection.execute(
+                    "SELECT value FROM sdk_run_items WHERE run_id=? AND section='root' AND item_key='application_state'",
+                    (run_id,),
+                ).fetchone()
+                event_payload = dict(request)
+                del event_payload["application_state"]
+                event_payload["_sdk_application_state_ref"] = (
+                    app_row[0] if app_row is not None else encode_value(connection, state["application_state"])
+                )
+            self._event(connection, state, "application.decided", event_payload)
             self._write_receipt(connection, run_id, command_id, fingerprint, state)
             if managed is not None:
                 managed["check"](connection)
@@ -493,9 +673,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             raise OrchestrationError("limit must be between 1 and 10000")
         if type(allow_expired) is not bool:
             raise OrchestrationError("allow_expired must be a boolean")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             self._require_run(connection, run_id)
             self._event_high_water(connection, run_id, None if allow_expired else after)
             rows = connection.execute(
@@ -505,8 +683,6 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             for row in rows:
                 values.append(cast(RunEvent, {**dict(row), "payload": _event_payload(connection, row["payload"])}))
             return values
-        finally:
-            connection.close()
 
     def acknowledge_events(self, run_id: str, *, command_id: str, expected_revision: int,
                            subscription: str, expected_cursor: int, advance_to: int,
@@ -564,14 +740,11 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
 
     def get_subscription(self, run_id: str, name: str) -> int:
         identifier(name, "subscription")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             self._require_run(connection, run_id)
             row = connection.execute(
                 "SELECT cursor FROM sdk_subscriptions WHERE run_id=? AND name=?", (run_id, name)).fetchone()
             return row["cursor"] if row else 0
-        finally:
-            connection.close()
 
     def observe(self, run_id: str, *, subscription: str, limit: int = 100) -> Observation:
         """Read Run state, consumer position and a batch from one SQLite snapshot."""
@@ -580,9 +753,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         integer(limit, "limit")
         if not 1 <= limit <= 10000:
             raise OrchestrationError("limit must be between 1 and 10000")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             state = self._load(connection, run_id)
             row = connection.execute(
                 "SELECT cursor FROM sdk_subscriptions WHERE run_id=? AND name=?",
@@ -596,6 +767,33 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                     "events": [cast(RunEvent, {**dict(value),
                                                 "payload": _event_payload(connection, value["payload"])})
                                for value in rows]}
-        finally:
-            connection.rollback()
-            connection.close()
+
+    def mount_agents(
+        self,
+        spec: Any,
+        *,
+        state_dir: str | Path | None = None,
+        adapter: Any = None,
+        base_dir: str | Path | None = None,
+        validators: Any = None,
+        shared_roots: Any = None,
+        workspace_roots: Any = None,
+        workspace_registry: Any = None,
+        host: Any = None,
+    ):
+        """Mount declarative Agent workflows onto this Orchestrator without opening a second engine."""
+        from ..agents.mount import MountedAgents
+
+        runtime_host = getattr(host, "runtime_host", host)
+        return MountedAgents(
+            spec,
+            orchestrator=self,
+            runtime_host=runtime_host,
+            state_dir=state_dir,
+            adapter=adapter,
+            base_dir=base_dir,
+            validators=validators,
+            shared_roots=shared_roots,
+            workspace_roots=workspace_roots,
+            workspace_registry=workspace_registry,
+        )

@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Callable
 from uuid import uuid4
+import weakref
 
 from ..execution_kernel.host import (
     RuntimeHost,
@@ -35,24 +36,58 @@ class OrchestratorHostTimeoutError(TimeoutError):
 @dataclass(frozen=True)
 class _Report:
     dispatch_deliveries: int
+    synchronized: tuple = ()
 
 
 class _Transport:
-    def __init__(self, orchestrator, wake_notifications):
+    def __init__(self, orchestrator, wake_notifications, inbox=None):
         self.orchestrator = orchestrator
         self.wake_notifications = wake_notifications
+        self.inbox = inbox
+
+    def idle_prune(self, *, min_age_seconds: float = 5.0, batch_limit: int = 256) -> int:
+        prune = getattr(self.orchestrator, "prune_idle", None)
+        if not callable(prune):
+            return 0
+        return int(prune(min_age_seconds=min_age_seconds, batch_limit=batch_limit, inbox=self.inbox))
+
+    def _idle_prune_status(self, *, min_age_seconds: float = 5.0, batch_limit: int = 256) -> tuple[int, bool]:
+        prune_status = getattr(self.orchestrator, "_prune_idle_with_status", None)
+        if callable(prune_status):
+            total, all_clean = prune_status(
+                min_age_seconds=min_age_seconds,
+                batch_limit=batch_limit,
+                inbox=self.inbox,
+            )
+            return int(total), bool(all_clean)
+        removed = self.idle_prune(min_age_seconds=min_age_seconds, batch_limit=batch_limit)
+        return removed, removed == 0
 
     def pump(self, *, limit=100):
         resume = getattr(self.orchestrator, "resume_recoveries", None)
         if callable(resume):
             resume(limit=min(limit, 20))
         delivered = self.orchestrator.flush(limit=limit)
-        self.orchestrator.sync()
+        collect = getattr(self.orchestrator, '_collect_synchronized', None)
+        if callable(collect):
+            with collect() as observations:
+                self.orchestrator.sync()
+            synchronized = tuple(observations)
+        else:
+            self.orchestrator.sync()
+            synchronized = ()
         collection_ready = getattr(self.orchestrator, '_notification_collection_ready', None)
         if ((not callable(collection_ready) or collection_ready())
                 and self.orchestrator.collect_notifications(limit=limit)):
             self.wake_notifications.set()
-        return _Report(dispatch_deliveries=delivered)
+        return _Report(dispatch_deliveries=delivered, synchronized=synchronized)
+
+    def _invoke_progress_hook_after_pump(self, hook, report):
+        reuse = getattr(self.orchestrator, '_reuse_synchronized', None)
+        if type(report) is not _Report or not callable(reuse):
+            return hook()
+        with reuse(report.synchronized):
+            return hook()
 
     def sweep(self, *, limit=100):
         return self.pump(limit=limit)
@@ -82,6 +117,7 @@ class OrchestratorHost:
                  notification_lease_seconds: float = 30.0,
                  notification_retry_delay: float = 1.0,
                  notification_owner: str | None = None,
+                 inbox=None,
                  **runtime_options):
         runtime = getattr(orchestrator, "runtime", None)
         if runtime is None:
@@ -108,9 +144,14 @@ class OrchestratorHost:
         self.runtime = runtime
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._stop_requested = False
         self._wake_event = threading.Event()
         self._thread = None
-        self._started = False
+        self._startup_owner = None
+        self._startup_outcome = None
+        self._startup_poll = threading.Event()
+        self._notification_entered = False
+        self._notification_start_returned = False
         self._deliveries = 0
         self._error_count = 0
         self._last_error = None
@@ -126,31 +167,109 @@ class OrchestratorHost:
             "error_message": None,
         }
         self.runtime_host = RuntimeHost(
-            runtime, _Transport(orchestrator, self._wake_event), **runtime_options)
+            runtime, _Transport(orchestrator, self._wake_event, inbox=inbox), **runtime_options)
+        mark_dirty = getattr(self.runtime_host, "_mark_idle_prune_dirty", None)
+        if callable(mark_dirty):
+            hook = weakref.WeakMethod(mark_dirty)
+            reg_orch = getattr(orchestrator, "_register_idle_prune_hook", None)
+            if callable(reg_orch):
+                reg_orch(hook)
+            reg_inbox = getattr(inbox, "_register_idle_prune_hook", None)
+            if callable(reg_inbox):
+                reg_inbox(hook)
 
     def start(self):
         with self._lock:
-            if self._stop_event.is_set():
+            if self._stop_requested or self._stop_event.is_set():
                 raise RuntimeError("cannot restart a stopped OrchestratorHost")
-            if self._started:
+            if self._startup_outcome is not None and self._startup_outcome[0] is None:
                 return self
+            if self._startup_outcome is None and self._startup_owner is threading.current_thread():
+                raise RuntimeError("cannot reenter host startup")
+            owner = self._startup_owner is None and self._startup_outcome is None
+            if owner:
+                self._startup_owner = threading.current_thread()
+        if not owner:
+            self._wait_startup()
+            with self._lock:
+                error = self._startup_outcome[0]
+                stopped = self._stop_requested or self._stop_event.is_set()
+            if error is not None:
+                raise error
+            if stopped:
+                raise RuntimeError("cannot restart a stopped OrchestratorHost")
+            return self
+        try:
             self.runtime_host.start()
             try:
+                with self._lock:
+                    if self._stop_requested or self._stop_event.is_set():
+                        raise RuntimeError("OrchestratorHost stopped during startup")
                 if self.callback is not None:
-                    thread = threading.Thread(target=self._deliver, daemon=True,
+                    thread = threading.Thread(target=self._notification_main, daemon=True,
                                               name="orchestrator-host-notifications")
+                    with self._lock:
+                        if self._stop_requested or self._stop_event.is_set():
+                            raise RuntimeError("OrchestratorHost stopped during startup")
+                        self._thread = thread
                     thread.start()
-                    self._thread = thread
-                self._started = True
+                    with self._lock:
+                        self._notification_start_returned = True
+                    self._wait_notification_entry(thread)
+                with self._lock:
+                    if self._stop_requested or self._stop_event.is_set():
+                        raise RuntimeError("OrchestratorHost stopped during startup")
+                    self._startup_outcome = (None,)
             except BaseException as error:
-                self._stop_event.set()
-                try:
-                    self.runtime_host.stop(timeout=5.0)
-                except BaseException as cleanup_error:
-                    if hasattr(error, "add_note"):
-                        error.add_note(f"Runtime cleanup failed: {cleanup_error}")
-                raise
+                failures = [error]
+                with self._lock:
+                    self._stop_requested = True
+                for action in (self._stop_event.set, self._wake_event.set,
+                               lambda: self.runtime_host.stop(timeout=5.0)):
+                    try:
+                        action()
+                    except BaseException as cleanup_error:
+                        failures.append(cleanup_error)
+                chosen = next((failure for failure in failures
+                               if not isinstance(failure, Exception)), error)
+                BaseException.__setattr__(chosen, "_orchestrator_host_cleanup_errors",
+                                          tuple(failure for failure in failures
+                                                if failure is not chosen))
+                for failure in failures:
+                    if failure is not chosen and hasattr(chosen, "add_note"):
+                        chosen.add_note(f"Startup cleanup also raised {type(failure).__name__}")
+                raise chosen.with_traceback(chosen.__traceback__)
+        except BaseException as error:
+            with self._lock:
+                self._startup_outcome = (error,)
+            raise
         return self
+
+    def _wait_startup(self, deadline=None):
+        while True:
+            with self._lock:
+                if self._startup_owner is None or self._startup_outcome is not None:
+                    return True
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            self._startup_poll.wait(.01 if remaining is None else min(.01, remaining))
+
+    def _notification_main(self):
+        with self._lock:
+            self._notification_entered = True
+        self._deliver()
+
+    def _wait_notification_entry(self, thread):
+        while True:
+            with self._lock:
+                if self._notification_entered:
+                    return
+                if self._stop_requested or self._stop_event.is_set():
+                    raise RuntimeError("OrchestratorHost stopped during startup")
+                if not thread.is_alive():
+                    raise RuntimeError("notification thread exited before entry")
+            self._startup_poll.wait(.01)
 
     def wake(self, run_id: str | None = None) -> bool:
         self._wake_event.set()
@@ -161,7 +280,7 @@ class OrchestratorHost:
         if callback is None:
             return
         ready = getattr(self.orchestrator, "_notification_delivery_ready", None)
-        while not self._stop_event.is_set():
+        while not self._stop_requested and not self._stop_event.is_set():
             try:
                 if callable(ready) and not ready():
                     count = 0
@@ -172,6 +291,10 @@ class OrchestratorHost:
                         retry_delay=self.notification_retry_delay, limit=1)
                 with self._lock:
                     self._deliveries += count
+                if count > 0:
+                    mark_dirty = getattr(self.runtime_host, "_mark_idle_prune_dirty", None)
+                    if callable(mark_dirty):
+                        mark_dirty()
             except Exception as error:
                 with self._lock:
                     self._error_count += 1
@@ -186,7 +309,10 @@ class OrchestratorHost:
         values = {field.name: getattr(runtime, field.name) for field in fields(runtime)}
         with self._lock:
             alive = self._thread is not None and self._thread.is_alive()
-            if alive and values["state"] == "stopped":
+            pending = ((self._startup_owner is not None and self._startup_outcome is None)
+                       or (self._thread is not None and not self._notification_start_returned
+                           and not self._notification_entered))
+            if (alive or pending) and values["state"] == "stopped":
                 values["state"] = "stopping"
             return OrchestratorHostHealth(
                 **values, notification_alive=alive,
@@ -205,9 +331,12 @@ class OrchestratorHost:
             if started_at is None:
                 return None
             thread_alive = self._thread is not None and self._thread.is_alive()
+            notification_known = ((self._startup_owner is None or self._startup_outcome is not None) and
+                (self._thread is None or self._notification_start_returned or
+                 self._notification_entered))
             if (
                 self._notification_phase["status"] == "in_progress"
-                and not thread_alive
+                and not thread_alive and notification_known
             ):
                 self._notification_phase["status"] = "completed"
                 self._notification_phase["finished_at"] = now
@@ -253,7 +382,7 @@ class OrchestratorHost:
             notification_thread_alive=thread_alive,
             pending_delivery_count=None,
             pending_delivery_persisted=None,
-            can_continue_waiting=runtime_waitable or thread_alive,
+            can_continue_waiting=runtime_waitable or thread_alive or not notification_known,
             errors=() if runtime_report is None else runtime_report.errors,
             last_progress_at=None if runtime_report is None else runtime_report.last_progress_at,
             active_execution_identities=None if runtime_report is None else runtime_report.active_execution_identities,
@@ -323,30 +452,57 @@ class OrchestratorHost:
     def stop(self, timeout: float = 5.0) -> bool:
         if type(timeout) not in {int, float} or timeout < 0 or not float(timeout) < float("inf"):
             raise ValueError("timeout must be a finite non-negative number")
+        deadline = time.monotonic() + timeout
+        errors = []
         with self._lock:
             if self._thread is threading.current_thread():
                 raise RuntimeError("notification callback cannot join its own host")
-        deadline = time.monotonic() + timeout
+            if self._startup_outcome is None and self._startup_owner is threading.current_thread():
+                raise RuntimeError("startup cannot stop its own host")
+            self._stop_requested = True
+            try:
+                self._stop_event.set()
+            except BaseException as exc:
+                errors.append(exc)
         self._begin_stop(float(timeout))
-        self._stop_event.set()
-        self._wake_event.set()
-        error = None
+        try:
+            self._wake_event.set()
+        except BaseException as exc:
+            errors.append(exc)
         try:
             stopped = self.runtime_host.stop(timeout=max(0.0, deadline - time.monotonic()))
         except BaseException as exc:
-            error = exc
+            errors.append(exc)
             stopped = False
         with self._lock:
+            startup_pending = self._startup_owner is not None and self._startup_outcome is None
+        if startup_pending:
+            try:
+                self._wait_startup(deadline)
+            except BaseException as exc:
+                errors.append(exc)
+        with self._lock:
             thread = self._thread
-        self._start_notification_join(thread)
-        if thread is not None:
-            thread.join(max(0.0, deadline - time.monotonic()))
-            if not thread.is_alive():
-                self._finish_notification_join()
-        if error is not None:
+            startup_pending = self._startup_owner is not None and self._startup_outcome is None
+            notification_known = (not startup_pending and
+                (thread is None or self._notification_start_returned or
+                 self._notification_entered))
+        self._start_notification_join(thread if thread is not None or notification_known else object())
+        if thread is not None and notification_known:
+            try:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                if not thread.is_alive():
+                    self._finish_notification_join()
+        if errors:
             self._finish_stop("failed")
-            raise error
-        if not stopped or (thread is not None and thread.is_alive()):
+            chosen = next((error for error in errors if not isinstance(error, Exception)), errors[0])
+            BaseException.__setattr__(chosen, "_orchestrator_host_stop_errors",
+                                      tuple(error for error in errors if error is not chosen))
+            raise chosen.with_traceback(chosen.__traceback__)
+        if not stopped or not notification_known or (thread is not None and thread.is_alive()):
             self._finish_stop("timed_out")
             report = self.stop_report
             assert report is not None

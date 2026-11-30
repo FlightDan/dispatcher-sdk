@@ -1,8 +1,9 @@
 """Cross-process recovery of an interrupted split-store adoption.
 
-The fixture seeds an unmanaged orchestration row and uses a simulated host
-attestation. It does not establish real writer isolation or exercise Runtime.
+The fixture creates an unmanaged Run through SDK operations and uses a
+simulated host attestation. It does not establish real writer isolation.
 """
+from dataclasses import replace
 import multiprocessing
 import json
 import os
@@ -10,10 +11,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import ExecutionCommandV2, RetryPolicy, SQLiteKernel
-from dispatcher_sdk.execution_kernel.errors import StorageIsolationError
-from dispatcher_sdk.orchestrator import Orchestrator
+from dispatcher_sdk.execution_kernel.errors import CASConflictError, EffectRecoveryRequiredError, StorageIsolationError
+from dispatcher_sdk.orchestrator import OrchestrationError, Orchestrator
 
 
 class _WorkerVerifier:
@@ -35,7 +37,7 @@ def _handler(payload, context):
             "fence": context.lease.fence, "pid": os.getpid()}
 
 
-def _adopt_in_process(orchestrator_path, kernel_path, manifest, crash, results):
+def _adopt_in_process(orchestrator_path, kernel_path, manifest, crash, results, *, source_revision=0):
     expiry = manifest["isolation_expires_at"]
 
     def kernel_authority(credential):
@@ -54,13 +56,13 @@ def _adopt_in_process(orchestrator_path, kernel_path, manifest, crash, results):
             if stage == "after_kernel_legacy_import":
                 os._exit(73)
         sdk._failpoint = failpoint
-    result = sdk.adopt_legacy_page(manifest, expected_run_revision=0, credential="operator",
+    result = sdk.adopt_legacy_page(manifest, expected_run_revision=source_revision, credential="operator",
                                    adoption_credential="adoption", worker_credential="worker")
     results.put((result["phase"], result["receipt"]["activation"]))
     kernel.close()
 
 
-def _revise_in_process(orchestrator_path, kernel_path, manifest, phase, results):
+def _revise_in_process(orchestrator_path, kernel_path, manifest, phase, results, *, source_revision=0):
     expiry = manifest["isolation_expires_at"]
     def authority(credential):
         if credential == "adoption":
@@ -75,7 +77,9 @@ def _revise_in_process(orchestrator_path, kernel_path, manifest, phase, results)
         return {"principal": "manager", "expires_at": expiry, "permissions": [("legacy", "kernel:pause")]}
     kernel = SQLiteKernel(kernel_path, authority_verifier=authority, worker_credential="manager")
     sdk = Orchestrator(orchestrator_path, kernel, control_verifier=lambda _: {"principal": "operator", "permissions": [("legacy", "pause"), ("legacy", "commit_revision")]})
-    sdk.begin_adopted_cross_store_pause("adopt", credential="operator")
+    operation = sdk.begin_adopted_cross_store_pause("adopt", credential="operator")
+    if operation["max_claims"] != manifest["max_claims"]:
+        raise AssertionError("control operation changed the adopted claim limit")
     if phase == "barrier":
         for rejected in ("expired", "changed", "revoked", "wrong-store"):
             try:
@@ -95,16 +99,29 @@ def _revise_in_process(orchestrator_path, kernel_path, manifest, phase, results)
     while not sdk.capture_cross_store_pause_page("adopt", credential="operator")["capture_complete"]:
         pass
     sdk.prepare_cross_store_pause("adopt", credential="operator")
-    sdk.finalize_cross_store_pause("adopt", credential="operator")
+    read_gate = kernel.get_run_control
+    concurrent_finalized = []
+
+    def finalize_before_gate_read(run_id):
+        with patch.object(kernel, "get_run_control", read_gate):
+            concurrent_finalized.append(sdk.finalize_cross_store_pause("adopt", credential="operator"))
+        return read_gate(run_id)
+
+    with patch.object(kernel, "get_run_control", finalize_before_gate_read):
+        finalized = sdk.finalize_cross_store_pause("adopt", credential="operator")
+    replayed = sdk.finalize_cross_store_pause("adopt", credential="operator")
+    if (concurrent_finalized != [finalized] or finalized != replayed
+            or finalized["max_claims"] != manifest["max_claims"]):
+        raise AssertionError("finalized pause replay changed the receipt or claim limit")
     decision = sdk.commit_cross_store_revision("adopt", request_id="revision", credential="operator",
-        expected_run_revision=0, expected_control_epoch=2, expected_generation=0,
+        expected_run_revision=source_revision, expected_control_epoch=2, expected_generation=0,
         deployment={"handler": "v2"}, revision={"v": 2}, migration_version="m1",
         application_projection_version="p1", migrate=lambda state, revision: dict(state, revision=revision["v"]))
     results.put((decision["target_generation"], decision["target_application_state"]))
     kernel.close()
 
 
-def _activate_in_process(orchestrator_path, kernel_path, manifest, results):
+def _activate_in_process(orchestrator_path, kernel_path, manifest, results, *, source_revision=0):
     expiry = manifest["isolation_expires_at"]
     envelope, activation, lease, budget, resume, admission, declaration = {}, {}, {}, {}, {}, {}, {}
     def authority(credential):
@@ -133,7 +150,7 @@ def _activate_in_process(orchestrator_path, kernel_path, manifest, results):
         decision = dict(db.execute("SELECT * FROM sdk_revision_decisions WHERE operation_id='adopt'").fetchone())
     envelope.update(decision_id="adopt", operation_id="adopt", barrier_operation_id="adopt", run_id="legacy",
         orchestrator_store_id=operation["orchestrator_store_id"], orchestrator_incarnation=operation["orchestrator_incarnation"],
-        kernel_store_id=operation["kernel_store_id"], source_revision=0, source_generation=0, source_control_epoch=2,
+        kernel_store_id=operation["kernel_store_id"], source_revision=source_revision, source_generation=0, source_control_epoch=2,
         target_generation=1, deployment={"handler": "v2"}, revision={"v": 2},
         source_application_state=json.loads(decision["source_application_state"]),
         target_application_state=json.loads(decision["target_application_state"]), content_pages={},
@@ -196,6 +213,44 @@ def _activate_in_process(orchestrator_path, kernel_path, manifest, results):
     if outcome["value"]["pid"] == os.getpid():
         raise AssertionError("handler did not enter a separate process")
     control = kernel.get_run_control("legacy")
+    if sdk.get_managed_control("legacy")["max_claims"] != control["max_claims"]:
+        raise AssertionError("Orchestrator changed the adopted claim limit")
+    queued = replace(command, execution_id="sdk-managed:legacy:deadline", idempotency_key="deadline-key")
+    declaration.update(execution_id=queued.execution_id, command=queued.to_dict())
+    kernel.declare_budget_dependencies("declare", expected_declaration=dict(declaration))
+    worker.submit_managed(queued, run_id="legacy", generation=1)
+    before = worker.get(queued.execution_id)
+    deadline = manifest["deadline_at"]
+    clock = deadline - 10
+    tentative_state = "running" if manifest["max_claims"] is None else "leased"
+
+    def cross_during_precommit(credential):
+        nonlocal clock
+        state = late_worker._connection.execute(
+            "SELECT state FROM kernel_executions WHERE execution_id=?", (queued.execution_id,),
+        ).fetchone()[0]
+        if state == tentative_state:
+            clock = deadline
+        return authority(credential)
+
+    with SQLiteKernel(kernel_path, now=lambda: clock, authority_verifier=cross_during_precommit,
+                      worker_credential="resumed") as late_worker:
+        grant = late_worker.claim_and_start if tentative_state == "running" else late_worker.claim
+        try:
+            grant("worker", execution_id=queued.execution_id)
+        except CASConflictError as error:
+            if error._budget_deadline != {"source": "run", "deadline_at": deadline, "observed_at": deadline}:
+                raise
+        else:
+            raise AssertionError("a claim committed after its verifier crossed the original Run deadline")
+        if clock != deadline or late_worker.get(queued.execution_id) != before:
+            raise AssertionError("the precommit deadline conflict changed execution custody")
+    with SQLiteKernel(kernel_path, now=lambda: manifest["deadline_at"],
+                      authority_verifier=authority, worker_credential="resumed") as expired_worker:
+        if expired_worker.claim_and_start("worker", execution_id=queued.execution_id) is not None:
+            raise AssertionError("the original Run deadline no longer excludes claims")
+    if kernel.get_run_control("legacy") != control:
+        raise AssertionError("a rejected claim changed the adopted budget")
     results.put((json.loads(activated["kernel_receipt"])["state"], json.loads(resumed["orchestrator_receipt"])["state"],
                  control["claims_used"], control["max_claims"], control["deadline_at"], sdk.get_run("legacy")["application_state"]))
     worker.close()
@@ -204,6 +259,12 @@ def _activate_in_process(orchestrator_path, kernel_path, manifest, results):
 
 class SplitStoreProcessAdoptionTests(unittest.TestCase):
     def test_replay_after_controller_process_exits_between_participant_and_receipt(self):
+        self._verify_split_store_adoption(max_claims=7)
+
+    def test_unlimited_adoption_preserves_claim_count_deadline_and_unknown_effect(self):
+        self._verify_split_store_adoption(max_claims=None)
+
+    def _verify_split_store_adoption(self, max_claims):
         with tempfile.TemporaryDirectory() as directory:
             orchestrator_path = str(Path(directory) / "orchestrator.sqlite")
             kernel_path = str(Path(directory) / "kernel.sqlite")
@@ -216,27 +277,48 @@ class SplitStoreProcessAdoptionTests(unittest.TestCase):
                 handler_id="handler", handler_contract_version=1, retry_policy=RetryPolicy(),
                 timeout_seconds=1, payload={})
             kernel.submit(command)
-            # Build a small pre-existing Run without invoking the old create receipt path.
+            uncertain = ExecutionCommandV2(
+                execution_id="legacy-uncertain", idempotency_key="legacy-uncertain-key",
+                registry_revision="host-supplied", correlation_id="legacy", causation_id=None,
+                handler_id="handler", handler_contract_version=1, retry_policy=RetryPolicy(),
+                timeout_seconds=10, payload={})
+            kernel.submit(uncertain)
+            old_lease = kernel.claim_and_start("old-worker", execution_id="legacy-uncertain")
+            kernel.prepare_effect(old_lease, effect_id="legacy-effect", name="external", request={})
+            kernel.claim_effect(old_lease, "legacy-effect")
+            with self.assertRaises(EffectRecoveryRequiredError):
+                kernel.cancel("legacy-uncertain", expected_revision=kernel.get("legacy-uncertain").revision)
+            old_execution = kernel.get("legacy-uncertain").to_dict()
+            old_effect = kernel.get_effect("legacy-effect")
+            # Keep the real creation and application-decision receipts. The
+            # pending application state is revision 1, not a manually seeded
+            # revision-0 row with no command history.
+            sdk.create_run("legacy", command_id="create", definition={})
+            sdk.apply_operations("legacy", command_id="waiting", expected_revision=0,
+                operations=[], application_state={"wait": "pending"})
+            retained_events = sdk.read_events("legacy")
+            self.assertEqual([event["kind"] for event in retained_events],
+                             ["run.created", "application.decided"])
             with sdk._transaction() as db:
-                db.execute("INSERT INTO sdk_runs VALUES('legacy',0,'running')")
-                state = {"run_id": "legacy", "revision": 0, "state": "running", "generation": 0,
-                         "input": None, "definition": {}, "application_state": {"wait": "pending"},
-                         "tasks": {}, "waits": {}, "signals": {}}
-                sdk._save(db, state)
-                sdk._event(db, state, "legacy.waiting", {"value": "retained"})
                 identity = db.execute("SELECT store_id,incarnation FROM sdk_storage_identity").fetchone()
             manifest = {"operation_id": "adopt", "run_id": "legacy",
                         "kernel_store_id": kernel.kernel_store_identity(),
                         "orchestrator_store_id": identity[0], "orchestrator_incarnation": identity[1],
-                        "generation": 0, "membership": [{"execution_id": "legacy-execution", "status": "accepted"}],
+                        "generation": 0, "membership": [
+                            {"execution_id": "legacy-execution", "status": "accepted"},
+                            {"execution_id": "legacy-uncertain", "status": "accepted"}],
                         "membership_source": "fixture", "membership_complete": True, "page_seq": 0,
-                        "claims_used": 3, "claims_source": "fixture", "max_claims": 7,
+                        "claims_used": 3, "claims_source": "fixture", "max_claims": max_claims,
                         "deadline_at": deadline, "isolation_lease_id": "fixture-lease",
                         "isolation_expires_at": deadline, "isolation_held": True}
+            for unknown in (None, True, -1):
+                with self.assertRaisesRegex(OrchestrationError, "claims_used"):
+                    sdk.adopt_legacy_page({**manifest, "claims_used": unknown}, expected_run_revision=1,
+                        credential="operator", adoption_credential="adoption", worker_credential="worker")
             kernel.close()
             context = multiprocessing.get_context("spawn")
             results = context.Queue()
-            crashed = context.Process(target=_adopt_in_process, args=(orchestrator_path, kernel_path, manifest, True, results))
+            crashed = context.Process(target=_adopt_in_process, args=(orchestrator_path, kernel_path, manifest, True, results), kwargs={"source_revision": 1})
             crashed.start()
             crashed.join(20)
             self.assertFalse(crashed.is_alive())
@@ -247,7 +329,7 @@ class SplitStoreProcessAdoptionTests(unittest.TestCase):
             with sdk._transaction() as db:
                 self.assertIsNone(db.execute("SELECT kernel_receipt FROM sdk_legacy_adoption_pages").fetchone()[0])
             kernel.close()
-            resumed = context.Process(target=_adopt_in_process, args=(orchestrator_path, kernel_path, manifest, False, results))
+            resumed = context.Process(target=_adopt_in_process, args=(orchestrator_path, kernel_path, manifest, False, results), kwargs={"source_revision": 1})
             resumed.start()
             resumed.join(20)
             self.assertFalse(resumed.is_alive())
@@ -257,14 +339,14 @@ class SplitStoreProcessAdoptionTests(unittest.TestCase):
             sdk = Orchestrator(orchestrator_path, kernel)
             control = kernel.get_run_control("legacy")
             self.assertEqual((control["state"], control["claims_used"], control["max_claims"], control["deadline_at"]),
-                             ("paused", 3, 7, deadline))
+                             ("paused", 3, max_claims, deadline))
+            self.assertEqual(sdk.get_managed_control("legacy")["max_claims"], max_claims)
             self.assertEqual(kernel.get("legacy-execution").state, "queued")
             self.assertIsNone(kernel.claim("old-worker"))
             self.assertEqual(sdk.get_run("legacy")["application_state"], {"wait": "pending"})
-            with sdk._transaction() as db:
-                self.assertEqual(db.execute("SELECT kind FROM sdk_events WHERE run_id='legacy'").fetchone()[0], "legacy.waiting")
+            self.assertEqual(sdk.read_events("legacy")[:len(retained_events)], retained_events)
             kernel.close()
-            process = context.Process(target=_revise_in_process, args=(orchestrator_path, kernel_path, manifest, "barrier", results))
+            process = context.Process(target=_revise_in_process, args=(orchestrator_path, kernel_path, manifest, "barrier", results), kwargs={"source_revision": 1})
             process.start()
             process.join(20)
             self.assertFalse(process.is_alive())
@@ -274,12 +356,13 @@ class SplitStoreProcessAdoptionTests(unittest.TestCase):
             self.assertEqual((kernel.get_run_control("legacy")["state"], kernel.get_run_control("legacy")["control_epoch"]), ("pausing", 1))
             with kernel._transaction() as (db, _):
                 barrier_receipt = json.loads(db.execute("SELECT receipt_json FROM kernel_control_pause_receipts WHERE operation_id='adopt'").fetchone()[0])
-            self.assertEqual((barrier_receipt["claims_used"], barrier_receipt["max_claims"], barrier_receipt["deadline_at"]), (3, 7, deadline))
+            self.assertEqual((barrier_receipt["claims_used"], barrier_receipt["max_claims"], barrier_receipt["deadline_at"]), (3, max_claims, deadline))
+            self.assertEqual(barrier_receipt["cleanup"], "unknown")
             with sdk._transaction() as db:
                 self.assertIsNone(db.execute("SELECT kernel_receipt FROM sdk_control_operations WHERE operation_id='adopt'").fetchone()[0])
             kernel.close()
             manifest["isolation_expires_at"] += 60
-            process = context.Process(target=_revise_in_process, args=(orchestrator_path, kernel_path, manifest, "commit", results))
+            process = context.Process(target=_revise_in_process, args=(orchestrator_path, kernel_path, manifest, "commit", results), kwargs={"source_revision": 1})
             process.start()
             process.join(20)
             self.assertFalse(process.is_alive())
@@ -290,12 +373,15 @@ class SplitStoreProcessAdoptionTests(unittest.TestCase):
             with sdk._transaction() as db:
                 self.assertEqual(json.loads(db.execute("SELECT kernel_receipt FROM sdk_control_operations WHERE operation_id='adopt'").fetchone()[0]), barrier_receipt)
             kernel.close()
-            process = context.Process(target=_activate_in_process, args=(orchestrator_path, kernel_path, manifest, results))
+            process = context.Process(target=_activate_in_process, args=(orchestrator_path, kernel_path, manifest, results), kwargs={"source_revision": 1})
             process.start()
             process.join(20)
             self.assertFalse(process.is_alive())
             self.assertEqual(process.exitcode, 0)
-            self.assertEqual(results.get(timeout=2), ("paused", "active", 4, 7, deadline, {"revision": 2, "wait": "pending"}))
+            self.assertEqual(results.get(timeout=2), ("paused", "active", 4, max_claims, deadline, {"revision": 2, "wait": "pending"}))
+            with SQLiteKernel(kernel_path) as kernel:
+                self.assertEqual(kernel.get("legacy-uncertain").to_dict(), old_execution)
+                self.assertEqual(kernel.get_effect("legacy-effect"), old_effect)
             results.close()
 
 

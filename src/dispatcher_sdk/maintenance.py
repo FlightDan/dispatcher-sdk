@@ -25,6 +25,8 @@ import time
 from typing import Iterator
 import uuid
 
+from .durability import _sync_directory
+
 
 _FORMAT_VERSION = 1
 _LOCK_SUFFIX = ".sdk-lock"
@@ -43,6 +45,13 @@ class MaintenanceError(RuntimeError):
 
 class MaintenanceBusyError(MaintenanceError):
     """The requested shared or exclusive lock could not be acquired."""
+
+
+class _ParticipationCleanupReceipt:
+    """Operation-local proof of a refused, physically closed participant."""
+
+    def __init__(self):
+        self.refusal = None
 
 
 class InvalidLeaseError(MaintenanceError):
@@ -255,9 +264,9 @@ def _timeout_seconds(value: float) -> float:
     return result
 
 
-def _safe_existing_regular(path: Path, *, label: str) -> os.stat_result | None:
+def _safe_existing_regular(path: Path | str, *, label: str) -> os.stat_result | None:
     try:
-        result = path.lstat()
+        result = os.lstat(path)
     except FileNotFoundError:
         return None
     if stat.S_ISLNK(result.st_mode):
@@ -268,32 +277,39 @@ def _safe_existing_regular(path: Path, *, label: str) -> os.stat_result | None:
 
 
 def _open_lock_file(path: Path) -> int:
-    anchor = path.with_name(path.name.removesuffix(_LOCK_SUFFIX) + _LOCK_ANCHOR_SUFFIX)
-    _ensure_lock_anchor(path, anchor)
+    path_str = os.fspath(path)
+    anchor_str = path_str.removesuffix(_LOCK_SUFFIX) + _LOCK_ANCHOR_SUFFIX
     flags = os.O_RDWR
     flags |= getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        # POSIX permits unlinking a file while its lock descriptor is open.
-        # Windows needs delete sharing for the same inode-replacement check to
-        # work, so its descriptor is opened through CreateFileW below.
-        descriptor = (
-            _open_windows_lock_file(path)
-            if os.name == "nt"
-            else os.open(path, flags, 0o600)
-        )
-    except OSError as error:
-        if error.errno in (errno.ELOOP, errno.EMLINK):
-            raise MaintenanceMetadataError(
-                f"refusing symbolic-link maintenance lock path: {path}"
-            ) from error
-        raise
+    if os.name == "nt":
+        _ensure_lock_anchor(path, Path(anchor_str))
+        descriptor = _open_windows_lock_file(path)
+    else:
+        try:
+            descriptor = os.open(path_str, flags, 0o600)
+        except FileNotFoundError:
+            _ensure_lock_anchor(path, Path(anchor_str))
+            try:
+                descriptor = os.open(path_str, flags, 0o600)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.EMLINK):
+                    raise MaintenanceMetadataError(
+                        f"refusing symbolic-link maintenance lock path: {path}"
+                    ) from error
+                raise
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.EMLINK):
+                raise MaintenanceMetadataError(
+                    f"refusing symbolic-link maintenance lock path: {path}"
+                ) from error
+            raise
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode):
             raise MaintenanceMetadataError(f"maintenance lock path is not a regular file: {path}")
-        current = _safe_existing_regular(path, label="maintenance lock path")
-        anchored = _safe_existing_regular(anchor, label="maintenance lock anchor")
+        current = _safe_existing_regular(path_str, label="maintenance lock path")
+        anchored = _safe_existing_regular(anchor_str, label="maintenance lock anchor")
         opened_identity = (opened.st_dev, opened.st_ino)
         if (
             current is None
@@ -339,7 +355,17 @@ def _ensure_lock_anchor(path: Path, anchor: Path) -> None:
                 raise
             else:
                 os.close(descriptor)
-                _sync_directory(path.parent)
+                try:
+                    os.link(path, anchor, follow_symlinks=False)
+                except FileExistsError:
+                    _sync_directory(path.parent, close_on_exec=True)
+                    continue
+                except OSError as error:
+                    _sync_directory(path.parent, close_on_exec=True)
+                    raise UnsupportedLockingError(
+                        "maintenance coordination requires same-filesystem hard-link support"
+                    ) from error
+                _sync_directory(path.parent, close_on_exec=True)
                 continue
         source, destination = (anchor, path) if primary is None else (path, anchor)
         try:
@@ -350,7 +376,7 @@ def _ensure_lock_anchor(path: Path, anchor: Path) -> None:
             raise UnsupportedLockingError(
                 "maintenance coordination requires same-filesystem hard-link support"
             ) from error
-        _sync_directory(path.parent)
+        _sync_directory(path.parent, close_on_exec=True)
     raise MaintenanceMetadataError("maintenance lock names changed repeatedly during initialization")
 
 
@@ -359,11 +385,10 @@ def _validate_lock_descriptor(descriptor: int, lock_path: Path) -> None:
         opened = os.fstat(descriptor)
     except OSError as error:
         raise MaintenanceMetadataError("maintenance lock handle is no longer open") from error
-    anchor = lock_path.with_name(
-        lock_path.name.removesuffix(_LOCK_SUFFIX) + _LOCK_ANCHOR_SUFFIX
-    )
-    primary = _safe_existing_regular(lock_path, label="maintenance lock path")
-    anchored = _safe_existing_regular(anchor, label="maintenance lock anchor")
+    lock_str = os.fspath(lock_path)
+    anchor_str = lock_str.removesuffix(_LOCK_SUFFIX) + _LOCK_ANCHOR_SUFFIX
+    primary = _safe_existing_regular(lock_str, label="maintenance lock path")
+    anchored = _safe_existing_regular(anchor_str, label="maintenance lock anchor")
     identity = (opened.st_dev, opened.st_ino)
     if (
         primary is None
@@ -615,16 +640,6 @@ def _descriptor_document(database: Path, fence: int, lease: LeaseInfo | None) ->
     }
 
 
-def _sync_directory(path: Path) -> None:
-    if os.name != "posix":
-        return
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _publish_metadata(path: Path, document: dict[str, object]) -> None:
     _safe_existing_regular(path, label="maintenance metadata path")
     payload = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -645,7 +660,7 @@ def _publish_metadata(path: Path, document: dict[str, object]) -> None:
         os.close(completed_descriptor)
         _safe_existing_regular(path, label="maintenance metadata path")
         os.replace(temporary, path)
-        _sync_directory(path.parent)
+        _sync_directory(path.parent, close_on_exec=True)
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -684,9 +699,9 @@ def _retirement_path(database: Path) -> Path:
 
 
 def _assert_not_retired(database: Path) -> None:
-    marker = _retirement_path(database)
+    marker = os.fspath(database) + _RETIRED_SUFFIX
     try:
-        result = marker.lstat()
+        result = os.lstat(marker)
     except FileNotFoundError:
         return
     except OSError as error:
@@ -725,34 +740,72 @@ def storage_participant(
     *,
     timeout: float = 0,
     lease: Lease | None = None,
+    _cleanup_receipt: _ParticipationCleanupReceipt | None = None,
 ) -> Iterator[None]:
     """Hold a shared lock for one complete storage operation lifetime.
 
     Passing an explicit, valid maintenance ``lease`` is the only bypass for
     work performed by the exclusive holder itself.  A missing database is
-    allowed so callers can lock before creating it.
+    allowed so callers can lock before creating it. Forking during acquisition,
+    use, or release is unsupported: a child must not use an inherited
+    participant, lease, or connection, and must open its own after forking.
+    On POSIX a forked or duplicated descriptor can keep the shared lock alive
+    after the original participant closes, until every copy is closed.
     """
+    owner_pid = os.getpid()
+    def assert_owner() -> None:
+        if os.getpid() != owner_pid:
+            raise MaintenanceError('storage participation was inherited during acquisition')
+
     database, lock_path, _ = _coordination_paths(database_path)
     if lease is not None:
         lease.check(database)
+        assert_owner()
         yield
         return
     _assert_not_retired(database)
     wait = _timeout_seconds(timeout)
     descriptor = _open_lock_file(lock_path)
     acquired = False
+    refusal = None
     try:
-        _acquire(descriptor, exclusive=False, timeout=wait, path=lock_path)
+        assert_owner()
+        try:
+            _acquire(descriptor, exclusive=False, timeout=wait, path=lock_path)
+        except MaintenanceBusyError as error:
+            if type(error) is MaintenanceBusyError:
+                refusal = error
+            raise
         acquired = True
+        assert_owner()
         _validate_lock_descriptor(descriptor, lock_path)
         _assert_not_retired(database)
+        assert_owner()
         yield
     finally:
         try:
-            if acquired:
+            # POSIX fork and dup share the flock open-file description. An
+            # explicit unlock by either process would release both owners.
+            # Close alone releases it when the last descriptor is closed.
+            # Windows uses its existing explicit byte-range unlock.
+            if os.name != 'posix' and acquired and os.getpid() == owner_pid:
                 _unlock(descriptor)
         finally:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except BaseException as error:
+                # close may have released the descriptor before reporting an
+                # error. Never retry its number: the OS may already reuse it.
+                try:
+                    error.storage_participation_close_unknown = True
+                    error.add_note('storage participation close outcome is unknown; do not retry the descriptor')
+                except Exception:
+                    pass
+                raise
+            if refusal is not None and _cleanup_receipt is not None:
+                # Publish only after the original descriptor close returned.
+                # An interrupted acquisition or close never gets this proof.
+                _cleanup_receipt.refusal = refusal
 
 
 def _release_lease(state: _LeaseState) -> None:

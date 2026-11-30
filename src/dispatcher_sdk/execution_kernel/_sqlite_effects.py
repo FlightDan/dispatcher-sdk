@@ -75,8 +75,8 @@ class EffectStoreMixin:
         self._cas(cursor, "effect event append")
 
     def get_effect(self, effect_id: str) -> EffectRecord:
-        with self._lock:
-            row = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            row = connection.execute(
                 "SELECT * FROM kernel_effects WHERE effect_id = ?", (effect_id,)
             ).fetchone()
         if row is None:
@@ -84,8 +84,8 @@ class EffectStoreMixin:
         return self._effect(row)
 
     def effect_events(self, effect_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            rows = connection.execute(
                 "SELECT * FROM kernel_effect_events WHERE effect_id = ? ORDER BY revision",
                 (effect_id,),
             ).fetchall()
@@ -104,6 +104,16 @@ class EffectStoreMixin:
             for row in rows
         ]
 
+    def list_effects(self, execution_id: str) -> list[EffectRecord]:
+        if type(execution_id) is not str or not execution_id.strip():
+            raise ValueError("execution_id must be a non-empty string")
+        with self._readonly_connection(None) as connection:
+            rows = connection.execute(
+                "SELECT * FROM kernel_effects WHERE execution_id = ? ORDER BY effect_id",
+                (execution_id,),
+            ).fetchall()
+        return [self._effect(row) for row in rows]
+
     def effect_ids_for_attempt(
         self,
         execution_id: str,
@@ -121,8 +131,8 @@ class EffectStoreMixin:
         allowed = {"prepared", "performing", "committed", "indeterminate", "not_applied"}
         if type(states) not in {set, frozenset} or not states or not states <= allowed:
             raise ValueError("states must be a non-empty set of effect states")
-        with self._lock:
-            rows = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            rows = connection.execute(
                 """SELECT effect_id, state FROM kernel_effects
                    WHERE execution_id = ? AND attempt = ? AND fence = ?
                    ORDER BY effect_id""",
@@ -149,6 +159,8 @@ class EffectStoreMixin:
         *,
         trigger: str,
         cancel_reason: Optional[str] = None,
+        _check_control_deadline=None,
+        settlement_receipt: Optional[dict[str, Any]] = None,
     ) -> Optional[ExecutionSnapshot]:
         """Convert uncertain effects and atomically park instead of terminating.
 
@@ -172,6 +184,8 @@ class EffectStoreMixin:
             return None
         recovery_ids: list[str] = []
         for row in rows:
+            if _check_control_deadline is not None:
+                _check_control_deadline()
             record = self._effect(row)
             if record.state in {"prepared", "performing"}:
                 detail = ExecutionError(
@@ -345,6 +359,7 @@ class EffectStoreMixin:
                 "trigger": trigger,
                 "recovery_target_state": requested_target,
                 "recovery_reason": recovery_reason,
+                **({"settlement_receipt": settlement_receipt} if settlement_receipt is not None else {}),
             },
             timestamp=timestamp,
         )
@@ -361,6 +376,7 @@ class EffectStoreMixin:
         recovery_required = False
         result: Optional[EffectRecord] = None
         with self._transaction() as (connection, timestamp):
+            self._mark_sync_boundary()
             execution = self._assert_lease(
                 connection, lease, timestamp=timestamp, states={"running"}
             )
@@ -582,6 +598,7 @@ class EffectStoreMixin:
         self, effect_id: str, response: Any, lease: ExecutionLease, claim_id: str
     ) -> EffectRecord:
         with self._transaction() as (connection, timestamp):
+            self._mark_sync_boundary()
             self._assert_lease(connection, lease, timestamp=timestamp, states={"running"})
             row = connection.execute(
                 "SELECT * FROM kernel_effects WHERE effect_id = ?", (effect_id,)
@@ -647,6 +664,7 @@ class EffectStoreMixin:
         claim_id: str,
     ) -> EffectRecord:
         with self._transaction() as (connection, timestamp):
+            self._mark_sync_boundary()
             self._assert_lease(connection, lease, timestamp=timestamp, states={"running"})
             row = connection.execute(
                 "SELECT * FROM kernel_effects WHERE effect_id = ?", (effect_id,)

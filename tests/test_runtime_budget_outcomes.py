@@ -62,7 +62,17 @@ def observe_expired_then_roll_back(payload, context):
                 (root / 'observed.json').write_text(json.dumps(observed), encoding='utf-8')
             # The real context must retain its expired floor after the fixture
             # restores normal sampling; no host-visible file triggers an early kill.
-            restored = context.budget.to_dict()
+            try:
+                # Work is already expired: inspecting the accepted envelope
+                # must not start another budget sampling operation. Project
+                # the retained floor against the restored caller clock.
+                restored = context.budget_envelope.view(
+                    sample=sample_clock(wall_time=HandlerClock()())).to_dict()
+            except Exception as error:
+                (root / 'rollback-observation-error.json').write_text(json.dumps({
+                    'type': type(error).__name__, 'message': str(error),
+                    'phase': 'handler_budget_after_wall_restore'}), encoding='utf-8')
+                raise
             (root / 'observed-after-rollback.json').write_text(json.dumps(restored), encoding='utf-8')
             (root / 'clock-sampling.json').write_text(json.dumps({'pid': os.getpid(),
                 'thread_id': threading.get_ident(), 'forward_wall': forward, 'restored_real_wall': time.time(),
@@ -150,32 +160,31 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
                 evidence['first'] = first.to_dict()
                 evidence['first_limits'] = runtime.kernel.get_execution_limits('original')
                 evidence['first_receipts'] = runtime._settlement_journal.inspect('original', timeout_seconds=.5)
-                second = runtime.run_once(execution_id='original')
-                if isolation == 'process':
-                    # The injected timeout changes the native outcome after
-                    # containment, so the supervisor did not accept it as a
-                    # completion. Retry requires an explicit host decision.
-                    self.assertIsNone(second)
-                    identity = {'execution_id': 'original', 'attempt': first.attempt, 'fence': first.fence}
-                    handoff = runtime._settlement_journal.inspect_supervisor_handoff(identity, timeout_seconds=1)
-                    self.assertEqual(handoff['facts']['supervisor_reap']['state'], 'observed')
-                    self.assertEqual(handoff['facts']['supervisor_reap']['evidence'],
-                                     {'state': 'confirmed', 'source': 'runtime_supervisor_reaped'})
-                    self.assertIn('received_native_outcome', evidence)
-                    decision = {**identity, 'cleanup': 'confirmed', 'outcome': 'unknown',
-                                'disposition': 'retry_authorized',
-                                'evidence': 'fixture observed native return and supervisor reap'}
-                    credential = object()
-                    def verify(candidate):
-                        if candidate is not credential:
-                            raise ValueError('unexpected host credential')
-                        return {'principal': 'fixture-host', 'expires_at': time.time() + 60,
-                                'permissions': [('original', 'kernel:resolve_supervisor')],
-                                'supervisor_resolution': decision}
-                    runtime.kernel._authority_verifier = verify
-                    runtime.kernel.resolve_supervisor_obligation(credential, expected_resolution=decision)
+                if isolation == 'process' and failure:
+                    self.assertEqual(first.state, 'queued', evidence)
+                    evidence['pre_retry_exclusions'] = runtime._diagnostic_claim_exclusions('original')
+                    # The accepted forward floor also dates retry readiness.
+                    # Make it due using that exact timestamp; keep the original
+                    # expired work constraints unchanged for entry refusal.
+                    with HandlerClock.sample_wall(first.next_attempt_at):
+                        # Diagnostic ownership can temporarily exclude a claim.
+                        # Bound control recovery without granting more work time.
+                        admission_deadline = time.monotonic() + 1
+                        evidence['retry_admission'] = observations = []
+                        second = None
+                        while second is None and time.monotonic() < admission_deadline:
+                            observation = {'exclusions': runtime._diagnostic_claim_exclusions('original')}
+                            observations.append(observation)
+                            observation['recovery'] = runtime.recover_completions(
+                                timeout_seconds=min(.1, max(.001, admission_deadline - time.monotonic())))
+                            second = runtime.run_once(execution_id='original')
+                            observation['snapshot'] = None if second is None else second.to_dict()
+                            if second is None:
+                                time.sleep(.01)
+                        self.assertIsNotNone(second, evidence)
+                else:
                     second = runtime.run_once(execution_id='original')
-                evidence['second'] = second.to_dict()
+                evidence['second'] = None if second is None else second.to_dict()
                 evidence['second_limits'] = runtime.kernel.get_execution_limits('original')
                 evidence['observed'] = json.loads((root / 'observed.json').read_text())
                 evidence['after_rollback'] = json.loads((root / 'observed-after-rollback.json').read_text())
@@ -184,24 +193,47 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
                 evidence['final_receipts'] = runtime._settlement_journal.inspect('original', timeout_seconds=.5)
                 evidence['calls'] = [json.loads(line) for line in (root / 'calls.jsonl').read_text().splitlines()]
                 self.assertEqual([item['attempt'] for item in evidence['calls']], [1], evidence)
-                self.assertEqual(first.state, 'queued', evidence)
-                self.assertEqual(second.state, 'dead', evidence)
+                if isolation == 'process' and not failure:
+                    self.assertEqual(first.state, 'succeeded', evidence)
+                    self.assertIsNone(second, evidence)
+                else:
+                    self.assertEqual(first.state, 'queued', evidence)
+                    self.assertEqual(second.state, 'dead', evidence)
                 self.assertEqual(evidence['observed']['remaining_work_seconds'], 0)
                 self.assertEqual(evidence['after_rollback']['remaining_work_seconds'], 0)
+                self.assertEqual(evidence['after_rollback']['clock_status'], 'trusted')
+                self.assertGreaterEqual(evidence['after_rollback']['observed_at'], evidence['observed']['observed_at'])
                 before, after = (evidence[key]['envelope'] for key in ('first_limits', 'second_limits'))
                 self.assertEqual(before['constraints'], after['constraints'])
                 self.assertEqual(before['started_at'], after['started_at'])
                 self.assertGreaterEqual(before['checkpoint']['wall_at'], evidence['observed']['observed_at'])
                 self.assertGreaterEqual(after['checkpoint']['wall_at'], before['checkpoint']['wall_at'])
-                self.assertEqual(second.result.error.details['last_result']['status'], 'timed_out')
+                if second is not None:
+                    self.assertEqual(second.result.error.details['last_result']['status'], 'timed_out')
                 original = next(receipt for receipt in evidence['first_receipts'] if receipt['identity']['attempt'] == 1)
                 after_retry = next(receipt for receipt in evidence['final_receipts'] if receipt['identity']['attempt'] == 1)
                 self.assertEqual(after_retry['result'], original['result'])
                 if isolation == 'process':
                     self.assertNotEqual(evidence['calls'][0]['pid'], os.getpid())
-                    retained_outcome = original['result']['error']['details']['business_outcome']
-                    for key, value in evidence['handler_outcome'].items():
-                        self.assertEqual(retained_outcome[key], value, evidence)
+                    # The worker returned on time. Host bookkeeping expiry
+                    # tightens future entry; it cannot rewrite that return.
+                    received = evidence['received_native_outcome']
+                    self.assertTrue(received['completion_time_known'], evidence)
+                    self.assertEqual(received['_sdk_completion_budget_view']['clock_status'], 'trusted')
+                    self.assertEqual(original['state'], 'recorded')
+                    self.assertGreater(received['_sdk_completion_budget_view']['remaining_work_seconds'], 0)
+                    self.assertEqual(original['result']['completed_at'], received['completed_at'])
+                    self.assertEqual(original['evidence']['supervisor_completion'], {
+                        'cleanup': 'confirmed', 'source': 'runtime_supervisor_reaped', 'result': 'accepted'})
+                    self.assertEqual(original['result']['status'], 'failed' if failure else 'succeeded')
+                    if failure:
+                        self.assertEqual(original['result']['error']['details'], received['details'])
+                        for key in ('code', 'message', 'retryable'):
+                            self.assertEqual(original['result']['error'][key], evidence['handler_outcome'][key])
+                        self.assertEqual(second.result.error.details['last_result']['error']['details']['phase'],
+                                         'entry_authority')
+                    else:
+                        self.assertEqual(original['result']['value'], evidence['handler_outcome']['value'])
         except BaseException as error:
             evidence['error'] = {'type': type(error).__name__, 'message': str(error)}
             raise
@@ -230,24 +262,50 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
         runtime = reopened = writer = driver = None
         outcome_ready, writer_held = threading.Event(), threading.Event()
         originals, results, errors = [], [], []
+        settlement_results = []
+        settling = threading.local()
         driver_tracebacks = []
+
+        def expired_handler_waiting_for_monitor(payload, context):
+            value = observe_expired_then_roll_back(payload, context)
+            # Keep the real handler invocation active after its own expired
+            # read until the live monitor starts its timeout candidate. This
+            # selects the timeout/receipt-recovery path, rather than racing a
+            # return callback whose completion must conservatively stay unknown.
+            if not outcome_ready.wait(3):
+                raise AssertionError('live monitor did not observe handler-owned expiry')
+            return value
+
+        expired_handler_waiting_for_monitor.__execution_kernel_revision__ = 'reopen-expired-monitor-v1'
         try:
-            runtime = Kernel.open_sqlite(root / 'kernel.sqlite3', {'work': observe_expired_then_roll_back},
+            runtime = Kernel.open_sqlite(root / 'kernel.sqlite3', {'work': expired_handler_waiting_for_monitor},
                 isolation_mode='thread', now=HandlerClock(), lease_seconds=90)
             runtime.submit(runtime.command('work', execution_id='original', idempotency_key='original',
                 correlation_id='original', timeout_seconds=10,
                 payload={'root': str(root), 'failure': False}))
             normalize = runtime._outcome_result
+            settle = runtime._settle_outcome
+
+            def observe_settlement(*args, **kwargs):
+                previous = getattr(settling, 'active', False)
+                settling.active = True
+                try:
+                    return settle(*args, **kwargs)
+                finally:
+                    settling.active = previous
 
             def hold_actual_outcome(*args):
                 original = normalize(*args)
                 originals.append(original)
+                if getattr(settling, 'active', False):
+                    settlement_results.append(original)
                 outcome_ready.set()
                 if not writer_held.wait(3):
                     raise AssertionError('external writer was not held after actual handler outcome')
                 return original
 
             runtime._outcome_result = hold_actual_outcome
+            runtime._settle_outcome = observe_settlement
 
             def drive():
                 try:
@@ -258,7 +316,16 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
 
             driver = threading.Thread(target=drive)
             driver.start()
-            self.assertTrue(outcome_ready.wait(3), errors)
+            ready = outcome_ready.wait(3)
+            if not ready:
+                evidence['barrier_failure'] = {
+                    'threads': {str(ident): traceback.format_stack(frame)
+                                for ident, frame in sys._current_frames().items()},
+                    'driver_alive': driver.is_alive(),
+                    'returned': [result.to_dict() for result in results],
+                    'driver_tracebacks': list(driver_tracebacks),
+                }
+            self.assertTrue(ready, errors)
             writer = sqlite3.connect(runtime.kernel.db_path, timeout=.1)
             writer.execute('BEGIN IMMEDIATE')
             writer_held.set()
@@ -267,6 +334,7 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
                 for error, trace in zip(errors, driver_tracebacks)]
             evidence['returned'] = [result.to_dict() for result in results]
             evidence['originals'] = [original.to_dict() for original in originals]
+            evidence['settlement_results'] = [original.to_dict() for original in settlement_results]
             self.assertFalse(driver.is_alive(), evidence)
             self.assertEqual(errors, [], evidence)
             self.assertEqual(len(results), 1, evidence)
@@ -288,7 +356,11 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
             evidence['sampling'] = json.loads((root / 'clock-sampling.json').read_text())
             evidence['handler_outcome'] = json.loads((root / 'handler-outcome.json').read_text())
             self.assertEqual(evidence['after_rollback']['remaining_work_seconds'], 0)
-            original = originals[0]
+            # Keep the original normalization barrier above, including rejected
+            # monitor candidates. Compare the receipt against the result built
+            # while actually consuming the published outcome, before record().
+            self.assertEqual(len(settlement_results), 1, evidence)
+            original = settlement_results[0]
             retained = BudgetEnvelope.from_dict(receipt['evidence']['budget_envelope'])
             self.assertEqual(ExecutionResultV2.from_dict(receipt['result']).to_json(), original.to_json())
             self.assertEqual(original.status, 'timed_out')
@@ -308,7 +380,7 @@ class RuntimeBudgetOutcomeTests(unittest.TestCase):
             writer = None
             runtime.close()
             evidence['reopened_wall'] = original.started_at
-            reopened = Kernel.open_sqlite(root / 'kernel.sqlite3', {'work': observe_expired_then_roll_back},
+            reopened = Kernel.open_sqlite(root / 'kernel.sqlite3', {'work': expired_handler_waiting_for_monitor},
                 isolation_mode='thread', now=HandlerClock(fixed_wall=original.started_at), lease_seconds=90)
             self.assertIsNot(reopened._settlement_journal, runtime._settlement_journal)
             before_recovery = reopened._settlement_journal.inspect('original', timeout_seconds=.5)[0]

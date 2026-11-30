@@ -59,6 +59,29 @@ class ResultsMixin:
 
     @contextmanager
     def _results_transaction(self):
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            with pool.writer(busy_timeout_ms=30000) as connection:
+                try:
+                    begin_immediate(connection)
+                    observed = self._results_now()
+                    now = max(observed, connection.execute("SELECT value FROM sdk_result_clock WHERE id=1").fetchone()[0])
+                    connection.execute("UPDATE sdk_result_clock SET value=? WHERE id=1", (now,))
+                    connection.execute("SAVEPOINT result_operation")
+                    try:
+                        yield connection, now
+                    except BaseException:
+                        connection.execute("ROLLBACK TO result_operation")
+                        connection.execute("RELEASE result_operation")
+                        connection.commit()
+                        raise
+                    connection.execute("RELEASE result_operation")
+                    connection.commit()
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    raise
+            return
         connection = self._connect()
         try:
             begin_immediate(connection)
@@ -121,18 +144,27 @@ class ResultsMixin:
             "updated_at": row["updated_at"],
         }
 
-    def pump_results(self, *, limit: int = 100, lease_seconds: float = 30.0) -> int:
+    def pump_results(self, *, limit: int = 100, lease_seconds: float = 30.0,
+                     execution_ids: Sequence[str] | None = None) -> int:
         """Commit each result locally before acknowledging its Kernel delivery.
 
         A crash between these commits replays the identical immutable fact; it
         never resets the application delivery state or consumes its lease.
+        With execution_ids, only those Kernel outbox rows are eligible.
         """
         _integer(limit, "limit")
         _positive(lease_seconds, "lease_seconds")
-        self.kernel.reap_outbox()
+        selection = {}
+        if execution_ids is None:
+            self.kernel.reap_outbox()
+        else:
+            if isinstance(execution_ids, str):
+                raise ValueError("execution_ids must contain execution IDs")
+            selection["execution_ids"] = tuple(execution_ids)
         count = 0
         for _ in range(limit):
-            delivery = self.kernel.claim_outbox("sdk-result-pump", lease_seconds=lease_seconds)
+            delivery = self.kernel.claim_outbox("sdk-result-pump", lease_seconds=lease_seconds,
+                                                **selection)
             if delivery is None:
                 break
             result = delivery["result"]
@@ -172,12 +204,17 @@ class ResultsMixin:
                     )
             self.kernel.ack_outbox(result.result_id, lease_id=delivery["lease_id"], fence=delivery["fence"])
             count += 1
+        if count > 0:
+            notify = getattr(self, "_notify_idle_prune_dirty", None)
+            if callable(notify):
+                notify()
         return count
 
     @staticmethod
-    def _reap_results_tx(connection, now):
+    def _reap_results_tx(connection, now, *, selection="", execution_ids=()):
         rows = connection.execute(
-            "SELECT * FROM sdk_results WHERE state='delivering' AND lease_expires_at<=?", (now,),
+            "SELECT * FROM sdk_results WHERE state='delivering' AND lease_expires_at<=?" + selection,
+            (now, *execution_ids),
         ).fetchall()
         for row in rows:
             state = "dead" if row["attempts"] >= row["max_attempts"] else "pending"
@@ -207,18 +244,29 @@ class ResultsMixin:
         """Reopen an inbound dead letter; no execution or application retry occurs."""
         return self.kernel.retry_result_outbox(result_id, expected_revision=expected_revision)
 
-    def claim_results(self, *, owner: str, lease_seconds: float, limit: int) -> tuple[dict, ...]:
+    def claim_results(self, *, owner: str, lease_seconds: float, limit: int,
+                      execution_ids: Sequence[str] | None = None) -> tuple[dict, ...]:
+        """Lease only the listed executions' application results when scoped."""
         _identity(owner, "owner")
         duration = _positive(lease_seconds, "lease_seconds")
         _integer(limit, "limit")
+        selected = () if execution_ids is None else tuple(execution_ids)
+        if execution_ids is not None and (
+                isinstance(execution_ids, str) or not 1 <= len(selected) <= 512
+                or any(type(item) is not str or not item.strip() for item in selected)
+                or len(set(selected)) != len(selected)):
+            raise ValueError("execution_ids must contain 1 to 512 unique execution IDs")
+        selection = (" AND execution_id IN (" + ",".join("?" for _ in selected) + ")"
+                     if selected else "")
         with self._results_transaction() as (connection, now):
             expires = now + duration
             if not math.isfinite(expires):
                 raise ValueError("lease expiry must be finite")
-            self._reap_results_tx(connection, now)
+            self._reap_results_tx(connection, now, selection=selection, execution_ids=selected)
             rows = connection.execute(
                 "SELECT * FROM sdk_results WHERE state='pending' AND attempts<max_attempts "
-                "AND next_attempt_at<=? ORDER BY created_at,result_id LIMIT ?", (now, limit),
+                "AND next_attempt_at<=?" + selection + " ORDER BY created_at,result_id LIMIT ?",
+                (now, *selected, limit),
             ).fetchall()
             claims = []
             for row in rows:
@@ -256,11 +304,23 @@ class ResultsMixin:
             current = connection.execute(
                 "SELECT * FROM sdk_results WHERE result_id=?", (result_id,),
             ).fetchone()
-            return self._result_record(
+            record = self._result_record(
                 current, generation=self._result_generation(connection, current["execution_id"]))
+        notify = getattr(self, "_notify_idle_prune_dirty", None)
+        if callable(notify):
+            notify()
+        return record
 
     def load_result_outbox(self, result_id: str) -> dict:
         _identity(result_id, "result_id")
+        readonly = getattr(self, "_readonly", None)
+        if callable(readonly):
+            with readonly() as connection:
+                row = connection.execute("SELECT * FROM sdk_results WHERE result_id=?", (result_id,)).fetchone()
+                if row is None:
+                    raise KeyError(result_id)
+                return self._result_record(
+                    row, generation=self._result_generation(connection, row["execution_id"]))
         connection = self._connect()
         try:
             row = connection.execute("SELECT * FROM sdk_results WHERE result_id=?", (result_id,)).fetchone()
@@ -280,11 +340,16 @@ class ResultsMixin:
             if len(set(values)) != len(values):
                 raise ValueError("execution_ids must be unique")
             selected = frozenset(values)
-        connection = self._connect()
-        try:
-            rows = connection.execute("SELECT execution_id,state,created_at FROM sdk_results WHERE state!='delivered'").fetchall()
-        finally:
-            connection.close()
+        readonly = getattr(self, "_readonly", None)
+        if callable(readonly):
+            with readonly() as connection:
+                rows = connection.execute("SELECT execution_id,state,created_at FROM sdk_results WHERE state!='delivered'").fetchall()
+        else:
+            connection = self._connect()
+            try:
+                rows = connection.execute("SELECT execution_id,state,created_at FROM sdk_results WHERE state!='delivered'").fetchall()
+            finally:
+                connection.close()
         rows = [row for row in rows if selected is None or row["execution_id"] in selected]
         times = [row["created_at"] for row in rows if row["state"] == "pending"]
         return ResultOutboxStatusV2(pending=sum(row["state"] == "pending" for row in rows),

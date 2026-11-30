@@ -451,13 +451,18 @@ class ReceivedBudgetCheckpointTests(unittest.TestCase):
         outcome['completion_time_known'] = False
         outcome['completion_time_error'] = 'original completion time is unknown'
         returned = self.settle(outcome)
-        self.runtime.recover_completions(timeout_seconds=.5)
+        reports = self.runtime.recover_completions(timeout_seconds=.5)
         self.assertEqual(returned.state, 'running')
         self.assertEqual(self.runtime.kernel.get('work').state, 'running')
         self.assertIsNone(self.runtime.kernel.get('work').result)
         self.assert_published(outcome)
         receipt = self.receipt()
-        self.assertEqual(receipt['state'], 'error')
+        # Acknowledging the captured budget does not authenticate the return.
+        # Keep its original obligation pending for independent reconciliation.
+        self.assertEqual(receipt['state'], 'pending')
+        self.assertTrue(any(report.get('state') == 'unknown'
+                            and report.get('error') == 'original completion authority is unconfirmed'
+                            for report in reports), reports)
         self.assertEqual(receipt['deferred']['kind'], 'completion_time_unknown')
         self.assertEqual(receipt['deferred']['outcome']['completion_time_error'],
                          outcome['completion_time_error'])
@@ -528,7 +533,7 @@ class ReceivedBudgetCheckpointTests(unittest.TestCase):
         self.assertEqual(self.runtime.kernel.get_execution_limits('work'), limits)
         self.assertEqual(self.runtime.kernel.get('work').state, 'running')
 
-    def test_missing_token_replay_refuses_insufficient_floor_and_incompatible_domain(self):
+    def test_missing_token_replay_requires_exact_acknowledgement_receipt(self):
         outcome = self.produce()
         captured = BudgetEnvelope.from_dict(outcome['budget_checkpoint']['supervisor']['captured_envelope'])
         before_guards = self.guards()
@@ -540,7 +545,9 @@ class ReceivedBudgetCheckpointTests(unittest.TestCase):
         for label, received in (('insufficient_committed_floor', captured),
                                 ('incompatible_clock_domain', incompatible)):
             with self.subTest(label=label):
-                with self.assertRaisesRegex(CASConflictError, 'committed clock floors do not acknowledge received fact'):
+                # A clock floor cannot authenticate a nonexistent operation.
+                # Exact token receipt validation precedes floor/domain merging.
+                with self.assertRaisesRegex(CASConflictError, 'budget sample has no matching acknowledgement receipt'):
                     self.runtime.kernel._finish_received_budget_sample(
                         'nonexistent-received-token', 'work', received, timeout_seconds=.1)
                 self.assertEqual(self.guards(), before_guards)

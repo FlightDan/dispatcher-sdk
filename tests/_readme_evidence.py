@@ -11,6 +11,40 @@ import time
 import traceback
 
 
+def install_entry_diagnostics(directory):
+    """Keep the original entry error, including in spawned native workers."""
+    from dispatcher_sdk.execution_kernel.context import HandlerContext
+    from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError
+
+    original = HandlerContext._enter_handler
+    if getattr(original, '_readme_entry_diagnostic', False):
+        return
+
+    def enter(context):
+        try:
+            return original(context)
+        except BudgetClockUnknownError as error:
+            # Observe before worker teardown discards the live capture owner.
+            # Never retry, clear a guard, or change the original exception.
+            try:
+                capture = context._budget_capture
+                pending = None if capture is None else capture._pending
+                value = {'pid': os.getpid(), 'at': time.monotonic(),
+                         'execution_id': context.command.execution_id,
+                         'attempt': context.lease.attempt, 'fence': context.lease.fence,
+                         'entered': context._entered, 'error': _error(error),
+                         'local_pending_token': None if pending is None else pending[0],
+                         'local_fact_captured': pending is not None and pending[1] is not None}
+                path = Path(directory) / ('entry-clock-error-' + str(os.getpid()) + '.json')
+                path.write_text(json.dumps(value, indent=2), encoding='utf-8')
+            except BaseException:
+                pass
+            raise
+
+    enter._readme_entry_diagnostic = True
+    HandlerContext._enter_handler = enter
+
+
 def _error(error):
     try:
         message = str(error)
@@ -30,6 +64,11 @@ def install(directory):
     from dispatcher_sdk.application import Task
     from dispatcher_sdk._inspection import InspectionBudget
     from tests._storage_evidence import StorageEvidence
+    from scripts.verify_agent_control import observe_settlement_initialization
+
+    initialization_observer = observe_settlement_initialization(root)
+    initialization_observer.__enter__()
+    atexit.register(initialization_observer.__exit__, None, None, None)
 
     report = {"interpreter": sys.executable, "pid": owner_pid,
               "installed_at": time.monotonic(), "temporary_directories": [],
@@ -114,8 +153,14 @@ def install(directory):
                 raise TimeoutError("README diagnostic storage lock budget elapsed")
             try:
                 # Copy dictionaries, not live connection/runtime objects.
+                snapshots = tuple(storage.events)
                 return {"operations": storage.operations,
-                        "events": [dict(event) for event in storage.events]}
+                        "events": [dict(event) for event in snapshots],
+                        "runtimes": [{"path": runtime.kernel.db_path,
+                            "settlement_error": runtime._settlement_error,
+                            "settlement_storage": dict(runtime._settlement_storage),
+                            "diagnostic_errors": dict(runtime._diagnostic_errors)}
+                            for runtime in tuple(storage.runtimes)]}
             finally:
                 storage._lock.release()
 

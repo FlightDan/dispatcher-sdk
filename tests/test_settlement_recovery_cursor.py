@@ -42,6 +42,7 @@ class SettlementRecoveryCursorTests(unittest.TestCase):
             runtime = object.__new__(Runtime)
             runtime.kernel = SimpleNamespace(_positive_duration=lambda value, _name: value)
             runtime._settlement_journal = self.open()
+            runtime._delivery_reconciler = None
             runtime._settlement_lock = threading.Lock()
             runtime._settlement_inflight_lock = threading.Lock()
             runtime._settlement_inflight = set()

@@ -4,6 +4,8 @@
 
 控制器使用宿主验证器创建 `Orchestrator` 和 `SQLiteKernel`。真实宿主应从权威来源提供存储身份、原执行归属、预算和绝对 deadline；未知项保持未知。逐页调用 `adopt_legacy_page`，以同一 operation ID 提交按执行 ID 排序的成员页。最后一页必须标识成员已完整；只有 Kernel 回执和协调器记录均完成后，接入状态才是 `paused`。业务状态、原执行 ID、未消费事件和原始预算不得为接入而重写。
 
+原 Run 没有 SDK 领取次数上限时，宿主在接入清单中显式提供 `max_claims=None`。仍须提供权威的非负整数 `claims_used` 和原绝对 `deadline_at`。接入及修订回执保留无限额标记，后续领取继续累加次数并受原截止时间约束。
+
 完成接入后，以相同的接入 operation ID 建立暂停事务。以下示例仅展示接口顺序，变量和凭据来自宿主；它不是独立可运行程序：
 
 ```python

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -25,6 +26,26 @@ from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, Execut
 from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
 from dispatcher_sdk.execution_kernel.sqlite import SQLiteKernel
 from dispatcher_sdk.observability import ObservationJournal
+
+
+@contextmanager
+def _owned_test_runtime(runtime):
+    """Close the runtime while preserving a test failure and close failure."""
+    try:
+        yield runtime
+    except BaseException as primary:
+        try:
+            runtime.close()
+        except BaseException as cleanup:
+            if isinstance(primary, Exception) and not isinstance(cleanup, Exception):
+                raise cleanup from primary
+            BaseException.__setattr__(primary, '_fixture_close_error', cleanup)
+            if primary.__cause__ is None:
+                raise primary from cleanup
+            raise primary
+        raise
+    else:
+        runtime.close()
 
 
 def child(payload, context):
@@ -67,6 +88,19 @@ for handler in (parent, child):
 
 
 class ChildCompletedResultDeliveryTests(unittest.TestCase):
+    def test_fixture_retains_body_and_close_errors(self):
+        body = AssertionError('body failure')
+        cleanup = RuntimeError('close failure')
+        class Runtime:
+            def close(self):
+                raise cleanup
+        with self.assertRaises(AssertionError) as caught:
+            with _owned_test_runtime(Runtime()):
+                raise body
+        self.assertIs(caught.exception, body)
+        self.assertIs(body._fixture_close_error, cleanup)
+        self.assertIs(body.__cause__, cleanup)
+
     def test_public_child_result_survives_kernel_writer_held_until_wait_cutoff(self):
         from types import SimpleNamespace
         from dispatcher_sdk.execution_kernel.errors import ExecutionNotFoundError
@@ -355,9 +389,9 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
                                 'release_signalled': released}) + '\n')
                     return original_finish(store, row, *args, **kwargs)
 
-                with patch.object(_Store, 'finish', delayed_finish), Kernel.open_sqlite(
+                with patch.object(_Store, 'finish', delayed_finish), _owned_test_runtime(Kernel.open_sqlite(
                         root/'kernel.sqlite3', {'parent': parent, 'child': child},
-                        isolation_mode='process', child_capacity=1) as runtime:
+                        isolation_mode='process', child_capacity=1)) as runtime:
                     runtime.submit(runtime.command('parent', execution_id='parent', idempotency_key='parent',
                         correlation_id='root', timeout_seconds=25, payload={'fail': fail, 'child_timeout': 12,
                             'parent_diagnostic_path': str(root/'parent-exception.json')}))
@@ -386,7 +420,8 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
                         try:
                             result = runtime.run_once()
                             report['original_return'] = result.to_dict()
-                            report['parent_result'] = result.result.to_dict()
+                            report['parent_result'] = (None if result.result is None
+                                                       else result.result.to_dict())
                         except BaseException as error:
                             report['runtime_error'] = error_facts(error)
                             raise
@@ -408,8 +443,9 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
                                 report['diagnostic_errors']['child_inspection'] = error_facts(error)
                             write_evidence()
                             print('child_completed_delivery_evidence=' + str(evidence_path), flush=True)
-                        self.assertTrue(held.is_set(), result.result.to_dict())
-                        self.assertEqual(result.state, 'succeeded', result.result.to_dict())
+                        self.assertTrue(held.is_set(), report)
+                        self.assertEqual(result.state, 'succeeded', report)
+                        self.assertIsNotNone(result.result, report)
                         value = result.result.value
                         delivered = value['child_error'] if fail else value.get('child')
                         self.assertIsNotNone(delivered, value)
@@ -473,7 +509,9 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
             timeout_seconds=5, payload={})
         kernel.submit(command)
         lease = kernel.claim_and_start('owner')
-        context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True))
+        admitted = kernel.prepare_execution_budget(lease)
+        context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
+                                 budget_envelope=admitted)
         context._enter_handler()
         journal = ObservationJournal(root/'observations.sqlite3', kernel_path=kernel.db_path,
                                      source_id='delivery-test')

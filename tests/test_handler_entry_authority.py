@@ -246,16 +246,17 @@ class ThreadHandlerEntryGateTests(unittest.TestCase):
         self.addCleanup(self.close_owned_runtime)
         self.addCleanup(self.release.set)
         self.confirm = self.runtime.kernel._checkpoint_handler_entry
-        finished = self.runtime._thread_finished
+        finalize = self.runtime._finalize_thread
 
         def record_finished(*args, **kwargs):
-            finished(*args, **kwargs)
-            if "deadline" not in kwargs:
-                # The actual Future callback reports worker exit. A bounded
-                # maintenance revisit must not fabricate that callback's end.
+            callback = sys._getframe(1).f_code.co_name == "worker_finished"
+            finalize(*args, **kwargs)
+            if callback:
+                # Only the actual Future callback reports worker exit; later
+                # cleanup visits may also omit an explicit deadline.
                 self.worker_finished.set()
 
-        self.finish_patch = patch.object(self.runtime, "_thread_finished", side_effect=record_finished)
+        self.finish_patch = patch.object(self.runtime, "_finalize_thread", new=record_finished)
         self.finish_patch.start()
         self.addCleanup(self.finish_patch.stop)
 

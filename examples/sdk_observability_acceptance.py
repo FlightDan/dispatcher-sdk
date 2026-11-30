@@ -537,30 +537,13 @@ def _silence_cancel_diagnostics(app, root):
         finally:
             optional(lambda: item.update(returned=time.monotonic()))
 
-    original_connection = kernel._connection
-
-    class ConnectionTrace:
-        def __getattr__(self, name):
-            return getattr(original_connection, name)
-
-        def execute(self, *args, **kwargs):
-            return traced('sql_execute', original_connection.execute, *args, **kwargs)
-
-        def executemany(self, *args, **kwargs):
-            return traced('sql_executemany', original_connection.executemany, *args, **kwargs)
-
-        def commit(self, *args, **kwargs):
-            return traced('sql_commit', original_connection.commit, *args, **kwargs)
-
-        def rollback(self, *args, **kwargs):
-            return traced('sql_rollback', original_connection.rollback, *args, **kwargs)
-
     def install(owner, name, value):
         previous = getattr(owner, name)
         setattr(owner, name, value)
         hooks.append((owner, name, previous))
 
-    optional(lambda: install(kernel, '_connection', ConnectionTrace()))
+    # Connection identity is part of commit authority. Trace control calls
+    # without replacing the exact participating SQLite connection.
     optional(lambda: install(kernel, '_control_lock', control))
     for owner, name in ((kernel, 'supervision_status'), (runtime, 'cancel')):
         original = getattr(owner, name)
@@ -660,7 +643,9 @@ def silence_cancel_case(root):
                 optional(lambda: save(root / 'cancel-inspection-error.json', {'type': type(observation_error).__name__,
                                                            'message': str(observation_error)}))
             raise
-        save(root / 'cancel-receipt.json', cancellation.to_dict())
+        receipt = cancellation.to_dict()
+        save(root / 'cancel-receipt.json', receipt)
+        cleanup_deadline = time.monotonic() + 15
         result = task.wait(timeout=15)
         after = task.observe()
         save(root / 'caller-result.json', result)
@@ -675,9 +660,31 @@ def silence_cancel_case(root):
         check(before['output']['stdout']['first_missing'] is True, 'silent stream invented a first byte')
         check(result['status'] == 'cancelled', 'public conditional cancellation did not win')
         check(stable, 'descendant continued after cancellation')
-        worker = next(item for item in after['processes'] if item['process_id'] == 'worker')
-        check(worker['state'] == 'exited' and worker['evidence'].get('cleanup') == 'confirmed',
-              'worker containment not confirmed')
+        identity = {key: receipt[key] for key in ('execution_id', 'attempt', 'fence')}
+        check(all(result.get(key) == value for key, value in identity.items()),
+              'cancellation result identity does not match receipt')
+        # Result publication does not wait for the optional cleanup diagnostic.
+        # Observe only this generation and spend at most the original wait budget.
+        observation = after
+        while True:
+            save(root / 'cleanup-last-observation.json', observation)
+            observed_identity = observation.get('identity') or {}
+            same_identity = all(observed_identity.get(key) == value for key, value in identity.items())
+            worker = next((item for item in observation.get('processes', [])
+                           if item['process_id'] == 'worker'), None)
+            remaining = cleanup_deadline - time.monotonic()
+            if (remaining > 0 and same_identity and worker is not None
+                    and worker['state'] == 'exited'
+                    and worker['evidence'].get('cleanup') == 'confirmed'):
+                break
+            check(not observed_identity or same_identity,
+                  'cleanup observation identity does not match receipt')
+            check(remaining > 0, 'worker containment not confirmed')
+            time.sleep(min(.05, remaining))
+            remaining = cleanup_deadline - time.monotonic()
+            check(remaining > 0, 'worker containment not confirmed')
+            observation = app.runtime.observe(identity['execution_id'], attempt=identity['attempt'],
+                                              fence=identity['fence'], timeout=min(.5, remaining))
     except BaseException as error:
         primary_error = error
         raise
@@ -686,6 +693,18 @@ def silence_cancel_case(root):
         try:
             app.close()
         except BaseException as cleanup_error:
+            # Preserve the first bounded close outcome before any later
+            # cleanup; process exit cannot prove this Host stopped in time.
+            report = getattr(cleanup_error, 'report', None)
+            optional(lambda: save(root / 'close-failure.json', {
+                'type': type(cleanup_error).__name__, 'message': str(cleanup_error),
+                'stop_report': None if report is None else report.to_dict(),
+                'diagnostic_errors': dict(app.runtime._diagnostic_errors),
+                'lifecycle_delivery_error': app.runtime._lifecycle_delivery_error,
+                'lifecycle_scan_cursor': app.runtime._lifecycle_scan_cursor,
+                'thread_stacks': {str(identity): traceback.format_stack(frame)
+                                  for identity, frame in sys._current_frames().items()},
+            }))
             if primary_error is None:
                 raise
             optional(lambda: save(root / 'cancel-cleanup-error.json',

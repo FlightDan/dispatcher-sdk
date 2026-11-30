@@ -9,7 +9,7 @@ import sqlite3
 import time
 from typing import Any, Literal, TYPE_CHECKING
 
-from ..execution_kernel.cancellation import inspect_cancellation_journal
+from ..execution_kernel.cancellation import inspect_cancellation_journal, _PROCESS_CLEANUP_SOURCES
 from ..execution_kernel._sandbox_registry import validate_registry
 from ..execution_kernel.sandbox import validate_sandbox_schema
 from ..execution_kernel.settlement import SettlementJournal
@@ -123,15 +123,19 @@ def _persisted_process_cleanup(kernel_connection, kernel_path, snapshot, *, sett
     path = str(kernel_path) + ".settlements.sqlite3" if settlement_journal_path is None else settlement_journal_path
     journal = SettlementJournal.open_readonly(path, source_id=source_id, kernel_path=kernel_path)
     note = journal._inspect_process_cleanup({"execution_id": snapshot.execution_id,
-                                           "attempt": snapshot.attempt, "fence": snapshot.fence})
+                                           "attempt": snapshot.attempt, "fence": snapshot.fence},
+                                          include_posix_gone=True)
     if note is None:
         return None
     evidence = note["evidence"]
-    if (evidence.get("state"), evidence.get("source")) != ("confirmed", "runtime_supervisor_reaped"):
+    if evidence.get("state") != "confirmed" or evidence.get("source") not in _PROCESS_CLEANUP_SOURCES:
         return None
-    return _fact("confirmed", "runtime_supervisor_reaped", "settlement_journal",
+    timing = ({"containment_persisted_at": note["created_at"], "supervisor_absence_observed_at": time.time()}
+              if evidence["source"] == "posix_containment_and_supervisor_gone"
+              else {"persisted_at": note["created_at"]})
+    return _fact("confirmed", evidence["source"], "settlement_journal",
                  note_id=note["note_id"], identity=note["identity"],
-                 journal_path=journal.path, source_id=source_id, persisted_at=note["created_at"])
+                 journal_path=journal.path, source_id=source_id, **timing)
 
 
 def inspect_cancellation(

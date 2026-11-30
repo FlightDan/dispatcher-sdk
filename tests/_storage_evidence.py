@@ -43,6 +43,10 @@ class StorageEvidence:
     def __init__(self, root, test):
         self.root, self.test = root, test
         self.events = deque(maxlen=2048)
+        # Retain the startup path even after later polling evicts the tail.
+        self.early_events = []
+        # Keep early slow operations even when later polling fills the tail.
+        self.slow_events = deque(maxlen=128)
         # Allocation may collect an already-closed participating connection.
         # Its destructor forwards through traced close on this same thread.
         self._lock = threading.RLock()
@@ -70,6 +74,8 @@ class StorageEvidence:
                 with owner._lock:
                     owner.operations += 1
                     owner.events.append(event)
+                    if len(owner.early_events) < 4096:
+                        owner.early_events.append(event)
                 try:
                     return call()
                 except BaseException as error:
@@ -82,6 +88,8 @@ class StorageEvidence:
                     elapsed = time.monotonic() - event["began"]
                     with owner._lock:
                         event["elapsed"] = elapsed
+                        if elapsed >= .02:
+                            owner.slow_events.append(event)
 
             def execute(self, sql, *args, **kwargs):
                 return self._call("execute", lambda: super(Connection, self).execute(sql, *args, **kwargs), sql=sql)
@@ -106,6 +114,15 @@ class StorageEvidence:
             current = patch.object(module, "sqlite3", proxy)
             current.start()
             self.patches.append(current)
+        # Settlement opens explicitly supply their participating factory, which
+        # bypasses connect()'s default above. Trace it without replacing its
+        # maintenance ownership and close behavior.
+        class SettlementConnection(Connection, settlement._ParticipatingConnection):
+            pass
+
+        current = patch.object(settlement, "_ParticipatingConnection", SettlementConnection)
+        current.start()
+        self.patches.append(current)
         if include_kernel:
             from dispatcher_sdk import storage_connection
 
@@ -138,6 +155,9 @@ class StorageEvidence:
             operations = self.operations
             snapshots = tuple(self.events)
             events = [dict(event) for event in snapshots]
+            early_events = [dict(event) for event in tuple(self.early_events)]
+            slow_snapshots = tuple(self.slow_events)
+            slow_events = [dict(event) for event in slow_snapshots]
             runtimes = tuple(self.runtimes)
         # Deep copying can run connection destructors; do not hold the evidence
         # lock while copying the stable per-event snapshots.
@@ -153,6 +173,9 @@ class StorageEvidence:
                 contexts = tuple(runtime._thread_contexts.values())
             runtime_facts.append({"path": runtime.kernel.db_path, "closed": runtime._closed,
                 "active_runs": runtime._active_runs, "settlement_error": runtime._settlement_error,
+                "settlement_initialization_failure": (
+                    traceback.format_exception(runtime._settlement_initialization_failure)
+                    if runtime._settlement_initialization_failure is not None else []),
                 "close_error": None if runtime._close_error is None else repr(runtime._close_error),
                 "observation_error": runtime._observation_error,
                 "cleanup_report": runtime._observation_cleanup_report,
@@ -168,7 +191,10 @@ class StorageEvidence:
             if test is self.test or getattr(test, "test_case", None) is self.test]
         report = {"test": self.test.id(), "interpreter": sys.executable, "imports": self.imports,
                   "phase": phase, "checkpoint": checkpoint, "operations": operations,
-                  "retained_sql_operations": events, "workers": workers,
+                  "retained_sql_operations": events,
+                  "slow_sql_operations": slow_events,
+                  "early_sql_operations": early_events,
+                  "workers": workers,
                   "runtimes": runtime_facts, "raw_test_errors": errors}
         destination = self.root / ("storage-evidence.json" if phase == "cleanup" else phase + ".json")
         destination.write_text(json.dumps(report, indent=2), encoding="utf-8")

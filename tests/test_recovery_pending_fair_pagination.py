@@ -18,7 +18,7 @@ def _never_invoked(payload, context):
 
 
 class RecoveryPendingFairPaginationTests(unittest.TestCase):
-    def test_clock_unknown_first_page_does_not_starve_later_receipt(self):
+    def test_unconfirmed_first_page_does_not_starve_later_receipt(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(runtime_module, "registry_revision", return_value="fixture-registry"), \
              patch.object(runtime_module, "handler_revision", return_value="fixture-handler"):
@@ -35,9 +35,11 @@ class RecoveryPendingFairPaginationTests(unittest.TestCase):
                     runtime.submit(command)
                     lease = runtime.kernel.claim_and_start("worker", execution_id=execution_id, lease_seconds=300)
                     runtime.kernel.register_supervisor_obligation(lease)
-                    runtime.kernel._begin_budget_sample(execution_id, timeout_seconds=1)
                     result = make_result(runtime.kernel, lease)
-                    journal.record(lease, result, evidence=confirmed, timeout_seconds=1)
+                    journal.record(lease, {"kind": "completion_time_unknown", "outcome": {
+                        "kind": "ok", "completion_time_known": False,
+                        "value": {"original_result_id": result.result_id}}},
+                        evidence={"completion_time_known": False}, timeout_seconds=1)
                     blocked.append((execution_id, result.result_id))
                 late = runtime.command("work", execution_id="later", idempotency_key="later",
                     correlation_id="later", timeout_seconds=120, payload={})
@@ -57,7 +59,9 @@ class RecoveryPendingFairPaginationTests(unittest.TestCase):
                     batch = runtime.recover_completions(limit=50, timeout_seconds=.5)
                     self.assertLessEqual(len(batch), 50)
                     reports.extend(batch)
-                    observed = {item.get("execution_id") for item in reports if item["state"] == "pending"}
+                    observed = {item.get("execution_id") for item in reports
+                                if item["state"] == "unknown" and item.get("error") ==
+                                "original completion authority is unconfirmed"}
                     later_recorded = any(item.get("execution_id") == "later" and item["state"] == "recorded"
                                          for item in reports)
                     # The Kernel result can commit before its journal receipt
@@ -69,26 +73,20 @@ class RecoveryPendingFairPaginationTests(unittest.TestCase):
                 self.assertEqual(runtime.kernel.get("later").result.to_dict(), result.to_dict())
                 self.assertTrue(any(item.get("execution_id") == "later" and item["state"] == "recorded" for item in reports))
                 expected_blocked = {execution_id for execution_id, _ in blocked[1:]}
-                # The later receipt may also report pending transiently before it is recorded.
-                pending_ids = {item.get("execution_id") for item in reports
-                               if item["state"] == "pending" and item.get("execution_id") is not None}
-                self.assertLessEqual(pending_ids, expected_blocked | {"later"})
-                seen_blocked = pending_ids & expected_blocked
+                # Unknown reports identify unresolved returns, not acknowledged results.
+                unknown_ids = {item.get("execution_id") for item in reports
+                               if item["state"] == "unknown" and item.get("error") ==
+                               "original completion authority is unconfirmed"}
+                self.assertLessEqual(unknown_ids, expected_blocked | {"later"})
+                seen_blocked = unknown_ids & expected_blocked
                 self.assertEqual(seen_blocked, expected_blocked)
                 with runtime._settlement_inflight_lock:
                     runtime._settlement_inflight.remove(first_key)
-                # A valid cursor can be just past the formerly in-flight row.
-                # Fifty bounded reads cannot traverse all 52 remaining rows
-                # in a single call, even without any timeout or contention.
-                with journal._connection(1, write=True) as connection:
-                    connection.execute('UPDATE settlement_recovery_cursor SET last_rowid='
-                                       '(SELECT rowid FROM settlement_records WHERE execution_id=?)',
-                                       ('blocked-000',))
-                wrap = runtime.recover_completions(limit=50, timeout_seconds=.5)
-                self.assertFalse(any(item.get("execution_id") == "blocked-000" for item in wrap))
+                # Advance only through the production cursor API. Do not
+                # write cursor rows to manufacture a desired scan position.
                 for _ in range(120):
                     wrap = runtime.recover_completions(limit=50, timeout_seconds=.5)
-                    if any(item.get("execution_id") == "blocked-000" and item["state"] == "pending" for item in wrap):
+                    if any(item.get("execution_id") == "blocked-000" and item["state"] == "unknown" for item in wrap):
                         break
                 else:
                     self.fail('formerly in-flight receipt was not revisited across bounded scans')
@@ -96,8 +94,10 @@ class RecoveryPendingFairPaginationTests(unittest.TestCase):
                 self.assertEqual(runtime.kernel.inspect_supervisor_obligations("later")["obligations"][0]["resolution"]["result_id"], result.result_id)
                 for execution_id, result_id in blocked:
                     record = journal.inspect(execution_id, timeout_seconds=1)[0]
-                    self.assertIn(record["state"], ("pending", "error"))
-                    self.assertEqual(record["result"]["result_id"], result_id)
+                    self.assertEqual(record["state"], "pending")
+                    self.assertIsNone(record["result"])
+                    self.assertEqual(record["deferred"]["kind"], "completion_time_unknown")
+                    self.assertEqual(record["deferred"]["outcome"]["value"]["original_result_id"], result_id)
                     self.assertEqual(runtime.kernel.get(execution_id).state, "running")
                     self.assertEqual(runtime.kernel.inspect_supervisor_obligations(execution_id)["obligations"][0]["state"], "unresolved")
                 with journal._connection(1) as connection:
@@ -115,12 +115,12 @@ class RecoveryPendingFairPaginationTests(unittest.TestCase):
                     for _ in range(120):
                         after_restart.extend(reopened.recover_completions(limit=50, timeout_seconds=.5))
                         if any(item.get("execution_id", "").startswith("blocked-")
-                               and item["state"] == "pending"
-                               and "BudgetClockUnknownError" in item.get("error", "")
+                               and item["state"] == "unknown"
+                               and item.get("error") == "original completion authority is unconfirmed"
                                for item in after_restart):
                             break
                     else:
-                        self.fail(f"no retained unknown-clock receipt recovered after restart: {after_restart}")
+                        self.fail(f"no retained unconfirmed receipt recovered after restart: {after_restart}")
                 finally:
                     reopened.close()
             finally:

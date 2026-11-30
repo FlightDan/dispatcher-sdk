@@ -132,6 +132,9 @@ class WindowsBudgetFloorTests(unittest.TestCase):
         wall = [100.0]
         watcher = _Watchdog(Handle(), time.monotonic() + 5, original, lambda: wall[0])
         self.addCleanup(watcher.close)
+        completion_sample = sample_clock(wall_time=100)
+        completion_envelope = original.recheckpoint(sample=completion_sample)
+        completion_view = completion_envelope.view(sample=completion_envelope.checkpoint)
         watcher.cleanup_deadline(time.monotonic() + 5)
         wall[0] = 112
         watcher.changed.set()
@@ -144,7 +147,10 @@ class WindowsBudgetFloorTests(unittest.TestCase):
         self.assertGreaterEqual(retained.checkpoint.wall_at, 112)
         entry = {'budget_envelope': original.to_dict(), 'started_at': original.started_at}
         outcome = _budget_outcome({'kind': 'ok', 'value': {'original': True},
-                                  'budget_envelope': original.to_dict(), 'effect_ids': []}, retained, entry)
+                                  'budget_envelope': original.to_dict(), 'effect_ids': [],
+                                  'completion_time_known': True,
+                                  'completed_at': completion_view.observed_at,
+                                  '_sdk_completion_budget_view': completion_view.to_dict()}, retained, entry)
         self.assertEqual(outcome['kind'], 'ok')
         self.assertEqual(outcome['value'], {'original': True})
         self.assertEqual(BudgetEnvelope.from_dict(outcome['budget_envelope']).view(

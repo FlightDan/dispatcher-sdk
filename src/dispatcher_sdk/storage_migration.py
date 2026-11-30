@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import errno
+from functools import lru_cache
 import os
 from pathlib import Path
 import shutil
@@ -33,8 +34,22 @@ from .execution_kernel._sqlite_schema import (
     upgrade_kernel_schema_v9_to_v10,
     upgrade_kernel_schema_v10_to_v11,
     upgrade_kernel_schema_v11_to_v12,
+    upgrade_kernel_schema_v12_to_v13,
+    upgrade_kernel_schema_v13_to_v14,
+    upgrade_kernel_schema_v14_to_v15,
+    validate_kernel_schema_v14,
+    upgrade_kernel_schema_v15_to_v16,
+    validate_kernel_schema_v15,
+    upgrade_kernel_schema_v16_to_v17,
+    validate_kernel_schema_v16,
+    upgrade_kernel_schema_v17_to_v18,
+    validate_kernel_schema_v17,
+    upgrade_kernel_schema_v18_to_v19,
+    validate_kernel_schema_v18,
     validate_kernel_schema_v10,
     validate_kernel_schema_v11,
+    validate_kernel_schema_v12,
+    validate_kernel_schema_v13,
     validate_kernel_schema_v8,
     validate_kernel_schema_v9,
     validate_kernel_schema_v2,
@@ -129,6 +144,7 @@ def _open_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
+@lru_cache(maxsize=1)
 def _legacy_schema_objects() -> dict[tuple[str, str], str]:
     with closing(sqlite3.connect(":memory:")) as reference:
         execute_schema(reference, LEGACY_SCHEMA)
@@ -136,6 +152,19 @@ def _legacy_schema_objects() -> dict[tuple[str, str], str]:
         results.max_result_deliveries = 5
         results._init_results(reference)
         NotificationsMixin._init_notifications(reference)
+        return StoreMixin._schema_objects(reference)
+
+
+@lru_cache(maxsize=4)
+def _versioned_schema_objects(version: int) -> dict[tuple[str, str], str]:
+    schema = {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5}[version]
+    with closing(sqlite3.connect(":memory:")) as reference:
+        execute_schema(reference, schema)
+        results = ResultsMixin()
+        results.max_result_deliveries = 5
+        results._init_results(reference)
+        NotificationsMixin._init_notifications(reference)
+        initialize_storage_tracking(reference)
         return StoreMixin._schema_objects(reference)
 
 
@@ -165,15 +194,8 @@ def _validate_legacy(connection: sqlite3.Connection) -> None:
 def _validate_v3(connection: sqlite3.Connection) -> None:
     if _declared_version(connection) != 3:
         raise StorageMigrationError("upgrade requires an exact schema v3 source")
-    with closing(sqlite3.connect(":memory:")) as reference:
-        execute_schema(reference, SCHEMA_V3)
-        results = ResultsMixin()
-        results.max_result_deliveries = 5
-        results._init_results(reference)
-        NotificationsMixin._init_notifications(reference)
-        initialize_storage_tracking(reference)
-        if StoreMixin._schema_objects(connection) != StoreMixin._schema_objects(reference):
-            raise StorageMigrationError("schema v3 source differs from the supported layout")
+    if StoreMixin._schema_objects(connection) != _versioned_schema_objects(3):
+        raise StorageMigrationError("schema v3 source differs from the supported layout")
     identity = connection.execute(
         "SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1"
     ).fetchone()
@@ -188,15 +210,8 @@ def _validate_v3(connection: sqlite3.Connection) -> None:
 def _validate_v4(connection: sqlite3.Connection) -> None:
     if _declared_version(connection) != 4:
         raise StorageMigrationError("upgrade requires an exact schema v4 source")
-    with closing(sqlite3.connect(":memory:")) as reference:
-        execute_schema(reference, SCHEMA_V4)
-        results = ResultsMixin()
-        results.max_result_deliveries = 5
-        results._init_results(reference)
-        NotificationsMixin._init_notifications(reference)
-        initialize_storage_tracking(reference)
-        if StoreMixin._schema_objects(connection) != StoreMixin._schema_objects(reference):
-            raise StorageMigrationError("schema v4 source differs from the supported layout")
+    if StoreMixin._schema_objects(connection) != _versioned_schema_objects(4):
+        raise StorageMigrationError("schema v4 source differs from the supported layout")
     identity = connection.execute(
         "SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1"
     ).fetchone()
@@ -209,15 +224,8 @@ def _validate_v4(connection: sqlite3.Connection) -> None:
 def _validate_v5(connection: sqlite3.Connection) -> None:
     if _declared_version(connection) != 5:
         raise StorageMigrationError("upgrade requires an exact schema v5 source")
-    with closing(sqlite3.connect(":memory:")) as reference:
-        execute_schema(reference, SCHEMA_V5)
-        results = ResultsMixin()
-        results.max_result_deliveries = 5
-        results._init_results(reference)
-        NotificationsMixin._init_notifications(reference)
-        initialize_storage_tracking(reference)
-        if StoreMixin._schema_objects(connection) != StoreMixin._schema_objects(reference):
-            raise StorageMigrationError("schema v5 source differs from the supported layout")
+    if StoreMixin._schema_objects(connection) != _versioned_schema_objects(5):
+        raise StorageMigrationError("schema v5 source differs from the supported layout")
     identity = connection.execute("SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1").fetchone()
     clock = connection.execute("SELECT mutation FROM sdk_storage_clock WHERE singleton=1").fetchone()
     if (identity is None or any(type(value) is not str or not value for value in identity)
@@ -271,6 +279,20 @@ def _kernel_source_version(connection: sqlite3.Connection) -> int | None:
             validate_kernel_schema_v10(connection)
         elif version == 11:
             validate_kernel_schema_v11(connection)
+        elif version == 12:
+            validate_kernel_schema_v12(connection)
+        elif version == 13:
+            validate_kernel_schema_v13(connection)
+        elif version == 14:
+            validate_kernel_schema_v14(connection)
+        elif version == 15:
+            validate_kernel_schema_v15(connection)
+        elif version == 16:
+            validate_kernel_schema_v16(connection)
+        elif version == 17:
+            validate_kernel_schema_v17(connection)
+        elif version == 18:
+            validate_kernel_schema_v18(connection)
         elif version == KERNEL_STORAGE_SCHEMA_VERSION:
             validate_kernel_schema(connection, names)
         else:
@@ -595,6 +617,20 @@ def upgrade_storage(
                 upgrade_kernel_schema_v10_to_v11(target)
             if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11}:
                 upgrade_kernel_schema_v11_to_v12(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}:
+                upgrade_kernel_schema_v12_to_v13(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}:
+                upgrade_kernel_schema_v13_to_v14(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
+                upgrade_kernel_schema_v14_to_v15(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}:
+                upgrade_kernel_schema_v15_to_v16(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
+                upgrade_kernel_schema_v16_to_v17(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}:
+                upgrade_kernel_schema_v17_to_v18(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}:
+                upgrade_kernel_schema_v18_to_v19(target)
             _hit(failpoint, "after_schema")
             if not kernel_only and source_version == 2:
                 converted = _convert_legacy_values(

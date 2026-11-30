@@ -8,17 +8,83 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import time
 import uuid
+from dataclasses import replace
+from contextlib import contextmanager
 from typing import Any
 
+from .._sqlite_errors import is_sqlite_contention
 from ._sqlite_base import encode_json
 from .budget import BudgetClockUnknownError, BudgetEnvelope, ClockCheckpoint, DeadlineConstraint, sample_clock
 from .contracts import ExecutionCommandV2, ExecutionLease
-from .errors import CASConflictError, ExecutionNotFoundError, StaleFenceError, StorageIsolationError
+from .budget_capture import _EntryPublicationSamplingBlocked
+from .errors import _BudgetSamplingAdmissionTimeout, _ControlAdmissionTimeout, CASConflictError, ExecutionNotFoundError, StaleFenceError, StorageIsolationError
+
+
+def _encode_budget_receipt(envelope: BudgetEnvelope, deadline: float) -> str:
+    """Bound materialization before encoding; never reset the caller's window."""
+    limit = 256 * 1024
+    # Each serialized constraint has more than 32 bytes of fixed field names.
+    # Check sizes without copying arbitrarily large identifiers or sequences.
+    if len(envelope.constraints) > limit // 32:
+        raise BudgetClockUnknownError('captured budget sample exceeds receipt capacity')
+    characters = 0
+    for value in (envelope.checkpoint.domain_id, envelope.checkpoint.unknown_reason):
+        if value is not None:
+            characters += len(value)
+    for constraint in envelope.constraints:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('budget receipt exhausted its original window')
+        characters += len(constraint.origin_id)
+        if characters > limit:
+            raise BudgetClockUnknownError('captured budget sample exceeds receipt capacity')
+    if characters > limit:
+        raise BudgetClockUnknownError('captured budget sample exceeds receipt capacity')
+    chunks = []
+    size = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True,
+                               separators=(',', ':'), allow_nan=False)
+    if time.monotonic() >= deadline:
+        raise TimeoutError('budget receipt exhausted its original window')
+    for chunk in encoder.iterencode(envelope.to_dict()):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('budget receipt exhausted its original window')
+        size += len(chunk.encode('utf-8'))
+        if size > limit:
+            raise BudgetClockUnknownError('captured budget sample exceeds receipt capacity')
+        chunks.append(chunk)
+    return ''.join(chunks)
 
 
 class SupervisionMixin:
+    @contextmanager
+    def _entry_publication_rollback_guard(self):
+        """Certify only the exact failed publication after transaction cleanup."""
+        try:
+            yield
+        except _EntryPublicationSamplingBlocked as error:
+            if type(error) is not _EntryPublicationSamplingBlocked or error.__cause__ is not None:
+                raise
+            connection = error.connection
+            self._assert_connection_usable()
+            if self._connection is not connection or connection.in_transaction:
+                raise
+            marker = connection.execute(
+                'SELECT execution_id,reason FROM kernel_budget_samples WHERE token=?',
+                (error.token,)).fetchone()
+            receipt = connection.execute(
+                'SELECT 1 FROM kernel_budget_sample_receipts WHERE token=?',
+                (error.token,)).fetchone()
+            if (marker is not None and tuple(marker) == (error.owner.execution_id, 'sampling')
+                    and receipt is None and self._budget_sample_owners.get(error.token) is error.owner
+                    and error.owner._pending is not None
+                    and error.owner._pending[0] == error.token
+                    and error.owner._pending[1] is error.envelope):
+                error.rollback_confirmed = True
+            raise
+
     def _read_budget_floor(self, execution_id: str, *, timeout_seconds: float = .1) -> ClockCheckpoint:
         """Read guard absence and its canonical floor from one snapshot.
 
@@ -26,12 +92,7 @@ class SupervisionMixin:
         observes no new wall time and cannot admit business or retire a sample.
         """
         with self._control_lock(timeout_seconds):
-            connection = self._connection
-            if connection.in_transaction:
-                raise StorageIsolationError("budget floor inspection requires an idle connection")
-            failure = None
-            try:
-                connection.execute("BEGIN")
+            with self._read_snapshot() as connection:
                 self._assert_budget_clock(connection, execution_id)
                 row = connection.execute(
                     "SELECT envelope_json FROM kernel_execution_limits WHERE execution_id=?",
@@ -42,17 +103,6 @@ class SupervisionMixin:
                 if time.monotonic() >= self._control_deadline:
                     raise TimeoutError("Kernel control admission budget elapsed")
                 return canonical.checkpoint
-            except BaseException as error:
-                failure = error
-                raise
-            finally:
-                if connection.in_transaction:
-                    try:
-                        connection.rollback()
-                    except BaseException as cleanup_error:
-                        if failure is not None:
-                            raise failure from cleanup_error
-                        raise
 
     def _assert_budget_clock(self, connection, execution_id: str) -> None:
         """Unacknowledged samples fence entry and descendant admission."""
@@ -76,6 +126,8 @@ class SupervisionMixin:
         if not self._lock.acquire(blocking=False):
             return None
         try:
+            if self._transaction_cleanup_unknown is not None:
+                return None
             if execution_id is None:
                 return bool(self._budget_sample_owners)
             return any(owner.execution_id == execution_id
@@ -88,19 +140,23 @@ class SupervisionMixin:
         return self._budget_sample_status(execution_id) is not False
 
     def _drain_budget_samples(self, deadline: float, *,
-                              execution_ids: tuple[str, ...] | None = None) -> bool:
+                              execution_ids: tuple[str, ...] | None = None,
+                              exclude_execution_ids: tuple[str, ...] = ()) -> bool:
         """Finish retained facts within one maintenance bound, without sampling."""
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self._lock.acquire(timeout=max(0., remaining)):
             return True
         try:
+            if self._transaction_cleanup_unknown is not None:
+                return True
             # A nonblocking owner admission preserves owner -> Kernel order.
             # No helper whose original caller still holds it is waited on here.
             visited = set()
             while self._budget_sample_owners and time.monotonic() < deadline:
                 item = next(((token, owner) for token, owner in self._budget_sample_owners.items()
-                             if token not in visited and (execution_ids is None
-                                 or owner.execution_id in execution_ids)), None)
+                             if token not in visited
+                             and (execution_ids is None or owner.execution_id in execution_ids)
+                             and owner.execution_id not in exclude_execution_ids), None)
                 if item is None:
                     break
                 token, owner = item
@@ -118,26 +174,55 @@ class SupervisionMixin:
                                 .000001, deadline - time.monotonic()))
                         except Exception:
                             # Original causal failure remains with its owner.
-                            pass
+                            if self._transaction_cleanup_unknown is not None:
+                                return True
                 finally:
                     owner._lock.release()
-            return any(execution_ids is None or owner.execution_id in execution_ids
+            return any((execution_ids is None or owner.execution_id in execution_ids)
+                       and owner.execution_id not in exclude_execution_ids
                        for owner in self._budget_sample_owners.values())
         finally:
             self._lock.release()
 
     def _begin_budget_sample(self, execution_id: str, *, timeout_seconds: float = .1,
-                             _owner=None) -> str:
+                             _owner=None, _lease=None, _begin_failure=None) -> str:
         token = str(uuid.uuid4())
+        deadline = time.monotonic() + timeout_seconds
         with self._control_lock(timeout_seconds):
             self._assert_budget_clock(self._connection, execution_id)
             try:
                 # Arm from committed authority only. A wall sample before this
                 # COMMIT would have no durable crash marker protecting it.
-                with self._transaction(timeout_seconds=timeout_seconds,
-                                       _observe_clock=False) as (connection, _):
+                with self._transaction(timeout_seconds=max(0., deadline-time.monotonic()),
+                                       strict_deadline=deadline, _observe_clock=False,
+                                       _begin_failure=_begin_failure) as (connection, timestamp):
+                    if _lease is not None:
+                        if _lease.execution_id != execution_id:
+                            raise StorageIsolationError('budget sample lease differs')
+                        self._assert_lease(connection, _lease, timestamp=timestamp,
+                                           states={'running'})
                     self._get_row(connection, execution_id)
                     self._assert_budget_clock(connection, execution_id)
+                    if _lease is not None and getattr(_owner, '_serialized_mode', False):
+                        from .budget_capture import _KernelBudgetCapture
+                        from .._inspection import InspectionBudget
+                        from .completion_clock import _read_floor
+                        if (type(_owner) is not _KernelBudgetCapture or _owner.kernel is not self
+                                or _owner.execution_id != execution_id or not _owner._serialized_mode
+                                or not _owner._lock._is_owned()):
+                            raise CASConflictError('serialized budget admission owner differs')
+                        inspection = InspectionBudget(max(0., deadline-time.monotonic()), None)
+                        inspection.deadline = deadline
+                        # Check the global floor before arming, in this same
+                        # writer transaction. Competing serialized returns
+                        # must not leave mutually blocking unsampled markers.
+                        _read_floor(connection, _lease, inspection, _serialized_guard_signal=True)
+                    # An ACK needs an admitted canonical budget. Do not arm a
+                    # sampler which cannot ever publish to that budget.
+                    if connection.execute(
+                            "SELECT 1 FROM kernel_execution_limits WHERE execution_id=?",
+                            (execution_id,)).fetchone() is None:
+                        raise BudgetClockUnknownError("budget sampling requires admitted execution limits")
                     connection.execute(
                         "INSERT INTO kernel_budget_samples(token,execution_id,reason) VALUES(?,?,'sampling')",
                         (token, execution_id))
@@ -148,6 +233,7 @@ class SupervisionMixin:
                 # Publish ownership before COMMIT, retire only after a proven
                 # rollback. Interrupted/uncertain COMMIT keeps its live owner.
                 try:
+                    self._assert_connection_usable()
                     marker = self._connection.execute(
                         "SELECT token FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()
                 except Exception:
@@ -165,54 +251,198 @@ class SupervisionMixin:
         return token
 
     def _finish_budget_sample(self, token: str, execution_id: str, envelope: BudgetEnvelope,
-                              *, timeout_seconds: float = .1, _owner=None) -> BudgetEnvelope:
-        with self._control_lock(timeout_seconds):
-            with self._transaction(timeout_seconds=timeout_seconds,
+                              *, timeout_seconds: float = .1, _owner=None,
+                              _capture_lease: ExecutionLease | None = None,
+                              _entry_lease: ExecutionLease | None = None) -> BudgetEnvelope:
+        if _owner is not None and _entry_lease is None:
+            _entry_lease = getattr(_owner, '_entry_publication_lease', None)
+        if _entry_lease is not None:
+            from .budget_capture import _KernelBudgetCapture
+            if (type(_entry_lease) is not ExecutionLease
+                    or _entry_lease.execution_id != execution_id or _capture_lease is not None
+                    or type(_owner) is not _KernelBudgetCapture or _owner.kernel is not self
+                    or _owner.execution_id != execution_id or not _owner._lock._is_owned()):
+                raise CASConflictError('entry publication requires its exact live lease and owner')
+        if _capture_lease is not None:
+            from .budget_capture import _KernelBudgetCapture
+            if (type(_owner) is not _KernelBudgetCapture or _owner.kernel is not self
+                    or _owner.execution_id != execution_id or not _owner._lock._is_owned()):
+                raise CASConflictError('serialized budget capture requires its locked owner')
+            _owner._serialized_mode = True
+        deadline = time.monotonic() + timeout_seconds
+        def remaining():
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise TimeoutError('budget receipt exhausted its original window')
+            return value
+        captured_json = (_encode_budget_receipt(envelope, deadline)
+                         if _capture_lease is None else None)
+        with self._control_lock(remaining()), self._entry_publication_rollback_guard():
+            with self._transaction(timeout_seconds=remaining(), strict_deadline=deadline,
                                    _observe_clock=False) as (connection, _):
+                if _capture_lease is not None:
+                    # This mode is a new observation, never a replay. Its
+                    # already committed marker survives an interrupted sample
+                    # or transaction; a captured owner must use normal ACK
+                    # recovery instead of silently sampling a second time.
+                    if (_capture_lease.execution_id != execution_id or _owner is None
+                            or self._budget_sample_owners.get(token) is not _owner
+                            or _owner._pending != (token, None)
+                            or _owner._serialized_sample_started):
+                        raise CASConflictError('serialized budget capture owner differs')
+                    marker = connection.execute(
+                        'SELECT execution_id,reason FROM kernel_budget_samples WHERE token=?',
+                        (token,)).fetchone()
+                    if marker is None or tuple(marker) != (execution_id, 'sampling'):
+                        raise CASConflictError('serialized budget capture marker differs')
+                    from .._inspection import InspectionBudget
+                    from .completion_clock import _read_floor
+                    inspection = InspectionBudget(remaining(), None)
+                    inspection.deadline = deadline
+                    floor = _read_floor(connection, _capture_lease, inspection, owned_token=token,
+                                        _serialized_guard_signal=True)
+                    # This checks the lease against prior committed authority.
+                    # The new sample may reveal expiry; publishing that factual
+                    # observation does not authorize a result or renew a lease.
+                    self._assert_lease(connection, _capture_lease, timestamp=floor, states={'running'})
+                    # BEGIN IMMEDIATE is already held: every accepted floor
+                    # precedes this sample, and no later writer can enter until
+                    # its exact receipt and conservative floor commit together.
+                    # Set before invoking the wall callback. An interruption
+                    # after this point cannot prove that no raw sample exists.
+                    _owner._serialized_sample_started = True
+                    sample = sample_clock(wall_time=self._wall_time())
+                    _owner._serialized_sample = sample
+                    envelope = envelope.recheckpoint(sample=sample)
+                    envelope = envelope.with_clock_floor(replace(sample, wall_at=max(
+                        floor, envelope.checkpoint.wall_at)))
+                    _owner._serialized_fact = envelope
+                    _owner._captured(token, envelope)
+                    captured_json = _encode_budget_receipt(envelope, deadline)
                 marker = connection.execute(
                     "SELECT execution_id,reason FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()
+                receipt = connection.execute(
+                    "SELECT execution_id,kernel_store_id,input_json,output_json "
+                    "FROM kernel_budget_sample_receipts WHERE token=?", (token,)).fetchone()
                 limits = connection.execute(
                     "SELECT envelope_json FROM kernel_execution_limits WHERE execution_id=?",
                     (execution_id,)).fetchone()
                 if limits is None:
                     raise BudgetClockUnknownError("budget sampling requires admitted execution limits")
+                if (len(limits[0]) > 256 * 1024
+                        or len(limits[0].encode('utf-8')) > 256 * 1024):
+                    raise BudgetClockUnknownError('canonical budget exceeds receipt capacity')
                 canonical = BudgetEnvelope.from_dict(json.loads(limits[0]))
+                if _entry_lease is not None:
+                    if (self._budget_sample_owners.get(token) is not _owner
+                            or _owner._pending != (token, envelope)):
+                        raise CASConflictError('entry publication sample owner differs')
+                    row = self._assert_lease(connection, _entry_lease,
+                        timestamp=self._advance_clock(connection), states={'running'})
+                    admission = connection.execute(
+                        'SELECT entry_state,entry_attempt,entry_fence FROM kernel_execution_limits '
+                        'WHERE execution_id=?', (execution_id,)).fetchone()
+                    if tuple(admission) != ('pending', _entry_lease.attempt, _entry_lease.fence):
+                        raise CASConflictError('entry publication requires exact pending admission')
+                    self._assert_completion_admission(connection, _entry_lease)
+                    self._authorize_managed_operation(connection, execution_id,
+                        timestamp=self._advance_clock(connection), operation='handler entry publication')
+                    # Publish the cutoff with its sampling receipt. Entry
+                    # remains pending until the separate invocation handshake.
+                    canonical, _ = self._merge_handler_entry_budget(
+                        connection, row, _entry_lease, envelope)
                 if marker is None:
-                    # Only a retained live owner that attempted this exact ACK may
-                    # reconcile interruption after COMMIT. A new Kernel cannot.
-                    if (_owner is None or self._budget_sample_owners.get(token) is not _owner
-                            or _owner._ack_token != token):
-                        raise CASConflictError("budget sampling token has no matching owner")
-                    retained, committed = envelope.checkpoint, canonical.checkpoint
-                    common = ClockCheckpoint(0., max(retained.elapsed_at, committed.elapsed_at),
-                        committed.domain_id, committed.domain_scope, committed.unknown_reason)
-                    committed_floor = committed.effective_time(common)
-                    retained_floor = retained.effective_time(common)
-                    if (committed_floor is None or retained_floor is None
-                            or committed_floor < retained_floor):
-                        raise CASConflictError("committed budget floor does not acknowledge captured fact")
+                    if _owner is not None and (
+                            self._budget_sample_owners.get(token) is not _owner
+                            or _owner._ack_token != token
+                            or _owner._pending != (token, envelope)):
+                        raise CASConflictError('budget acknowledgement belongs to another live owner')
+                    # A higher clock floor cannot identify the operation that
+                    # published it. Replay needs this token's exact immutable
+                    # receipt, including after the original process exited.
+                    if (receipt is None or tuple(receipt[:3]) !=
+                            (execution_id, self._completion_clock_store_id, captured_json)):
+                        raise CASConflictError("budget sample has no matching acknowledgement receipt")
+                    if len(receipt[3].encode('utf-8')) > 256 * 1024:
+                        raise BudgetClockUnknownError('published budget sample exceeds receipt capacity')
+                    acknowledged = BudgetEnvelope.from_dict(json.loads(receipt[3]))
+                    if (acknowledged.constraints != envelope.constraints
+                            or acknowledged.started_at != envelope.started_at):
+                        raise CASConflictError("budget acknowledgement receipt differs from captured fact")
+                    # Keep the historical ACK distinct from any subsequently
+                    # published canonical floor returned to this live caller.
+                    canonical = canonical.with_clock_floor(acknowledged.checkpoint)
                 else:
-                    if tuple(marker) != (execution_id, "sampling"):
+                    if receipt is not None or tuple(marker) != (execution_id, "sampling"):
                         raise CASConflictError("budget sampling token has no matching owner")
                     canonical = canonical.with_clock_floor(envelope.checkpoint)
+                    published_json = _encode_budget_receipt(
+                        envelope.with_clock_floor(canonical.checkpoint), deadline)
+                    connection.execute(
+                        "INSERT INTO kernel_budget_sample_receipts "
+                        "(token,execution_id,kernel_store_id,input_json,output_json) VALUES(?,?,?,?,?)",
+                        (token, execution_id, self._completion_clock_store_id, captured_json, published_json))
                     connection.execute("UPDATE kernel_execution_limits SET envelope_json=? WHERE execution_id=?",
-                                       (encode_json(canonical.to_dict()), execution_id))
+                                       (_encode_budget_receipt(canonical, deadline), execution_id))
                     connection.execute("DELETE FROM kernel_budget_samples WHERE token=? AND execution_id=?",
                                        (token, execution_id))
                     if _owner is not None:
                         _owner._ack_token = token
+                if _entry_lease is not None:
+                    # The exact owned marker has now been removed in this
+                    # transaction. Child admission must still reject every
+                    # other local/ancestor marker and revoked parent; doing
+                    # this before removal would reject our own publication.
+                    # A refusal rolls back the receipt and marker together.
+                    try:
+                        self._assert_child_claim(connection, execution_id, self._advance_clock(connection))
+                    except BudgetClockUnknownError as error:
+                        if (marker is not None and _owner is not None
+                                and type(error) is BudgetClockUnknownError
+                                and error.__cause__ is None
+                                and str(error) == 'budget_clock_sample_unresolved:sampling'):
+                            raise _EntryPublicationSamplingBlocked(
+                                token, envelope, _owner, _entry_lease, connection) from None
+                        raise
                 # The protected observed floor also governs other executions'
                 # Run and lease authority. Publish it with this exact ACK so
                 # wall rollback cannot reopen time through a sibling command.
                 connection.execute(
                     "UPDATE kernel_clock SET watermark=MAX(watermark,?) WHERE singleton=1",
                     (canonical.checkpoint.wall_at,))
-            published = envelope.with_clock_floor(canonical.checkpoint)
+            published = (canonical.with_clock_floor(envelope.checkpoint) if _entry_lease is not None else
+                         envelope.with_clock_floor(canonical.checkpoint))
             if _owner is not None:
                 _owner._acknowledged(token, published)
                 if self._budget_sample_owners.get(token) is _owner:
                     self._budget_sample_owners.pop(token, None)
             return published
+
+    def _retire_unsampled_return_capture(self, owner, *, timeout_seconds: float = .1) -> None:
+        """Remove only a live return guard positively known to precede sampling."""
+        from .budget_capture import _KernelBudgetCapture
+        if (type(owner) is not _KernelBudgetCapture or owner.kernel is not self
+                or not owner._lock._is_owned() or not owner._serialized_mode
+                or owner._serialized_sample_started or owner._pending is None
+                or owner._pending[1] is not None):
+            raise CASConflictError('return capture cannot prove it remained unsampled')
+        token = owner._pending[0]
+        deadline = time.monotonic() + timeout_seconds
+        with self._control_lock(timeout_seconds):
+            with self._transaction(timeout_seconds=max(0., deadline-time.monotonic()),
+                    strict_deadline=deadline, _observe_clock=False) as (connection, _):
+                if self._budget_sample_owners.get(token) is not owner:
+                    raise CASConflictError('unsampled return owner differs')
+                marker = connection.execute(
+                    'SELECT execution_id,reason FROM kernel_budget_samples WHERE token=?',
+                    (token,)).fetchone()
+                if ((marker is not None and tuple(marker) != (owner.execution_id, 'sampling'))
+                        or connection.execute('SELECT token FROM kernel_budget_sample_receipts WHERE token=?',
+                                              (token,)).fetchone() is not None):
+                    raise CASConflictError('unsampled return marker differs')
+                connection.execute('DELETE FROM kernel_budget_samples WHERE token=?', (token,))
+            owner._pending = None
+            self._budget_sample_owners.pop(token, None)
 
     def _finish_received_budget_sample(self, token: str, execution_id: str,
                                        envelope: BudgetEnvelope, *,
@@ -220,8 +450,8 @@ class SupervisionMixin:
         """Finish a positive fact recovered from the bound settlement journal.
 
         Runtime must retain the received checkpoint before calling this path.
-        A missing marker is replayable only when both committed clock floors
-        already acknowledge that fact. This grants no execution authority.
+        A missing marker is replayable only through its exact immutable ACK
+        receipt. This grants no execution authority or sample provenance.
         """
         with self._control_lock(timeout_seconds):
             def remaining():
@@ -238,49 +468,21 @@ class SupervisionMixin:
                     raise TimeoutError("received budget checkpoint owner is busy")
                 try:
                     pending = owner._pending
-                    if (owner.execution_id != execution_id or pending is None
-                            or pending[0] != token or pending[1] is None):
+                    if (owner.kernel is not self or owner.execution_id != execution_id or pending is None
+                            or pending[0] != token or pending[1] is None or pending[1] != envelope):
                         raise CASConflictError("received budget checkpoint conflicts with its live owner")
                     return owner.finish_pending(envelope, timeout_seconds=remaining())
                 finally:
                     owner._lock.release()
-            try:
-                return self._finish_budget_sample(token, execution_id, envelope,
-                    timeout_seconds=remaining())
-            except CASConflictError:
-                # The original ACK can commit before the independent receipt
-                # state changes. Unlike a live caller, cold recovery has no
-                # in-memory _ack_token; the retained receipt owns this replay.
-                with self._transaction(timeout_seconds=remaining(),
-                                       _observe_clock=False) as (connection, _):
-                    marker = connection.execute(
-                        "SELECT token FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()
-                    if marker is not None:
-                        raise
-                    limits = connection.execute(
-                        "SELECT envelope_json FROM kernel_execution_limits WHERE execution_id=?",
-                        (execution_id,)).fetchone()
-                    if limits is None:
-                        raise
-                    canonical = BudgetEnvelope.from_dict(json.loads(limits[0]))
-                    retained, committed = envelope.checkpoint, canonical.checkpoint
-                    common = ClockCheckpoint(0., max(retained.elapsed_at, committed.elapsed_at),
-                        committed.domain_id, committed.domain_scope, committed.unknown_reason)
-                    committed_floor = committed.effective_time(common)
-                    retained_floor = retained.effective_time(common)
-                    clock = connection.execute(
-                        "SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
-                    if (committed_floor is None or retained_floor is None
-                            or committed_floor < retained_floor or clock is None
-                            or clock[0] < retained.wall_at):
-                        raise CASConflictError("committed clock floors do not acknowledge received fact")
-                    return envelope.with_clock_floor(committed)
+            return self._finish_budget_sample(token, execution_id, envelope,
+                timeout_seconds=remaining())
 
     def _sample_budget(self, execution_id: str, envelope: BudgetEnvelope, *,
-                       timeout_seconds: float = .1, _owner=None) -> BudgetEnvelope:
+                       timeout_seconds: float = .1, _owner=None, _sample=None, _lease=None) -> BudgetEnvelope:
         if _owner is None:
             from .budget_capture import _KernelBudgetCapture
-            return _KernelBudgetCapture(self, execution_id)(envelope, timeout_seconds=timeout_seconds)
+            return _KernelBudgetCapture(self, execution_id, sample=_sample, lease=_lease)(
+                envelope, timeout_seconds=timeout_seconds)
         deadline = time.monotonic() + timeout_seconds
         unresolved = None
         while True:
@@ -290,14 +492,17 @@ class SupervisionMixin:
                     raise unresolved
                 raise BudgetClockUnknownError("budget_clock_sample_unresolved:sampling")
             token, sampled = None, None
+            begin_failure = []
             try:
-                with self._control_lock(remaining):
+                with self._control_lock(remaining, _admission_failure=begin_failure):
                     # A previous call may have expired while still owning a
                     # captured fact. Drain only those exact retained owners.
                     self._drain_budget_samples(deadline)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError("Kernel control admission budget elapsed")
+                        # Preserve the actual admission expiry as the cause
+                        # while the catch below retains the original SQL refusal.
+                        raise _BudgetSamplingAdmissionTimeout("Kernel control admission budget elapsed")
                     self._assert_budget_clock(self._connection, execution_id)
                     limits = self._connection.execute(
                         "SELECT envelope_json FROM kernel_execution_limits WHERE execution_id=?",
@@ -305,18 +510,26 @@ class SupervisionMixin:
                     if limits is not None:
                         canonical = BudgetEnvelope.from_dict(json.loads(limits[0]))
                         envelope = envelope.with_clock_floor(canonical.checkpoint)
-                        envelope = envelope.recheckpoint(
-                            sample=sample_clock(wall_time=envelope.checkpoint.wall_at))
-                        view = envelope.view(sample=envelope.checkpoint)
-                        if view.remaining_work_seconds is not None and view.remaining_work_seconds <= 0:
-                            return envelope
-                    token = self._begin_budget_sample(execution_id, timeout_seconds=remaining, _owner=_owner)
+                    # Even an already expired local constraint can project a
+                    # later clock floor. Register before sampling so a sibling
+                    # return cannot pass that observation before its floor is
+                    # published (or the unresolved marker remains visible).
+                    token = self._begin_budget_sample(execution_id, timeout_seconds=remaining,
+                                                      _owner=_owner, _lease=_lease,
+                                                      _begin_failure=begin_failure)
                     clock = self._connection.execute(
                         "SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
                     if clock is None:
                         raise RuntimeError("kernel logical clock row is missing")
-                    wall = max(self._wall_time(), self._number(clock[0], "clock watermark", minimum=0.0))
-                    sampled = envelope.recheckpoint(sample=sample_clock(wall_time=wall))
+                    if _sample is None:
+                        wall = max(self._wall_time(), self._number(clock[0], "clock watermark", minimum=0.0))
+                        observed = sample_clock(wall_time=wall)
+                    else:
+                        from dataclasses import replace
+                        observed = _sample()
+                        observed = replace(observed, wall_at=max(observed.wall_at,
+                            self._number(clock[0], 'clock watermark', minimum=0.0)))
+                    sampled = envelope.recheckpoint(sample=observed)
                     _owner._captured(token, sampled)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -324,11 +537,36 @@ class SupervisionMixin:
                     return self._finish_budget_sample(
                         token, execution_id, sampled, timeout_seconds=remaining, _owner=_owner)
             except BaseException as exc:
+                # The transaction and surrounding control scope have both
+                # unwound. Preserve only the exact idle-connection BEGIN
+                # refusal; body, commit and cleanup failures grant no proof.
+                from .budget_capture import _CleanBudgetBeginRefusal, _KernelBudgetCapture
+                if (len(begin_failure) == 1 and begin_failure[0][0] is exc
+                        and begin_failure[0][1] is self._connection
+                        and ((type(exc) is sqlite3.OperationalError and is_sqlite_contention(exc))
+                             or type(exc) is _ControlAdmissionTimeout)
+                        and exc.__cause__ is None and exc.__context__ is None
+                        and self._transaction_cleanup_unknown is None
+                        and token is None and type(_owner) is _KernelBudgetCapture
+                        and _owner.kernel is self and _owner.execution_id == execution_id
+                        and _owner._lock._is_owned()
+                        and _owner._pending is None
+                        and getattr(exc, 'budget_sample_token', None) is None
+                        and getattr(exc, 'budget_sample_envelope', None) is None
+                        and getattr(exc, 'budget_sample_owner', None) is None):
+                    exc._sdk_clean_budget_begin_refusal = _CleanBudgetBeginRefusal(
+                        self, execution_id, _owner, begin_failure[0][1], exc)
                 if token is not None:
                     exc.budget_sample_token = token
                     exc.budget_sample_envelope = sampled
                     exc.budget_sample_owner = _owner
                     raise
+                if (isinstance(exc, _ControlAdmissionTimeout) and unresolved is not None
+                        and exc.__cause__ is None):
+                    # The control scope never yielded, and its finally block
+                    # completed normally. No new sample or cleanup uncertainty
+                    # was introduced by this short admission window.
+                    raise unresolved from exc
                 if (isinstance(exc, TimeoutError) and unresolved is not None
                         and getattr(exc, "budget_sample_token", None) is None):
                     # Admission expiry cannot replace uncertainty already
@@ -365,10 +603,10 @@ class SupervisionMixin:
 
     def supervision_status(self, execution_id: str, *, timeout_seconds: float = .1) -> dict[str, Any]:
         """Read current authority and progress without creating a control row."""
-        with self._control_lock(timeout_seconds):
+        with self._readonly_connection(timeout_seconds) as connection:
             # One scalar snapshot binds entry confirmation to the actual
             # execution identity, including writes from a native worker.
-            row = self._connection.execute(
+            row = connection.execute(
                 "SELECT e.execution_id,e.attempt,e.fence,e.state,e.revision,"
                 "l.entry_state,l.entry_attempt,l.entry_fence,"
                 "s.attempt AS supervision_attempt,s.fence AS supervision_fence,"
@@ -452,6 +690,21 @@ class SupervisionMixin:
                     "progress_revision": progress_revision, "episode_id": episode_id,
                     "policy_version": policy_version}
 
+    def _stall_policy_selected(self, execution_id: str, *, attempt: int, fence: int,
+                               policy_version: str, timeout_seconds: float) -> bool:
+        """Confirm a committed selection for the exact, still-live lease."""
+        with self._control_lock(timeout_seconds):
+            row = self._connection.execute(
+                "SELECT e.lease_expires_at,c.watermark FROM kernel_executions e "
+                "JOIN kernel_supervision s ON s.execution_id=e.execution_id "
+                "AND s.attempt=e.attempt AND s.fence=e.fence "
+                "JOIN kernel_clock c ON c.singleton=1 WHERE e.execution_id=? "
+                "AND e.attempt=? AND e.fence=? AND e.state='running' AND s.policy_version=?",
+                (execution_id, attempt, fence, policy_version),
+            ).fetchone()
+            return row is not None and row["lease_expires_at"] > max(
+                self._wall_time(), self._number(row["watermark"], "clock watermark", minimum=0.0))
+
     def set_stall_policy(self, execution_id: str, *, attempt: int, fence: int,
                          policy_version: str, timeout_seconds: float = .1) -> dict[str, Any]:
         """Replace optional disposition authority without altering execution facts."""
@@ -496,14 +749,14 @@ class SupervisionMixin:
             return {"state": "confirmed", "cleared": True}
 
     def get_execution_limits(self, execution_id: str, *, timeout_seconds: float = .1) -> dict[str, Any] | None:
-        with self._control_lock(timeout_seconds):
-            row = self._connection.execute(
+        with self._readonly_connection(timeout_seconds) as connection:
+            row = connection.execute(
                 "SELECT * FROM kernel_execution_limits WHERE execution_id=?", (execution_id,)
             ).fetchone()
             if row is None:
                 return None
             try:
-                self._assert_budget_clock(self._connection, execution_id)
+                self._assert_budget_clock(connection, execution_id)
                 clock_status, reason = "trusted", None
             except BudgetClockUnknownError as error:
                 clock_status, reason = "unknown", str(error)
@@ -527,6 +780,22 @@ class SupervisionMixin:
 
     @staticmethod
     def _run_budget(connection, execution_id: str, envelope: BudgetEnvelope) -> BudgetEnvelope:
+        row = connection.execute("SELECT command_json FROM kernel_executions WHERE execution_id=?", (execution_id,)).fetchone()
+        if row is not None:
+            command = ExecutionCommandV2.from_dict(json.loads(row[0]))
+            if command.deadline_at is not None:
+                origin = "command:" + execution_id
+                prior = next((item for item in envelope.constraints if item.origin_id == origin), None)
+                if prior is not None and prior.source != "tool":
+                    raise ValueError("command deadline origin conflicts with inherited constraint")
+                constraint = DeadlineConstraint(origin, "tool", command.deadline_at)
+                if prior is not None:
+                    constraint = DeadlineConstraint(origin, "tool", min(prior.deadline_at, constraint.deadline_at),
+                                                    prior.reserve_seconds)
+                envelope = BudgetEnvelope(
+                    tuple(item for item in envelope.constraints if item.origin_id != origin) + (constraint,),
+                    envelope.checkpoint, envelope.started_at,
+                )
         control = connection.execute(
             "SELECT c.run_id,c.deadline_at FROM kernel_managed_executions m "
             "JOIN kernel_run_controls c ON c.run_id=m.run_id WHERE m.execution_id=?",
@@ -565,6 +834,7 @@ class SupervisionMixin:
         with self._transaction(timeout_seconds=timeout_seconds) as (connection, timestamp):
             self._assert_budget_clock(connection, lease.execution_id)
             self._assert_lease(connection, lease, timestamp=timestamp, states={"running"})
+            self._assert_completion_admission(connection, lease)
             self._assert_child_claim(connection, lease.execution_id, timestamp)
             self._authorize_managed_operation(
                 connection, lease.execution_id, timestamp=timestamp, operation="handler entry admission"
@@ -575,8 +845,11 @@ class SupervisionMixin:
             if (existing is not None and existing["entry_state"] == "pending"
                     and (existing["entry_attempt"], existing["entry_fence"]) != (lease.attempt, lease.fence)):
                 raise BudgetClockUnknownError("entry_confirmation_pending: original handler entry is unresolved")
+            # Use the clock observation already published and checked for this
+            # transaction. A second raw wall read could otherwise escape in a
+            # pending entry without reaching the shared watermark.
             envelope = (BudgetEnvelope.from_dict(json.loads(existing["envelope_json"]))
-                        if existing is not None else BudgetEnvelope((), sample_clock(wall_time=self._wall_time())))
+                        if existing is not None else BudgetEnvelope((), sample_clock(wall_time=timestamp)))
             envelope = self._run_budget(connection, lease.execution_id, envelope).recheckpoint(
                 sample=sample_clock(wall_time=envelope.checkpoint.wall_at))
             origin = "execution:" + lease.execution_id
@@ -585,7 +858,10 @@ class SupervisionMixin:
                 raise ValueError("execution origin conflicts with inherited constraint")
             if existing is not None and existing["entry_state"] == "confirmed" and cutoff is None:
                 raise BudgetClockUnknownError("confirmed handler entry has no original execution cutoff")
-            state = "confirmed" if cutoff is not None and not pending else "pending"
+            # A retained cutoff can be checkpointed before the worker entry
+            # acknowledgement. Re-preparation is not that acknowledgement.
+            was_pending = existing is not None and existing["entry_state"] == "pending"
+            state = "confirmed" if cutoff is not None and not pending and not was_pending else "pending"
             if existing is None:
                 connection.execute(
                     "INSERT INTO kernel_execution_limits(execution_id,envelope_json,entry_state,entry_attempt,entry_fence) "
@@ -616,6 +892,7 @@ class SupervisionMixin:
             raise TypeError("budget must be a BudgetEnvelope")
         with self._transaction(timeout_seconds=timeout_seconds) as (connection, timestamp):
             row = self._assert_lease(connection, lease, timestamp=timestamp, states={"running"})
+            self._assert_completion_admission(connection, lease)
             if not pending:
                 self._assert_budget_clock(connection, lease.execution_id)
                 self._assert_child_claim(connection, lease.execution_id, timestamp)

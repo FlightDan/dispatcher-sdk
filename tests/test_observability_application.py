@@ -342,6 +342,39 @@ class ObservabilityApplicationTests(unittest.TestCase):
             if runtime is not None:
                 runtime.close()
 
+    def test_unknown_return_is_not_timed_out_by_later_wall_observation(self):
+        class Clock:
+            value = time.time()
+            def __call__(self):
+                return self.value
+        clock = Clock()
+
+        def handler(payload, context):
+            return {'finished': True}
+
+        handler.__execution_kernel_revision__ = 'unknown-return-later-wall-v1'
+
+        def unavailable_return_observation(outcome, context, **options):
+            # The return boundary was still within budget. Only subsequent
+            # bookkeeping observes expiry; it cannot date the original return.
+            clock.value += 3
+            self.assertEqual(context.budget.remaining_work_seconds, 0)
+            outcome['completion_time_known'] = False
+            outcome['completion_time_error'] = 'injected unavailable return observation'
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with Kernel.open_sqlite(Path(temporary)/'kernel.sqlite3', {'work': handler},
+                    isolation_mode='thread', now=clock) as runtime:
+                command = runtime.command('work', execution_id='work', idempotency_key='work',
+                    correlation_id='test', payload={}, timeout_seconds=2)
+                runtime.submit(command)
+                with patch('dispatcher_sdk.execution_kernel.runtime._capture_completion_time',
+                        side_effect=unavailable_return_observation):
+                    result = runtime.run_once()
+                self.assertIsNone(result.result)
+                runtime.recover_completions(timeout_seconds=.5)
+                self.assertIsNone(runtime.kernel.get('work').result)
+
     def test_thread_wall_forward_exhaustion_does_not_commit_success(self):
         class Clock:
             value = time.time()
@@ -354,12 +387,13 @@ class ObservabilityApplicationTests(unittest.TestCase):
             return {'remaining': context.budget.remaining_work_seconds}
 
         advance_wall.__execution_kernel_revision__ = 'wall-forward-v1'
-        with tempfile.TemporaryDirectory() as temporary:
-            with Kernel.open_sqlite(Path(temporary)/'kernel.sqlite3', {'advance': advance_wall},
-                        isolation_mode='thread', now=clock) as runtime:
-                command = runtime.command('advance', execution_id='advance', idempotency_key='advance',
-                    correlation_id='test', payload={}, timeout_seconds=2)
-                runtime.submit(command)
+        temporary = retained_directory('sdk-wall-forward-exhaustion-')
+        with Kernel.open_sqlite(temporary/'kernel.sqlite3', {'advance': advance_wall},
+                    isolation_mode='thread', now=clock) as runtime:
+            command = runtime.command('advance', execution_id='advance', idempotency_key='advance',
+                correlation_id='test', payload={}, timeout_seconds=2)
+            runtime.submit(command)
+            try:
                 result = runtime.run_once()
                 deadline = time.monotonic() + 10
                 while result.result is None and time.monotonic() < deadline:
@@ -368,6 +402,21 @@ class ObservabilityApplicationTests(unittest.TestCase):
                 self.assertIsNotNone(result.result)
                 self.assertEqual(result.result.status, 'timed_out')
                 self.assertEqual(result.result.error.code, 'handler_timeout')
+            finally:
+                evidence = {'snapshot': runtime.kernel.get('advance').to_dict(),
+                    'settlement_error': runtime._settlement_error,
+                    'observation_error': runtime._observation_error}
+                for name, read in (
+                    ('observation', lambda: runtime.observe('advance', timeout=1)),
+                    ('settlements', lambda: runtime._settlement_journal.inspect('advance', timeout_seconds=1))):
+                    try:
+                        evidence[name] = read()
+                    except Exception as error:
+                        evidence[name] = {'error_type': type(error).__name__, 'error': str(error)[:1024]}
+                path = temporary/'evidence.json'
+                path.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+                print('wall_forward_exhaustion_evidence=' + str(path), flush=True)
+
 
 
 if __name__ == '__main__':

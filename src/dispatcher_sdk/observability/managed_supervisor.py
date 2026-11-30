@@ -21,6 +21,7 @@ import uuid
 
 from .contracts import ManagedStallOptions
 from ..durability import configure_sqlite_connection
+from ..execution_kernel._managed_claims import run_control_row
 from ..orchestrator.inbox import NotificationInbox, _number
 from .._sqlite_admission import retry_sqlite_admission
 from ..storage_connection import connect as storage_connect
@@ -219,9 +220,11 @@ class ManagedStallSupervisor:
         self._storage_timeout = dispatcher.runtime.observation_options.write_timeout
         self.runtime = InProcessRuntime(str(dispatcher.path), {_HANDLER: handler},
             isolation_mode="process", durability=dispatcher.runtime.durability,
+            observation_path=str(dispatcher.path) + ".managed-stalls.observations.sqlite3",
             observation_options=dispatcher.runtime.observation_options,
             process_memory_limit_bytes=options.memory_limit_bytes, allow_children=False,
-            child_capacity=options.capacity, worker_id=self._owner)
+            child_capacity=options.capacity, worker_id=self._owner,
+            enable_stall_supervisor=False)
         self.runtime._process_cleanup_observer = self._cleanup_receipt
         try:
             self.inbox = _SupervisorInbox(dispatcher.path, durability=self.runtime.durability,
@@ -896,8 +899,7 @@ class ManagedStallSupervisor:
             try:
                 budget.install(connection)
                 connection.execute("BEGIN")
-                row = connection.execute("SELECT run_id,control_epoch,generation,state,max_claims,claims_used,deadline_at "
-                    "FROM kernel_run_controls WHERE run_id=?", (run_id,)).fetchone()
+                row = run_control_row(connection, run_id)
                 if row is None:
                     control = None
                 else:

@@ -46,13 +46,14 @@ _CAVEATS = [
 
 _OWNED_PREFIXES = (
     "sdk_", "kernel_", "notification_inbox_", "cancellation_", "sandbox_",
-    "runtime_sandbox_",
+    "runtime_sandbox_", "settlement_", "obs_",
 )
 
 # Payload columns known to current SDK stores.  Values are measured as stored
 # SQLite bytes.  JSON is never decoded by this inspector.
 _PAYLOAD_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "sdk_commands": (("response", "command_receipts"),),
+    "sdk_managed_commands": (("response", "managed_command_receipts"),),
     "sdk_events": (("payload", "event_payloads"),),
     "sdk_executions": (("command", "execution_commands"),),
     "sdk_outbox": (("payload", "outbox_payloads"), ("last_error", "outbox_errors")),
@@ -73,6 +74,12 @@ _PAYLOAD_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("recovery_reason", "kernel_recovery_reasons"),
     ),
     "kernel_events": (("data_json", "kernel_event_payloads"),),
+    "kernel_budget_sample_receipts": (
+        ("input_json", "budget_sample_inputs"),
+        ("output_json", "budget_sample_outputs"),
+    ),
+    "kernel_execution_limits": (("envelope_json", "execution_budget_limits"),),
+    "kernel_lifecycle_outbox": (("payload_json", "lifecycle_outbox_payloads"),),
     "kernel_result_outbox": (
         ("result_json", "kernel_result_outbox_payloads"),
         ("last_error_json", "kernel_result_outbox_errors"),
@@ -81,6 +88,10 @@ _PAYLOAD_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("request_json", "effect_requests"), ("response_json", "effect_responses"),
     ),
     "kernel_effect_events": (("data_json", "effect_event_payloads"),),
+    "settlement_records": (("evidence_json", "settlement_records"),),
+    "settlement_notes": (("evidence_json", "settlement_notes"),),
+    "obs_events": (("details_json", "observation_events"),),
+    "obs_tails": (("tails_json", "observation_tails"),),
     "notification_inbox_messages": (
         ("payload", "inbox_payloads"), ("last_error", "inbox_errors"),
         ("settlement", "inbox_settlements"),

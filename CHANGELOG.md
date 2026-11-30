@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.8.0
+
+- Add declarative Agent Control (`dispatcher_sdk.agents`, `AgentApp`,
+  `ApplicationSpec`, `AgentHost`, `AgentClient`, `dispatcher-agents` CLI):
+  task and service invocations, automatic dependency graphs, dynamic groups,
+  explicit rework routing, goal validation, persistent keyed sessions,
+  additive `AgentApp` reopen and live `update_config()`, canonical path plus
+  `.sdk-workspace-id` workspace continuity, native OpenCode activity tracking,
+  and scoped token/turn/call budgets.
+- Return the specified invocation's result from Agent IPC wait, add a separate
+  Run wait and read-only invocation discovery in the host, client and CLI, and
+  resume retained Runtime cleanup within caller close timeouts.
+- Add single-engine hybrid mounting and programmable supervision:
+  `@sdk_handler(isolation="thread"|"process")`, `Runtime.register_handlers()`,
+  shared-engine `Orchestrator.mount_agents()` / `Dispatcher.mount_agents()`
+  returning `MountedAgents` without an inner `execution.sqlite3`, unconditional
+  `NativeActivity` forwarding to outer `ObservationJournal`, and expanded
+  `SUPPORTED_METRICS` / `SUPPORTED_ACTIONS`.
+- Upgrade Kernel storage to schema 19 (preserving Orchestrator schema 6 and
+  Settlement Journal schema 4 / v8 provenance delivery), adding true WAL
+  single-writer / per-thread `mode=ro` reader pooling (`SQLiteWALPool`),
+  `durability="tiered"` with explicit settlement and close sync barriers,
+  zero-write `HandlerContext.budget` with explicit `checkpoint_budget()`,
+  lock-free `cancelled()`, adaptive empty-queue anti-stampede backoff with fast
+  `wake()`, and bounded `entry_admission_timeout` control redelivery that does
+  not consume business `RetryPolicy.max_attempts`.
+- Add 4 KiB `sdk_content_objects` deduplication, single-copy
+  `application_state` references in `sdk_events`, streaming SQL retention,
+  default Tier-1 idle internal-ledger pruning, opt-in Tier-2
+  `RetentionPolicy.sliding_window(...)` with `CommandReceiptExpired` tombstones
+  and 5-store `prune_storage_lifecycle(...)`, 64 KiB
+  `MAX_APPLICATION_STATE_BYTES` enforcement (`ApplicationStateTooLargeError`),
+  controlled live `Orchestrator.upgrade_run(...)`, and per-handler
+  `handler-v1:` command bindings.
+
 ## 0.7.3
 
 - Add explicit copy upgrades to Kernel schema 12, Orchestrator schema 6 and

@@ -19,7 +19,7 @@ class StateStorageTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / "orchestrator.db"
         self.kernel = SQLiteKernel(Path(self.tmp.name) / "kernel.db")
         self.addCleanup(self.kernel.close)
-        self.sdk = Orchestrator(self.path, self.kernel)
+        self.sdk = Orchestrator(self.path, self.kernel, max_application_state_bytes=None)
         self.sdk.create_run("run", command_id="create")
         # High entropy fixture: a compression-only change cannot meet the budget.
         self.blob = "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(8192))

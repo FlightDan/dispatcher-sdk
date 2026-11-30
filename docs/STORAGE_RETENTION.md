@@ -1,7 +1,6 @@
 # Storage retention and maintenance APIs
 
-These APIs describe the current development tree, not an already published
-release. New Orchestrator stores use schema 6 and Kernel stores use schema 12;
+These APIs ship in the `0.8.0` release. New Orchestrator stores use schema 6 and Kernel stores use schema 19;
 Kernel commands/results remain protocol V2.
 Settlement Journal schema 4 supports separate, explicit lifecycle receipt
 pruning after a Kernel generation has been durably retired. This deletes the
@@ -14,10 +13,14 @@ than the capabilities implemented here.
 ## Content-addressed state
 
 Application state, input, definition, decision events and recovery decisions use
-a typed internal codec. Values of at least 64 KiB are stored by digest in the
-same SQLite transaction. Stable large children are reused even when a sibling
-changes. Historical revisions and events share these objects. Small references
-and revision metadata still grow with the number of commits.
+a typed internal codec. Values of at least 4 KiB (`DEFAULT_THRESHOLD = 4096`)
+are stored by digest in `sdk_content_objects` in the same SQLite transaction,
+and `sdk_events` reference a single copy of `application_state`. Stable large
+children are reused even when a sibling changes, and `OrchestratorHost` pairs
+Tier-1 idle internal ledger pruning (`prune_internal_transport_ledgers`) with
+opt-in Tier-2 `RetentionPolicy.sliding_window(...)` and 5-store
+`prune_storage_lifecycle(...)` compaction. Historical revisions and events share these objects. Small references
+and revision metadata still grow with the number of commits unless Tier-2 sliding retention is configured.
 
 Public Run, history, event and receipt reads return the original logical JSON;
 command fingerprints retain their original semantics. Missing objects, modified

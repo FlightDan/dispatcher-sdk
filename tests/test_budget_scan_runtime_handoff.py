@@ -15,6 +15,8 @@ class BudgetScanRuntimeHandoffTests(unittest.TestCase):
         runtime._recover_script_output = lambda deadline: None
         runtime._lifecycle_lock = threading.RLock()
         runtime._closed = False
+        runtime._delivery_activation = None
+        runtime._stop_requested = threading.Event()
         runtime._budget_scan_continuation = None
         runtime.isolation_mode = 'process'
         runtime.worker_id = 'worker'
@@ -52,6 +54,8 @@ class BudgetScanRuntimeHandoffTests(unittest.TestCase):
         runtime._recover_script_output = lambda deadline: None
         runtime._lifecycle_lock = threading.RLock()
         runtime._closed = False
+        runtime._delivery_activation = None
+        runtime._stop_requested = threading.Event()
         runtime._budget_scan_continuation = (('old',), {'predicate': {'revisions': ['old']}, 'after': [1, 'blocked']})
         runtime.isolation_mode = 'process'
         runtime.worker_id = 'worker'

@@ -32,6 +32,7 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
         runtime.kernel._complete_sdk_result.return_value = SimpleNamespace(state='failed', revision=2)
         runtime._settlement_journal = Mock()
         runtime._settlement_journal.record.side_effect = lambda lease, result, evidence, **kwargs: {'evidence': evidence}
+        runtime._pending_parent_budget_owners = {}
         runtime._pending_settlements = Mock()
         runtime._pending_settlements.retain.return_value = ('exec', 1, 2)
         runtime._received_budget_checkpoints = Mock(return_value=[])
@@ -42,6 +43,8 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
         runtime._diagnostic_pending_lock = threading.Lock()
         runtime._diagnostic_unknown_handoffs = set()
         runtime._diagnostic_handoff_cursor = None
+        runtime._delivery_reconciler = None
+        runtime._delivery_cursor = None
         runtime._closed = False
         return runtime
 
@@ -83,20 +86,31 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                     def resume(self):
                         start = time.monotonic()
                         entry_times.append(start)
-                        envelope = BudgetEnvelope((), sample_clock(), time.time()).to_dict()
+                        entered_sample = sample_clock()
+                        envelope = BudgetEnvelope((), entered_sample, entered_sample.wall_at).enter_handler(
+                            5, origin_id='execution:exec', sample=entered_sample).to_dict()
+                        # Match the real worker's completion capture/serialization
+                        # contract; containment alone does not prove a timely result.
+                        completed_budget = BudgetEnvelope.from_dict(envelope)
+                        completed_view = completed_budget.view(sample=completed_budget.checkpoint)
+                        encoded_outcome = json.dumps({'kind': 'ok',
+                            'budget_envelope': envelope,
+                            'completion_time_known': True,
+                            'completed_at': completed_view.observed_at,
+                            '_sdk_completion_budget_view': completed_view.to_dict()})
                         (roots[0] / 'ready').write_text(json.dumps({'worker_pid': 7}))
                         (roots[0] / 'entered.json').write_text(json.dumps({'worker_pid': 7,
                             'budget_envelope': envelope, 'deadline_monotonic': start + 5,
                             'hard_deadline_monotonic': start + 10, 'started_at': time.time()}))
                         if mode != 'missing_return' and (not mode.startswith('watchdog_') or
                                                          mode == 'watchdog_startup_returned'):
-                            completed = {'outcome_json': '{"kind":"ok"}'}
+                            completed = {'outcome_json': encoded_outcome}
                             if mode != 'timestamp_missing':
                                 completed['completed_monotonic'] = ({'timestamp_invalid': 'invalid',
                                     'timestamp_nan': float('nan')}.get(mode, time.monotonic()))
                             (roots[0] / 'returned.json').write_text(json.dumps(completed))
                         if not mode.startswith('watchdog_') or mode == 'watchdog_startup_returned':
-                            (roots[0] / 'outcome.json').write_text('{"kind":"ok"}')
+                            (roots[0] / 'outcome.json').write_text(encoded_outcome)
                     def preserve_worker(self, pid): pass
                     def stop_descendants(self, until): return True
                     def exited(self):
@@ -209,10 +223,9 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                     runtime._bounded_lifecycle = Mock(return_value=nullcontext())
                                     runtime.kernel._positive_duration.return_value = 1
                                     runtime.kernel.get.return_value = SimpleNamespace(attempt=lease.attempt,
-                                        fence=lease.fence, state='running')
-                                    # These real journal operations must durably archive the
-                                    # unknown disposition. Explicitly budget the recovery
-                                    # operation for slow Windows filesystem and SQLite I/O.
+                                        fence=lease.fence, state='running', result=None)
+                                    # Without an exact committed decision, recovery must
+                                    # retain the original unknown fact for reconciliation.
                                     reports = runtime.recover_completions(
                                         timeout_seconds=5, max_record_bytes=512 * 1024)
                                     self.assertEqual(reports[0]['state'], 'unknown')
@@ -220,9 +233,11 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                         settled = runtime._settlement_journal.inspect(
                                             'exec', timeout_seconds=1)
                                         self.assertEqual(len(settled), 1)
-                                        self.assertEqual(settled[0]['state'], 'error')
-                                        self.assertEqual(settled[0]['evidence']['error'],
-                                            'original completion time remains unknown')
+                                        self.assertEqual(settled[0]['state'], 'pending')
+                                        self.assertEqual(settled[0]['deferred']['outcome']['supervisor_return_observation'],
+                                                         result['supervisor_return_observation'])
+                                        self.assertEqual(reports[0]['error'],
+                                            'original completion authority is unconfirmed')
                                     runtime.kernel._complete_sdk_result.assert_not_called()
                                 else:
                                     # When the bounded foreground write cannot commit, recovery

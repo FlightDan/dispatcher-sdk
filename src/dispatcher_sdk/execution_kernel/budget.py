@@ -91,6 +91,7 @@ class ClockCheckpoint:
 
 _PROCESS_CLOCK_ID = f"process:{os.getpid()}:{uuid.uuid4()}"
 _PROCESS_CLOCK_PID = os.getpid()
+_CACHED_LINUX_BOOT_ID: tuple[int, Any, str] | None = None
 
 
 def _windows_boot_sample() -> tuple[str, float] | None:
@@ -128,18 +129,27 @@ def _windows_boot_sample() -> tuple[str, float] | None:
 
 def sample_clock(*, wall_time: float | None = None) -> ClockCheckpoint:
     """Capture native boot continuity, or explicitly limited process continuity."""
-    global _PROCESS_CLOCK_ID, _PROCESS_CLOCK_PID
-    if os.getpid() != _PROCESS_CLOCK_PID:
-        _PROCESS_CLOCK_PID = os.getpid()
-        _PROCESS_CLOCK_ID = f"process:{os.getpid()}:{uuid.uuid4()}"
-    elapsed = time.monotonic()
+    global _PROCESS_CLOCK_ID, _PROCESS_CLOCK_PID, _CACHED_LINUX_BOOT_ID
+    pid = os.getpid()
+    if pid != _PROCESS_CLOCK_PID:
+        _PROCESS_CLOCK_PID = pid
+        _PROCESS_CLOCK_ID = f"process:{pid}:{uuid.uuid4()}"
+    elapsed = None
     domain_id, scope = _PROCESS_CLOCK_ID, "process"
     reason: str | None = "restart_continuity_unavailable"
     try:
-        if hasattr(time, "CLOCK_BOOTTIME"):
-            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-            # Validate the native identifier's representation, without hashing it.
-            uuid.UUID(boot_id)
+        if hasattr(time, "CLOCK_BOOTTIME") and os.name != "nt":
+            reader = Path.read_text
+            cached = _CACHED_LINUX_BOOT_ID
+            if cached is not None and cached[0] == pid and cached[1] is reader:
+                boot_id = cached[2]
+            else:
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+                # Validate the native identifier's representation, without hashing it.
+                uuid.UUID(boot_id)
+                _CACHED_LINUX_BOOT_ID = (pid, reader, boot_id)
+            # Discovery can block. Pair the clocks only after it finishes,
+            # otherwise its delay becomes a premature forward clock floor.
             elapsed = time.clock_gettime(time.CLOCK_BOOTTIME)
             domain_id, scope, reason = f"linux-boot:{boot_id}", "boot", None
         elif os.name == "nt":
@@ -149,6 +159,8 @@ def sample_clock(*, wall_time: float | None = None) -> ClockCheckpoint:
                 scope, reason = "boot", None
     except (OSError, ValueError):
         pass
+    if elapsed is None:
+        elapsed = time.monotonic()
     wall = time.time() if wall_time is None else wall_time
     return ClockCheckpoint(wall, elapsed, domain_id, scope, reason)
 

@@ -81,7 +81,7 @@ class SupervisorCleanupScanTests(unittest.TestCase):
             finally:
                 runtime.close()
 
-    def test_unknown_completion_time_retains_pre_spawn_proof_for_replay(self):
+    def test_unknown_completion_time_retains_pre_spawn_evidence_without_retry_authority(self):
         from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
         from dispatcher_sdk.execution_kernel._process_runtime import _capture_completion_time
         with tempfile.TemporaryDirectory() as root:
@@ -116,46 +116,74 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                 self.assertEqual(record['evidence']['supervisor_not_invoked']['process_creation'], 'not_invoked')
                 self.assertEqual(runtime.kernel.inspect_supervisor_obligations('clock')['obligations'][0]['state'], 'unresolved')
                 runtime.kernel._finish_budget_sample(retained[0][0], 'clock', retained[0][1])
-                settle = runtime._settlement_journal.settle
-                def fail_recorded(record, state, evidence, **kwargs):
-                    if state == 'recorded':
-                        raise TimeoutError('journal acknowledgement lost')
-                    return settle(record, state, evidence, **kwargs)
-                with patch.object(runtime._settlement_journal, 'settle', side_effect=fail_recorded):
-                    deadline = time.monotonic() + 10
-                    reports = []
-                    while runtime.kernel.get('clock').state == 'running':
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        reports.extend(runtime.recover_completions(
-                            timeout_seconds=min(2, remaining), max_record_bytes=256 * 1024 + 1))
-                self.assertEqual(runtime.kernel.get('clock').state, 'queued', reports)
+                # A captured budget sample and a journal pre-spawn observation
+                # cannot authenticate the unknown original completion time.
+                reports = runtime.recover_completions(
+                    timeout_seconds=2, max_record_bytes=256 * 1024 + 1)
+                self.assertTrue(any(report.get('state') == 'unknown' and
+                                    report.get('error') == 'original completion authority is unconfirmed'
+                                    for report in reports), reports)
+                current = runtime.kernel.get('clock')
+                self.assertEqual(current.state, 'running')
+                self.assertEqual((current.attempt, current.fence),
+                                 (record['identity']['attempt'], record['identity']['fence']))
                 pending = runtime._settlement_journal.inspect('clock', timeout_seconds=1)[0]
                 self.assertEqual(pending['state'], 'pending')
-                result_id = pending['evidence']['resolved_result']['result_id']
-                retry = runtime.kernel.claim_and_start('retry-owner', execution_id='clock')
-                self.assertGreater(retry.attempt, pending['identity']['attempt'])
-                # Recovery is bounded and may legitimately leave a receipt
-                # pending on a slow host. Give each attempt enough time for
-                # the exact-result proof and its journal write, then retry.
-                deadline = time.monotonic() + 10
-                reports = []
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    reports.extend(runtime.recover_completions(
-                        timeout_seconds=min(2, remaining), max_record_bytes=256 * 1024 + 1))
-                    replayed = runtime._settlement_journal.inspect('clock', timeout_seconds=1)[0]
-                    if replayed['state'] != 'pending':
-                        break
+                self.assertEqual(pending['evidence']['supervisor_not_invoked'],
+                                 record['evidence']['supervisor_not_invoked'])
+                self.assertNotIn('resolved_result', pending['evidence'])
                 obligation = runtime.kernel.inspect_supervisor_obligations('clock')['obligations'][0]
+                self.assertEqual(obligation['state'], 'unresolved')
+            finally:
+                runtime.close()
+
+    def test_known_pre_spawn_retry_reconciles_lost_journal_ack_before_later_claim(self):
+        from dispatcher_sdk.execution_kernel import _process_runtime
+        with tempfile.TemporaryDirectory() as root:
+            runtime = Kernel.open_sqlite(Path(root) / 'kernel.db', {'work': cleanup_handler}, isolation_mode='process')
+            try:
+                command = runtime.command('work', execution_id='known', idempotency_key='known',
+                    correlation_id='known', timeout_seconds=10, payload={},
+                    retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=0,
+                        backoff_multiplier=1, max_backoff_seconds=0, retry_timeouts=True))
+                runtime.submit(command)
+                settle = runtime._settlement_journal.settle
+                lost = []
+                def lose_ack(record, state, evidence, **kwargs):
+                    if state == 'recorded':
+                        lost.append(record['identity'])
+                        raise TimeoutError('journal acknowledgement lost after Kernel commit')
+                    return settle(record, state, evidence, **kwargs)
+                with patch.object(_process_runtime._BudgetTracker, 'bound', return_value=time.monotonic() - 1), \
+                     patch.object(runtime._settlement_journal, 'settle', side_effect=lose_ack):
+                    runtime.run_once(execution_id='known')
+                self.assertTrue(lost)
+                self.assertEqual(runtime.kernel.get('known').state, 'queued')
+                pending = runtime._settlement_journal.inspect('known', timeout_seconds=1)[0]
+                self.assertEqual(pending['state'], 'pending')
+                self.assertEqual(lost[0], pending['identity'])
+                self.assertIsNone(pending['deferred'])
+                result_id = pending['result']['result_id']
+                reports = runtime.recover_completions(timeout_seconds=2, max_record_bytes=256 * 1024 + 1)
+                recorded = runtime._settlement_journal.inspect('known', timeout_seconds=1)[0]
+                self.assertEqual(recorded['state'], 'recorded', reports)
+                self.assertEqual(recorded['evidence']['result_id'], result_id)
+                obligation = runtime.kernel.inspect_supervisor_obligations('known')['obligations'][0]
                 self.assertEqual(obligation['resolution']['source'], 'sdk_supervisor_not_invoked')
                 self.assertEqual(obligation['resolution']['result_id'], result_id)
-                replayed = runtime._settlement_journal.inspect('clock', timeout_seconds=1)[0]
-                self.assertEqual(replayed['state'], 'recorded', reports)
-                self.assertEqual(replayed['evidence']['result_id'], result_id)
+                retry = None
+                claim_deadline = time.monotonic() + 2
+                while retry is None and time.monotonic() < claim_deadline:
+                    retry = runtime.kernel.claim_and_start('retry-owner', execution_id='known')
+                    if retry is None:
+                        time.sleep(.01)
+                self.assertIsNotNone(retry)
+                self.assertGreater(retry.attempt, pending['identity']['attempt'])
+                runtime.recover_completions(timeout_seconds=1)
+                self.assertEqual(runtime._settlement_journal.inspect('known', timeout_seconds=1)[0]['evidence']['result_id'], result_id)
+                current = runtime.kernel.get('known')
+                self.assertEqual((current.state, current.attempt, current.fence),
+                                 ('running', retry.attempt, retry.fence))
             finally:
                 runtime.close()
 

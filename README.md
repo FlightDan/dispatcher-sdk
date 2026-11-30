@@ -25,6 +25,8 @@ an interruption. The core uses only Python's standard library and SQLite.
 | Execution observations | Inspect process state, output bytes, model and tool activity, application progress and structured waits. Heartbeats and logs do not count as application progress. |
 | Inherited execution budgets | Carry Run, parent and local deadlines into child work. Recovery retains clock floors and refuses new work while a required clock sample remains unresolved. |
 | Managed stall supervision | Run a registered supervisor handler with reserved capacity, memory limits and an original notice budget. Capacity or memory shortages remain visible; the application decides whether to continue or cancel work. |
+| Declarative Agent control and hybrid mounting | Configure multi-agent DAGs, dynamic groups, rework, sessions and scoped budgets via `AgentApp`, or mount `Orchestrator.mount_agents` onto one shared execution engine. |
+| Tiered durability, sliding retention and live guardrails | Use `durability="tiered"` with settlement sync barriers, 4 KiB content deduplication, `RetentionPolicy.sliding_window`, `Orchestrator.upgrade_run` and a 64 KiB `application_state` guardrail. |
 
 Dispatcher is a Python SDK embedded in your application. It needs no separate
 queue service and is not tied to a particular model or Agent framework.
@@ -50,14 +52,15 @@ Integration boundaries:
 - The SDK cannot undo a write or API call that has already happened. Uncertain outcomes require verification before recovery; arbitrary operations are not guaranteed to happen exactly once.
 - `Dispatcher` durably accepts and deduplicates notifications in its built-in inbox. User callbacks remain at-least-once; external calls need idempotency. Use `consume_results` for atomic local SQL and receipt settlement.
 
-This checkout identifies itself as `0.7.3` and requires Python 3.10+.
+This checkout identifies itself as `0.8.0` and requires Python 3.10+.
 Check [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)
 for its publication status. Real ModPort old-Run adoption and host acceptance
 remain separate from the SDK release. Read the documentation shipped with the
 version you install.
-Kernel storage uses schema 12; Orchestrator storage uses schema 6; new
+Kernel storage uses schema 19; Orchestrator storage uses schema 6; new
 Settlement Journals use schema 4. Older databases
-need an explicit upgrade. Read [storage and upgrades](docs/STORAGE_AND_UPGRADES.md)
+need an explicit upgrade. Read [storage and upgrades](docs/STORAGE_AND_UPGRADES.md),
+[storage retention](docs/STORAGE_RETENTION.md), [Agent control](docs/AGENT_CONTROL.md)
 and the [compatibility guide](docs/PUBLIC_API.md) before opening them with this version.
 The [implementation status](docs/SDK_0_7_2_IMPLEMENTATION_STATUS.md) separates
 local validation from platform coverage, host integration, and real Run acceptance.

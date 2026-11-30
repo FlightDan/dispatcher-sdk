@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel.host import RuntimeHost
-from dispatcher_sdk.orchestrator.host import OrchestratorHost
+from dispatcher_sdk.orchestrator.host import OrchestratorHost, OrchestratorHostTimeoutError
 
 
 def wait_until(predicate, timeout=2.0):
@@ -202,9 +202,10 @@ class OrchestratorHostTests(unittest.TestCase):
         self.assertTrue(orchestrator.runtime.closed)
         self.assertTrue(host.stop(timeout=0))
 
-    def test_notification_thread_start_failure_stops_runtime(self):
+    def test_notification_thread_start_failure_retains_unknown_until_entry(self):
         orchestrator = Orchestrator()
-        host = self.make_host(orchestrator, lambda notification: None)
+        delivered = []
+        host = self.make_host(orchestrator, delivered.append)
         original_start = threading.Thread.start
 
         def start(thread):
@@ -216,7 +217,18 @@ class OrchestratorHostTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "notification startup failed"):
                 host.start()
         self.assertTrue(orchestrator.runtime.closed)
+        # An arbitrary start wrapper may have submitted a delayed launch before
+        # raising. Runtime closure does not prove that owner's quiescence.
+        with self.assertRaises(OrchestratorHostTimeoutError):
+            host.stop(timeout=0)
+        self.assertEqual('timed_out', host.stop_report.status)
+        # Exercise that delayed launch through the actual registered thread.
+        # Stop has already revoked delivery, so entry must not invoke callback.
+        original_start(host._thread)
+        host._thread.join(1)
+        self.assertFalse(host._thread.is_alive())
         self.assertTrue(host.stop(timeout=1))
+        self.assertEqual([], delivered)
 
 
 if __name__ == "__main__":

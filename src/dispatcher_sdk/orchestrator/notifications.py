@@ -89,9 +89,7 @@ class NotificationsMixin:
         planned cancellations and live delivery rows still use the ordinary
         collector's atomic cursor, notification and clock transaction.
         """
-        connection = self._connect(configure=False)
-        try:
-            connection.execute('BEGIN')
+        with self._readonly() as connection:
             watches = connection.execute(
                 'SELECT run_id,task_id,attempt,cursor FROM sdk_watches WHERE completed=0').fetchall()
             if not watches:
@@ -114,8 +112,6 @@ class NotificationsMixin:
                     # An encoded or malformed legacy item belongs to the
                     # ordinary decoder and its existing error path.
                     return True
-        finally:
-            connection.close()
         # Unrelated events matter too: collection advances the global cursor.
         return bool(self.kernel.events_since(min(watch['cursor'] for watch in watches), 1))
 
@@ -127,15 +123,19 @@ class NotificationsMixin:
         Kernel result deliveries are neither claimed nor acknowledged here.
         """
         _integer(limit, 'limit')
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             watches = connection.execute('SELECT * FROM sdk_watches WHERE completed=0').fetchall()
-        finally:
-            connection.close()
+        if not watches:
+            return 0
         count = 0
+        events_cache: dict[int, list] = {}
         for watch in watches:
-            events = self.kernel.events_since(watch['cursor'], limit)
-            if any(event.execution_id == watch['execution_id'] for event in events):
+            cursor_val = watch['cursor']
+            if cursor_val not in events_cache:
+                events_cache[cursor_val] = self.kernel.events_since(cursor_val, limit)
+            events = events_cache[cursor_val]
+            has_matching_event = any(event.execution_id == watch['execution_id'] for event in events)
+            if has_matching_event:
                 # The notice must not outrun its attempt's durable projection.
                 # Read/sync after the event page so the projected snapshot is
                 # at least as recent as the facts we are about to publish.
@@ -146,6 +146,30 @@ class NotificationsMixin:
                     (watch['run_id'], watch['watch_id'])).fetchone()
                 if current['completed'] or current['cursor'] != watch['cursor']:
                     continue
+                if not has_matching_event:
+                    item = connection.execute(
+                        "SELECT value FROM sdk_run_items WHERE run_id=? AND section='attempt' AND item_key=?",
+                        (watch['run_id'], canonical([watch['task_id'], watch['attempt']])),
+                    ).fetchone()
+                    fast_attempt = None
+                    if item is not None and not str(item[0]).startswith('sdk-content-v1:'):
+                        try:
+                            fast_attempt = json.loads(item[0])
+                        except Exception:
+                            fast_attempt = None
+                    if (
+                        fast_attempt is not None
+                        and type(fast_attempt.get('dispatched')) is bool
+                        and (fast_attempt['dispatched'] or fast_attempt.get('state') != 'cancelled')
+                    ):
+                        new_cursor = events[-1].sequence if events else watch['cursor']
+                        if new_cursor != watch['cursor']:
+                            connection.execute(
+                                'UPDATE sdk_watches SET cursor=?,completed=0 WHERE run_id=? AND watch_id=?',
+                                (new_cursor, watch['run_id'], watch['watch_id']),
+                            )
+                        self._failpoint('before_notification_commit')
+                        continue
                 state = self._load(connection, watch['run_id'])
                 attempt = state['tasks'][watch['task_id']]['attempts'][watch['attempt']]
                 completed = False
@@ -208,28 +232,22 @@ class NotificationsMixin:
 
     def load_notification(self, notification_id):
         _identity(notification_id, 'notification_id')
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             row = connection.execute('SELECT * FROM sdk_notifications WHERE notification_id=?',
                                      (notification_id,)).fetchone()
             if row is None:
                 raise KeyError(notification_id)
             return self._notification_record(row)
-        finally:
-            connection.close()
 
     def list_notifications(self, *, state=None, limit=100):
         _integer(limit, 'limit')
         if state not in (None, 'pending', 'delivering', 'delivered', 'dead'):
             raise ValueError('invalid notification state')
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             rows = connection.execute(
                 'SELECT * FROM sdk_notifications WHERE (? IS NULL OR state=?) ORDER BY rowid LIMIT ?',
                 (state, state, limit)).fetchall()
             return tuple(self._notification_record(row) for row in rows)
-        finally:
-            connection.close()
 
     def claim_notifications(self, *, owner, lease_seconds=30, limit=1):
         _identity(owner, 'owner')
@@ -316,20 +334,13 @@ class NotificationsMixin:
         return connection.execute(
             "SELECT 1 FROM sdk_notifications WHERE state IN ('pending','delivering') "
             "UNION ALL SELECT 1 FROM sdk_results WHERE state IN ('pending','delivering') "
-            "LIMIT 1").fetchone() is not None
+            "LIMIT 1"
+        ).fetchone() is not None
 
     def _notification_delivery_ready(self):
-        """Advise the Host whether polling needs the shared delivery clock.
-
-        Any pending or leased notification/result retains the original atomic
-        claim, including its rollback protection. A racing enqueue is observed
-        by the next existing Host wake/poll; this read never grants a lease.
-        """
-        connection = self._connect(configure=False)
-        try:
+        """Advise the Host whether polling needs the shared delivery clock."""
+        with self._readonly() as connection:
             return self._notification_delivery_pending(connection)
-        finally:
-            connection.close()
 
     def deliver_notifications(self, callback, *, owner, lease_seconds=30, retry_delay=1, limit=1):
         """Invoke a synchronous application enqueue callback outside transactions.
@@ -341,6 +352,10 @@ class NotificationsMixin:
             raise TypeError('callback must be callable')
         _integer(limit, 'limit')
         _positive(retry_delay, 'retry_delay')
+        _identity(owner, 'owner')
+        _positive(lease_seconds, 'lease_seconds')
+        if not self._notification_delivery_ready():
+            return 0
         delivered = 0
         for _ in range(limit):
             claims = self.claim_notifications(owner=owner, lease_seconds=lease_seconds, limit=1)

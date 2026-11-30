@@ -22,6 +22,8 @@ Dispatcher 在 Python 应用中运行函数和脚本，控制超时与取消，�
 | 执行观测 | 查询进程状态、输出字节、模型与工具活动、应用进展和结构化等待；心跳和日志不会被算作应用进展 |
 | 继承执行预算 | 将 Run、父任务和本地期限传给子任务；恢复保留时钟下界，必要采样尚未确认时拒绝新业务 |
 | 受管停滞监管 | 用预留容量、内存限制和原通知预算运行已注册的监管处理函数；容量或内存不足会保留明确状态，由应用决定继续观察还是取消任务 |
+| 声明式 Agent 控制与混合挂载 | 通过 `AgentApp` 编排多 Agent 依赖图、动态调用组、返工、会话与预算，或通过 `Orchestrator.mount_agents` 挂载到单一共享执行引擎 |
+| 分级持久化、滑动清理与安全护栏 | 支持 `durability="tiered"` 结算同步屏障、4 KiB 内容去重、`RetentionPolicy.sliding_window`、`Orchestrator.upgrade_run` 与 64 KiB `application_state` 上限护栏 |
 
 无需另外部署队列服务，也不绑定特定模型或 Agent 框架。
 
@@ -42,11 +44,12 @@ Dispatcher 在 Python 应用中运行函数和脚本，控制超时与取消，�
 - SDK 不能撤销已经发生的写入或 API 调用。结果不确定时必须先核对再恢复；不能保证任意操作只发生一次。
 - `Dispatcher` 内置收件箱负责通知的持久化接收和去重。业务回调仍为至少一次调用；外部请求需要幂等键。本地业务 SQL 可用 `consume_results` 与消费标记一起提交。
 
-当前工作区版本为 `0.7.3`，要求 Python 3.10+。是否正式发布请查看
+当前工作区版本为 `0.8.0`，要求 Python 3.10+。是否正式发布请查看
 [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)。真实 ModPort 旧 Run
 接入和宿主验收与 SDK 发布分别核对；请使用与实际安装版本对应的文档。
-Kernel 存储使用 schema 12，Orchestrator 存储使用 schema 6，新建 Settlement Journal 使用 schema 4。旧数据库需要显式升级，
-打开前请阅读[存储与升级](docs/STORAGE_AND_UPGRADES.md)和[兼容性说明](docs/PUBLIC_API.md)。
+Kernel 存储使用 schema 19，Orchestrator 存储使用 schema 6，新建 Settlement Journal 使用 schema 4。旧数据库需要显式升级，
+打开前请阅读[存储与升级](docs/STORAGE_AND_UPGRADES.md)、[存储保留与维护](docs/STORAGE_RETENTION.md)、
+[Agent 控制层](docs/AGENT_CONTROL.md)和[兼容性说明](docs/PUBLIC_API.md)。
 [实施记录](docs/SDK_0_7_2_IMPLEMENTATION_STATUS.md)区分本地验证、平台覆盖、宿主接入和真实 Run 验收。
 
 执行观测与受管监管的用法见[执行指南](docs/EXECUTION_OBSERVABILITY.md)。

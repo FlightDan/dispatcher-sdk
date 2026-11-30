@@ -1,5 +1,6 @@
 """A child's exact captured clock remains available at handler return."""
 from dataclasses import replace
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,14 @@ class ChildCompletionHandoffTests(unittest.TestCase):
         owner = window._capture
         pending = owner._pending
         watermark = self.kernel._connection.execute('SELECT watermark FROM kernel_clock').fetchone()[0]
+        # The child wait fact does not prove that a new parent-return sample
+        # precedes another writer's uncommitted observation.
+        with self.assertRaises(sqlite3.OperationalError):
+            capture_completion_time(context)
+        self.assertIs(owner._pending, pending)
+        self.assertEqual(self.kernel._connection.execute(
+            'SELECT watermark FROM kernel_clock').fetchone()[0], watermark)
+        writer.rollback()
         with patch.object(self.kernel, '_sample_budget', side_effect=AssertionError('new budget sample')), \
                 patch.object(self.kernel, '_finish_budget_sample', side_effect=AssertionError('early ACK')), \
                 patch.object(self.kernel, '_wall_time', wraps=self.kernel._wall_time) as wall:
@@ -56,8 +65,8 @@ class ChildCompletionHandoffTests(unittest.TestCase):
         self.assertEqual(context._budget_envelope.constraints, self.budget.constraints)
         self.evidence['records'].append({'scenario': 'child_to_handler_completion',
             'child_error': None if failure is None else failure.to_dict(), 'token': token,
-            'completed_at': completed_at, 'guard_retained': True, 'wall_samples': 1})
-        writer.rollback()
+            'completed_at': completed_at, 'guard_retained': True, 'wall_samples': 1,
+            'held_writer_refused': True, 'completion_sample_after_writer_release': True})
         owner.finish_pending(window.envelope, timeout_seconds=.1)
         self.assertIsNone(owner._pending)
 
@@ -69,7 +78,8 @@ class ChildCompletionHandoffTests(unittest.TestCase):
             'original_provider_failure', 'raw child failure', False, {'provider': 'local-fixture'}))
 
     def test_foreign_context_command_and_lease_cannot_borrow_retained_child_fact(self):
-        context, _, _, _ = self.delivered_capture()
+        context, _, writer, _ = self.delivered_capture()
+        writer.rollback()
         for name, value in (('_budget_context', object()),
                             ('command', replace(self.command)),
                             ('parent_lease', replace(self.lease)), ('kernel', object())):
@@ -78,7 +88,8 @@ class ChildCompletionHandoffTests(unittest.TestCase):
                     capture_completion_time(context)
 
     def test_replaced_pending_tuple_and_registration_cannot_borrow_old_proof(self):
-        context, window, _, token = self.delivered_capture()
+        context, window, writer, token = self.delivered_capture()
+        writer.rollback()
         owner = window._capture
         pending = owner._pending
         with patch.object(owner, '_pending', (pending[0], pending[1])):

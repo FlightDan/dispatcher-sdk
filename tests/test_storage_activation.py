@@ -255,7 +255,7 @@ class StorageActivationTests(unittest.TestCase):
         result = runtime.run_once()
         identity = {"execution_id": "queued", "attempt": result.result.attempt, "fence": result.result.fence}
         journal = runtime._settlement_journal
-        original = journal.lifecycle_note
+        original_batch = journal.lifecycle_note_batch
         try:
             runtime._stop_event.set()
             if runtime._settlement_thread is not None:
@@ -264,19 +264,27 @@ class StorageActivationTests(unittest.TestCase):
                 self.assertFalse(runtime._diagnostic_note(identity, "test_pending", {"value": 1}))
             calls = []
 
-            def fail_once(*args, **kwargs):
-                calls.append(1)
-                if len(calls) == 1:
-                    raise TimeoutError("busy")
-                return original(*args, **kwargs)
+            def fail_once(events, **kwargs):
+                matching = [event for event in events if event["phase"] == "test_pending" and all(
+                    event[key] == value for key, value in identity.items())]
+                if matching:
+                    self.assertEqual(len(matching), 1)
+                    calls.append((matching[0]["event_id"], matching[0]["sequence"]))
+                    if len(calls) == 1:
+                        raise TimeoutError("busy")
+                return original_batch(events, **kwargs)
 
-            with mock.patch.object(journal, "lifecycle_note", side_effect=fail_once):
+            with mock.patch.object(journal, "lifecycle_note_batch", side_effect=fail_once):
                 runtime.close()
             self.assertGreaterEqual(len(calls), 2)
+            self.assertEqual(len(set(calls)), 1)
             self.assertTrue(runtime._kernel_storage_closed)
             notes = journal.inspect_notes("queued", timeout_seconds=5)["notes"]
             self.assertEqual([note["phase"] for note in notes if note["phase"] == "test_pending"],
                              ["test_pending"])
+            note = next(note for note in notes if note["phase"] == "test_pending")
+            self.assertEqual(note["identity"], identity)
+            self.assertEqual(note["evidence"], {"value": 1})
         finally:
             runtime.close()
 

@@ -7,7 +7,8 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V9, upgrade_kernel_schema_v9_to_v10, upgrade_kernel_schema_v10_to_v11, upgrade_kernel_schema_v11_to_v12
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V9, upgrade_kernel_schema_v9_to_v10, upgrade_kernel_schema_v10_to_v11, upgrade_kernel_schema_v11_to_v12, upgrade_kernel_schema_v12_to_v13, upgrade_kernel_schema_v13_to_v14
+from dispatcher_sdk.execution_kernel import _sqlite_schema as schema
 from dispatcher_sdk.execution_kernel._sqlite_base import encode_json, SQLiteBase
 from dispatcher_sdk.execution_kernel.control_takeover import ControlTakeoverMixin
 from dispatcher_sdk.execution_kernel.errors import CASConflictError, StorageIsolationError
@@ -54,6 +55,13 @@ class TakeoverTests(unittest.TestCase):
         upgrade_kernel_schema_v9_to_v10(self.db)
         upgrade_kernel_schema_v10_to_v11(self.db)
         upgrade_kernel_schema_v11_to_v12(self.db)
+        upgrade_kernel_schema_v12_to_v13(self.db)
+        upgrade_kernel_schema_v13_to_v14(self.db)
+        schema.upgrade_kernel_schema_v14_to_v15(self.db)
+        schema.upgrade_kernel_schema_v15_to_v16(self.db)
+        schema.upgrade_kernel_schema_v16_to_v17(self.db)
+        schema.upgrade_kernel_schema_v17_to_v18(self.db)
+        schema.upgrade_kernel_schema_v18_to_v19(self.db)
         self.db.execute("UPDATE kernel_store_identity SET store_id='kernel' WHERE singleton=1")
         self.db.execute("INSERT INTO kernel_run_controls VALUES('run',4,2,'paused',10,3,90.0)")
         self.db.execute("INSERT INTO kernel_run_authorities VALUES('run',2,4,'worker',80.0,NULL)")

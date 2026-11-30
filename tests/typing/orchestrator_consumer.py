@@ -49,6 +49,57 @@ def use_sdk(sdk: Orchestrator, command: ExecutionCommandV2) -> None:
     details[0].effect.revison  # type: ignore[attr-defined]
 
 
+def use_090_orchestrator_apis(path: Path, handlers: dict[str, Handler], sdk: Orchestrator) -> None:
+    from dispatcher_sdk import HandlerContext, MountedAgents
+    from dispatcher_sdk.agents import ApplicationSpec
+    from dispatcher_sdk.execution_kernel import Runtime, handler_isolation, sdk_handler
+    from dispatcher_sdk.orchestrator import (
+        ApplicationStateTooLargeError,
+        CommandReceiptExpired,
+        MAX_APPLICATION_STATE_BYTES,
+    )
+    from dispatcher_sdk.retention import RetentionPolicy
+
+    @sdk_handler(isolation="process")
+    def proc_handler(payload: Any, context: HandlerContext) -> Any:
+        return payload
+
+    runtime = Runtime(str(path), {})
+    registered: dict[tuple[str, int], str] = runtime.register_handlers(
+        {"proc": proc_handler},
+        replace=False,
+        min_thread_workers=1,
+    )
+    runtime.register_handlers()  # type: ignore[call-arg]
+    iso: str = handler_isolation(proc_handler, "thread")
+    max_state: int = MAX_APPLICATION_STATE_BYTES
+
+    with Orchestrator.open_sqlite(
+        path,
+        handlers,
+        durability="tiered",
+        retention_policy=RetentionPolicy.sliding_window(),
+        max_application_state_bytes=max_state,
+    ) as tiered:
+        upgraded: dict[str, Any] = tiered.upgrade_run(
+            "run",
+            request_id="upgrade-1",
+            expected_run_revision=1,
+            expected_control_epoch=0,
+            mode="drain",
+            resume=True,
+        )
+        tiered.upgrade_run("run", request_id="upgrade-2")  # type: ignore[call-arg]
+        mounted: MountedAgents = tiered.mount_agents(ApplicationSpec({"worker": {}}))
+        tiered.mount_agents()  # type: ignore[call-arg]
+        try:
+            print(upgraded, mounted, registered, iso)
+        except ApplicationStateTooLargeError:
+            pass
+        except CommandReceiptExpired:
+            pass
+
+
 def use_task_submission(path: Path, handlers: dict[str, Handler], sdk: Orchestrator) -> None:
     accepted: RunSnapshot = sdk.submit_task(
         "run", "task", request_id="request", expected_revision=0,

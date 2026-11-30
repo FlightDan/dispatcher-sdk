@@ -6,12 +6,15 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
+import threading
+from unittest.mock import patch
 from types import SimpleNamespace
 from tests._acceptance_evidence import retained_directory
 from tests._storage_evidence import StorageEvidence
 import unittest
 
 from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError, BudgetEnvelope, sample_clock
+from dispatcher_sdk.execution_kernel.budget_capture import _KernelBudgetCapture
 from dispatcher_sdk.execution_kernel.children import ChildService, HandlerChildren, _RetryWindow, _retry
 from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, RetryPolicy
 from dispatcher_sdk.execution_kernel.errors import StorageIsolationError
@@ -21,6 +24,87 @@ from dispatcher_sdk.observability import ObservationJournal, ObservationOptions
 
 
 class ChildClockCheckpointTests(unittest.TestCase):
+    def test_child_guarded_entry_waits_for_live_parent_sample(self):
+        self._check_child_guarded_entry_parent_sample()
+
+    def test_child_guarded_entry_parent_sample_keeps_original_deadline(self):
+        self._check_child_guarded_entry_parent_sample(hold_parent=True)
+
+    def test_child_guarded_entry_does_not_retry_uncertain_sample_marker(self):
+        self._check_child_guarded_entry_parent_sample(uncertain=True)
+
+    def _check_child_guarded_entry_parent_sample(self, *, hold_parent=False, uncertain=False):
+        command = self.command('guarded-entry-child')
+        self.kernel.submit_child(command, self.lease, self.parent_budget)
+        lease = self.kernel.claim_and_start('child-owner', execution_id=command.execution_id)
+        prepared = self.kernel.prepare_execution_budget(lease)
+        parent_owner = _KernelBudgetCapture(self.kernel, 'parent', lease=self.lease)
+        token = self.kernel._begin_budget_sample('parent', _owner=parent_owner, _lease=self.lease)
+        parent_owner._captured(token, self.parent_budget.recheckpoint(sample=sample_clock()))
+        owner = _KernelBudgetCapture(self.kernel, command.execution_id)
+        attempted = threading.Event()
+        release_parent = threading.Event()
+        errors = []
+        admission_errors = []
+        original = self.kernel._begin_budget_sample
+        entries = []
+
+        def begin(name, **kwargs):
+            try:
+                return original(name, **kwargs)
+            except BudgetClockUnknownError as error:
+                if uncertain and name == command.execution_id:
+                    error.budget_sample_token = 'uncertain-entry-admission'
+                admission_errors.append(error)
+                raise
+            finally:
+                if name == command.execution_id:
+                    attempted.set()
+
+        def publish_parent():
+            try:
+                if not attempted.wait(1):
+                    raise AssertionError('child never tried entry admission')
+                if hold_parent and not release_parent.wait(1):
+                    raise AssertionError('test did not release parent owner')
+                parent_owner.finish_pending(self.parent_budget, timeout_seconds=.5)
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=publish_parent)
+        thread.start()
+        try:
+            began = time.monotonic()
+            deadline = began + (.05 if hold_parent else 2)
+            def enter(current):
+                entries.append(current)
+                return current.enter_handler(30, origin_id='execution:' + command.execution_id)
+            with patch.object(self.kernel, '_begin_budget_sample', side_effect=begin):
+                def run_entry():
+                    return owner.guarded_entry(prepared, timeout_seconds=.1,
+                        work_deadline=deadline, startup_deadline=deadline, make_entry=enter)
+                if hold_parent or uncertain:
+                    with self.assertRaisesRegex(BudgetClockUnknownError, 'sample_unresolved:sampling') as raised:
+                        run_entry()
+                    self.assertIn(raised.exception, admission_errors)
+                    self.assertEqual(entries, [])
+                    if uncertain:
+                        self.assertEqual(len(admission_errors), 1)
+                        self.assertEqual(raised.exception.budget_sample_token, 'uncertain-entry-admission')
+                    if hold_parent:
+                        self.assertLess(time.monotonic() - began, .5)
+                        self.assertIsNotNone(parent_owner._pending)
+                else:
+                    result = run_entry()
+                    self.assertEqual(len(entries), 1)
+                    self.assertIsNotNone(result.started_at)
+            self.assertIsNone(owner._pending)
+        finally:
+            attempted.set()
+            release_parent.set()
+            thread.join(2)
+        self.assertEqual(errors, [])
+
     def setUp(self):
         self.root = retained_directory("sdk-child-clock-checkpoint-")
         if self._testMethodName == 'test_more_than_one_note_page_cannot_hide_a_stricter_checkpoint':
@@ -145,6 +229,7 @@ class ChildClockCheckpointTests(unittest.TestCase):
     def test_post_commit_forward_then_rollback_retains_durable_canonical_floor(self):
         baseline = self.wall[0]
         row, original_window = self.enqueue("post-commit")
+        original_envelope = BudgetEnvelope.from_dict(json.loads(row["budget_json"]))
         original_sample = self.kernel._sample_budget
 
         def sample_then_rollback(*args, **options):
@@ -168,10 +253,28 @@ class ChildClockCheckpointTests(unittest.TestCase):
         canonical = BudgetEnvelope.from_dict(self.kernel.get_execution_limits("parent")["envelope"])
         self.assertGreaterEqual(canonical.checkpoint.wall_at, baseline + 4)
         self.assertEqual(canonical.constraints, self.parent_budget.constraints)
-        self.assertLess(original_remaining, 7)
+        self.assertEqual(original_window.envelope.constraints, original_envelope.constraints)
+        self.assertEqual(restored.envelope.constraints, original_envelope.constraints)
+        sample = sample_clock(wall_time=baseline)
+        original_view = original_window.envelope.view(sample=sample)
+        restored_view = restored.envelope.view(sample=sample)
+        self.assertEqual(original_view.clock_status, "trusted")
+        self.assertEqual(restored_view.clock_status, "trusted")
+        tolerance = 4 * math.ulp(baseline + 4)
+        self.assertGreaterEqual(original_view.observed_at + tolerance, baseline + 4)
+        self.assertGreaterEqual(restored_view.observed_at + tolerance, baseline + 4)
+        cutoff = min(item.work_deadline_at for item in original_envelope.constraints)
+        forward_bound = max(0., cutoff - (baseline + 4))
+        self.assertLessEqual(original_remaining, forward_bound + tolerance)
+        self.assertLessEqual(original_view.remaining_work_seconds, forward_bound + tolerance)
+        self.assertLessEqual(restored_view.remaining_work_seconds,
+            original_view.remaining_work_seconds + tolerance)
         self.assertLessEqual(restored_remaining, original_remaining + .1)
         self.assertEqual(original_window.envelope.constraints, restored.envelope.constraints)
         self.assertEqual("running", self.kernel.get("parent").state)
+        self.evidence["records"].append({"baseline": baseline, "original_envelope": original_envelope.to_dict(),
+            "comparison_sample": sample.to_dict(), "original_view": original_view.to_dict(),
+            "restored_view": restored_view.to_dict(), "forward_bound": forward_bound})
 
     def test_submit_replay_cannot_replace_a_confirmed_child_actual_entry_timestamp(self):
         baseline = self.wall[0]

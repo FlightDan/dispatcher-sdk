@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 
+import dispatcher_sdk
 from dispatcher_sdk.orchestrator import CommandConflict
 from dispatcher_sdk.orchestrator.inbox import NotificationInbox
 from dispatcher_sdk.orchestrator.request_results import RequestResultInbox
@@ -66,6 +67,9 @@ class RequestResultTests(unittest.TestCase):
     def test_late_result_survives_producer_process_exit(self):
         code = """
 import os, sys
+import dispatcher_sdk
+from pathlib import Path
+assert Path(dispatcher_sdk.__file__).resolve() == Path(sys.argv[2]).resolve()
 from dispatcher_sdk.orchestrator.inbox import NotificationInbox
 from dispatcher_sdk.orchestrator.request_results import RequestResultInbox
 journal = RequestResultInbox(NotificationInbox(sys.argv[1]))
@@ -74,8 +78,8 @@ journal.record_result('source', 'caller', 'request', execution_id='execution',
 os._exit(0)
 """
         environment = os.environ.copy()
-        environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-        subprocess.run([sys.executable, "-c", code, str(self.path)],
+        environment["PYTHONPATH"] = str(Path(dispatcher_sdk.__file__).resolve().parents[1])
+        subprocess.run([sys.executable, "-c", code, str(self.path), dispatcher_sdk.__file__],
                        env=environment, check=True, timeout=20)
         result = self.lookup()
         self.assertEqual(result.result, {"value": 2})

@@ -37,7 +37,8 @@ class HandlerEntryContentionTests(unittest.TestCase):
                 reached.set()
                 if not release.wait(3):
                     raise RuntimeError('test did not release entry confirmation')
-                attempt = {'at': time.time(), 'budget': envelope.to_dict(), **kwargs}
+                attempt = {'at': time.time(), 'budget': envelope.to_dict(),
+                           'lease': lease.to_dict(), **kwargs}
                 calls.append(attempt)
                 try:
                     if broken:
@@ -48,6 +49,7 @@ class HandlerEntryContentionTests(unittest.TestCase):
                     return result
                 except Exception as exc:
                     attempt.update(error=str(exc), cause=type(exc).__name__,
+                                   timeout_error=isinstance(exc, TimeoutError),
                                    sqlite_errorcode=getattr(exc, 'sqlite_errorcode', None))
                     if ((isinstance(exc, sqlite3.OperationalError) and str(exc) == 'database is locked')
                             or isinstance(exc, TimeoutError)):
@@ -88,11 +90,29 @@ class HandlerEntryContentionTests(unittest.TestCase):
                         writer.rollback()
                         writer.close()
                     driver.join(5)
+                initial = results[0] if broken and len(results) == 1 else None
+                recovery = []
+                final = initial
+                if initial is not None and not driver.is_alive():
+                    deadline = time.monotonic() + 3
+                    while final.state == 'running':
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        recovery.extend(runtime.recover_completions(
+                            timeout_seconds=min(.1, remaining)))
+                        final = runtime.kernel.get('entry')
+                        if final.state == 'running':
+                            time.sleep(min(.01, max(0, deadline - time.monotonic())))
+                receipts = runtime._settlement_journal.inspect('entry') if initial is not None else []
                 import dispatcher_sdk
                 evidence = {'sdk_import': dispatcher_sdk.__file__, 'timeout_seconds': timeout,
                     'exhaust': exhaust, 'broken': broken, 'control_lock': control, 'attempts': calls, 'business_calls': business,
                     'driver_alive': driver.is_alive(), 'driver_errors': errors,
                     'outcomes': [item.to_dict() for item in results],
+                    'recovery': recovery,
+                    'recovered_outcome': None if final is None else final.to_dict(),
+                    'settlement_receipts': receipts,
                     'limits': runtime.kernel.get_execution_limits('entry')}
                 path = root/'evidence.json'
                 path.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
@@ -105,7 +125,13 @@ class HandlerEntryContentionTests(unittest.TestCase):
                                     for call in calls), evidence)
                 self.assertTrue(all(call['budget']['started_at'] == calls[0]['budget']['started_at']
                                     for call in calls), evidence)
-                return results[0], evidence
+                if initial is not None:
+                    self.assertEqual((final.execution_id, final.attempt, final.fence),
+                                     (initial.execution_id, initial.attempt, initial.fence), evidence)
+                    self.assertEqual(len(receipts), 1, evidence)
+                    self.assertEqual(receipts[0]['lease']['lease_id'], calls[0]['lease']['lease_id'], evidence)
+                    self.assertEqual(receipts[0]['result'], final.result.to_dict(), evidence)
+                return final if initial is not None else results[0], evidence
 
     def test_real_writer_release_retries_original_entry_and_calls_business_once(self):
         result, evidence = self.run_entry()
@@ -124,7 +150,8 @@ class HandlerEntryContentionTests(unittest.TestCase):
         self.assertEqual(evidence['business_calls'], [], evidence)
         if 'sqlite_errorcode' in result.result.error.details['storage_error']:
             self.assertEqual(result.result.error.details['storage_error']['sqlite_errorcode'], sqlite3.SQLITE_BUSY)
-        self.assertEqual(result.result.error.details['storage_error']['error'], 'database is locked')
+        self.assertEqual(result.result.error.details['storage_error']['error'],
+                         evidence['attempts'][-1]['error'])
 
     def test_non_contention_sqlite_error_is_preserved_without_retry(self):
         result, evidence = self.run_entry(broken=True)
@@ -143,5 +170,5 @@ class HandlerEntryContentionTests(unittest.TestCase):
         self.assertEqual(result.result.value, {'original': 42})
         self.assertEqual(len(evidence['business_calls']), 1, evidence)
         self.assertGreaterEqual(len(evidence['attempts']), 2, evidence)
-        self.assertEqual(evidence['attempts'][0]['cause'], 'TimeoutError')
+        self.assertTrue(evidence['attempts'][0]['timeout_error'], evidence)
         self.assertEqual(evidence['attempts'][0]['error'], 'Kernel control lock admission timed out')

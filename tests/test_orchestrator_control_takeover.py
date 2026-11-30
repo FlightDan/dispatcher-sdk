@@ -85,17 +85,35 @@ class TakeoverTests(ExternalProjectionFoundationTests):
             c.execute("INSERT INTO sdk_revision_resumes VALUES(?,?,?,NULL,NULL,?)", ("resume", "decision", json.dumps(original), 1))
         self.lease.update(operation_id="resume", lease_id="next", lease_fence=3)
         self.sdk.control_authorizer.verifier = lambda _: {"principal": "operator", "permissions": [("run", "resume")]}
-        self.kernel.get_run_control = lambda _: {"state": "active", "control_epoch": 5, "generation": 1,
-            "max_claims": 1, "claims_used": 0, "deadline_at": 9999999999}
+        gate = {"state": "active", "control_epoch": 5, "generation": 1,
+                "max_claims": 7, "claims_used": 3, "deadline_at": 9999999999}
+        self.kernel.get_run_control = lambda _: dict(gate)
         self.kernel.inspect_control_participant_receipt = lambda credential, expected_inspection: kernel_receipt
         self.kernel.resume_revision = lambda credential, worker_credential, expected_decision: kernel_receipt
         self.sdk.takeover_cross_store_control_lease("resume", phase="resume", takeover_id="handoff-resume", credential="operator",
             lease_credential="lease", inspection_credential="inspect", takeover_credential="takeover")
-        completed = self.sdk.resume_cross_store_revision("activation", operation_id="resume", credential="operator", lease_credential="lease",
-            resume_credential="resume", worker_credential="worker")
+        def replay_resume():
+            return self.sdk.resume_cross_store_revision(
+                "activation", operation_id="resume", credential="operator", lease_credential="lease",
+                resume_credential="resume", worker_credential="worker")
+
+        gate["claims_used"] = 4
+        with self.assertRaisesRegex(OrchestrationError, "budget facts changed"):
+            replay_resume()
+        gate["claims_used"] = 3
+        completed = replay_resume()
         self.assertEqual(json.loads(completed["envelope"]), original)
         self.assertEqual(json.loads(completed["kernel_receipt"]), kernel_receipt)
         self.assertEqual(json.loads(completed["orchestrator_receipt"])["state"], "active")
+        gate["claims_used"] = 4
+        self.assertEqual(replay_resume(), completed)
+        for key, wrong in (("claims_used", 2), ("max_claims", None), ("deadline_at", 9999999998)):
+            with self.subTest(key=key):
+                original_value = gate[key]
+                gate[key] = wrong
+                with self.assertRaisesRegex(OrchestrationError, "budget facts changed"):
+                    replay_resume()
+                gate[key] = original_value
 
     def test_renewed_lease_recovers_historical_receipt_after_expiry(self):
         self.prepare_activation()

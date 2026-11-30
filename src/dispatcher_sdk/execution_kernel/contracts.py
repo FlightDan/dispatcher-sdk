@@ -228,6 +228,7 @@ class ExecutionCommandV2(_StrictContract):
     timeout_seconds: float
     payload: JSONValue
     schema_version: int = SCHEMA_VERSION
+    deadline_at: Optional[float] = None
 
     def __post_init__(self) -> None:
         _identifier(self.execution_id, "execution_id")
@@ -240,10 +241,21 @@ class ExecutionCommandV2(_StrictContract):
         if type(self.retry_policy) is not RetryPolicy:
             raise ContractValidationError("retry_policy must be RetryPolicy")
         timeout = _finite(self.timeout_seconds, "timeout_seconds", minimum=0.001)
+        if self.deadline_at is not None:
+            deadline = _finite(self.deadline_at, "deadline_at", minimum=0.0)
+            if deadline == 0:
+                raise ContractValidationError("deadline_at must be positive")
+            object.__setattr__(self, "deadline_at", deadline)
         payload = _json_copy(self.payload, "payload")
         _schema_version(self.schema_version, type(self).__name__)
         object.__setattr__(self, "timeout_seconds", timeout)
         object.__setattr__(self, "payload", payload)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]):
+        if type(payload) is dict and "deadline_at" not in payload:
+            payload = {**payload, "deadline_at": None}
+        return super(ExecutionCommandV2, cls).from_dict(payload)
 
     @classmethod
     def _coerce(cls, values: dict[str, Any]) -> dict[str, Any]:
@@ -251,7 +263,7 @@ class ExecutionCommandV2(_StrictContract):
         return values
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "execution_id": self.execution_id,
             "idempotency_key": self.idempotency_key,
             "registry_revision": self.registry_revision,
@@ -264,6 +276,9 @@ class ExecutionCommandV2(_StrictContract):
             "payload": _json_copy(self.payload, "payload"),
             "schema_version": self.schema_version,
         }
+        if self.deadline_at is not None:
+            result["deadline_at"] = self.deadline_at
+        return result
 
 
 @dataclass(frozen=True, slots=True)

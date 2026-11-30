@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import threading
 import time
 from typing import Any, Callable, Mapping
 import uuid
 
-from ..execution_kernel.budget import ClockCheckpoint, sample_clock
 from .contracts import ObservationError, ObservationIdentity, StallPolicy, positive
 from .journal import ObservationJournal, _bounded_json, _json
 
@@ -27,6 +27,8 @@ class StallSupervisor:
                  sample_interval: float | None = None, clock=None, clock_sample=None,
                  delivery_lease_seconds: float = 30, retry_delay: float = 1,
                  max_policies: int | None = None) -> None:
+        from ..execution_kernel.budget import sample_clock
+
         self.journal, self.kernel = journal, kernel
         if notification_bridge is not None and not callable(notification_bridge):
             raise TypeError("notification_bridge must be callable or None")
@@ -46,6 +48,10 @@ class StallSupervisor:
         self._delivery_lock = threading.Lock()
         self._sampler: threading.Thread | None = None
         self._delivery: threading.Thread | None = None
+        self._sampler_entered = threading.Event()
+        self._delivery_entered = threading.Event()
+        self._sampler_start = "new"
+        self._delivery_start = "new"
         self._last_error: str | None = None
         self._ticks = 0
         self._closed = False
@@ -115,11 +121,12 @@ class StallSupervisor:
 
     def _try_select_policies(self) -> None:
         try:
-            self._select_policies()
+            failure = self._select_policies()
         except Exception as error:
-            # Registration is already durable. The sampler retries this
-            # recoverable Kernel handoff rather than losing its receipt.
-            self._last_error = f"{type(error).__name__}: {error}"
+            failure = f"{type(error).__name__}: {error}"
+        if failure is not None:
+            # Registration is durable. The sampler retries the Kernel handoff.
+            self._last_error = failure
             self._wake.set()
 
     def _watch_state(self, execution_id):
@@ -133,39 +140,93 @@ class StallSupervisor:
     def _select_policies(self):
         with self.journal._read_connection(self.journal.options.query_timeout) as (connection, _):
             rows = connection.execute("SELECT * FROM obs_policies WHERE state IN ('registering_policy','pending_execution') LIMIT ?", (self.max_policies,)).fetchall()
+        failure = None
         for row in rows:
-            # A short sidecar control transaction serializes desired policy
-            # selection. It is separate from all per-byte capture and can be
-            # recovered if Kernel selection committed before this commit.
-            with self.journal._transaction(operation="stall._select_policies") as (connection, _):
-                current = connection.execute("SELECT state,revision FROM obs_policies WHERE policy_id=? AND version=? AND execution_id=? AND attempt=? AND fence=?",
-                                             (row["policy_id"], row["version"], row["execution_id"], row["attempt"], row["fence"])).fetchone()
-                if current["state"] not in ("registering_policy", "pending_execution") or current["revision"] != row["revision"]:
-                    continue
-                status = self.kernel.supervision_status(row["execution_id"])
-                if status["execution_state"] in ("queued", "leased"):
-                    continue
-                key = (row["policy_id"], row["version"], row["execution_id"], row["attempt"], row["fence"])
-                if status["execution_state"] != "running":
-                    connection.execute("UPDATE obs_policies SET state='closed',revision=revision+1 WHERE policy_id=? AND version=? AND execution_id=? AND attempt=? AND fence=?", key)
-                    continue
-                if current["state"] == "pending_execution" and (
-                        status["entry_state"] != "confirmed" or
-                        (status["entry_attempt"], status["entry_fence"]) != (status["attempt"], status["fence"])):
-                    # Running includes native startup. A queued subscription
-                    # begins observing business only at its durable entry ACK.
-                    continue
-                # Migration uses the actual current Kernel identity, not an
-                # inferred increment, after a persisted queued subscription.
-                attempt, fence = status["attempt"], status["fence"]
-                if current["state"] != "pending_execution" and (row["attempt"], row["fence"]) != (attempt, fence):
-                    connection.execute("UPDATE obs_policies SET state='superseded',revision=revision+1 "
-                        "WHERE policy_id=? AND version=? AND execution_id=? AND attempt=? AND fence=?", key)
-                    continue
+            try:
+                self._select_policy(row)
+            except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+        return failure
+
+    def _select_policy(self, row):
+        # Keep Kernel status/policy-selection I/O out of the observation
+        # writer transaction used by every watch and the collectors.
+        status = self.kernel.supervision_status(row["execution_id"])
+        next_state = self._selected_policy_state(row, status)
+        if next_state is None:
+            return
+
+        key = (row["policy_id"], row["version"], row["execution_id"], row["attempt"], row["fence"])
+        version = f"{row['policy_id']}:{row['version']}"
+        where = " WHERE policy_id=? AND version=? AND execution_id=? AND attempt=? AND fence=?"
+        kernel_budget = max(0.5, self.journal.options.write_timeout)
+        kernel_deadline = time.monotonic() + kernel_budget
+
+        def kernel_window():
+            remaining = kernel_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("stall policy selection admission elapsed")
+            return min(0.5, remaining)
+
+        with self.journal._read_connection(self.journal.options.query_timeout) as (connection, _):
+            precheck = connection.execute("SELECT state,revision FROM obs_policies" + where, key).fetchone()
+        if precheck is None or precheck["state"] != row["state"] or precheck["revision"] != row["revision"]:
+            return
+
+        attempt = fence = None
+        if next_state == "active":
+            attempt, fence = status["attempt"], status["fence"]
+            confirm = getattr(self.kernel, "_stall_policy_selected", None)
+            already_selected = (status["policy_version"] == version and confirm is not None and confirm(
+                row["execution_id"], attempt=attempt, fence=fence, policy_version=version,
+                timeout_seconds=kernel_window()))
+            if not already_selected:
                 self.kernel.set_stall_policy(row["execution_id"], attempt=attempt, fence=fence,
-                                             policy_version=f"{row['policy_id']}:{row['version']}")
-                connection.execute("UPDATE obs_policies SET state='active',attempt=?,fence=?,revision=revision+1 WHERE policy_id=? AND version=? AND execution_id=? AND attempt=? AND fence=?",
-                                   (attempt, fence, *key))
+                                             policy_version=version, timeout_seconds=kernel_window())
+        else:
+            status = self.kernel.supervision_status(row["execution_id"], timeout_seconds=kernel_window())
+            next_state = self._selected_policy_state(row, status)
+            if next_state is None:
+                return
+            if next_state == "active":
+                attempt, fence = status["attempt"], status["fence"]
+                confirm = getattr(self.kernel, "_stall_policy_selected", None)
+                already_selected = (status["policy_version"] == version and confirm is not None and confirm(
+                    row["execution_id"], attempt=attempt, fence=fence, policy_version=version,
+                    timeout_seconds=kernel_window()))
+                if not already_selected:
+                    self.kernel.set_stall_policy(row["execution_id"], attempt=attempt, fence=fence,
+                                                 policy_version=version, timeout_seconds=kernel_window())
+
+        deadline = time.monotonic() + self.journal.options.write_timeout
+        with self.journal._transaction(operation="stall._select_policies", _deadline=deadline) as (connection, _):
+            current = connection.execute("SELECT state,revision FROM obs_policies" + where, key).fetchone()
+            if current is None or current["state"] != row["state"] or current["revision"] != row["revision"]:
+                return
+            if next_state != "active":
+                connection.execute("UPDATE obs_policies SET state=?,revision=revision+1" + where,
+                                   (next_state, *key))
+                return
+            connection.execute("UPDATE obs_policies SET state='active',attempt=?,fence=?,revision=revision+1" + where,
+                               (attempt, fence, *key))
+
+    @staticmethod
+    def _selected_policy_state(row, status):
+        state = status["execution_state"]
+        if state in ("queued", "leased"):
+            return None
+        if state != "running":
+            return "closed"
+        identity = (status["attempt"], status["fence"])
+        if row["state"] == "pending_execution":
+            # Running includes native startup. A queued subscription only
+            # promotes to the generation with a durable handler entry ACK.
+            if status["entry_state"] != "confirmed" or (
+                    status["entry_attempt"], status["entry_fence"]) != identity:
+                return None
+        elif (row["attempt"], row["fence"]) != identity:
+            return "superseded"
+        return "active"
 
     def _observed(self, row, policy, status, report):
         if status["execution_state"] != "running" or (status["attempt"], status["fence"]) != (row["attempt"], row["fence"]):
@@ -223,20 +284,44 @@ class StallSupervisor:
             return {"state": "pending", "reason": "evaluation_busy", "evaluated": 0}
         evaluated = 0
         try:
-            self._select_policies()
+            selection_failure = None
             with self.journal._read_connection(self.journal.options.query_timeout) as (connection, _):
-                rows = connection.execute("SELECT * FROM obs_policies WHERE state='active' ORDER BY rowid LIMIT ?",
-                                          (self.max_policies,)).fetchall()
+                has_selecting = connection.execute(
+                    "SELECT 1 FROM obs_policies WHERE state IN ('registering_policy','pending_execution') LIMIT 1"
+                ).fetchone() is not None
+                rows = ([] if has_selecting else connection.execute(
+                    "SELECT * FROM obs_policies WHERE state='active' ORDER BY rowid LIMIT ?",
+                    (self.max_policies,)).fetchall())
+                has_episodes = connection.execute(
+                    "SELECT 1 FROM obs_episodes WHERE state IN ('ending','registering') LIMIT 1"
+                ).fetchone() is not None
+                has_outbox = (
+                    self.notification_bridge is not None
+                    and not (has_selecting or rows or has_episodes)
+                    and connection.execute(
+                        "SELECT 1 FROM obs_outbox WHERE state IN ('pending','delivering') LIMIT 1"
+                    ).fetchone() is not None
+                )
+            if has_selecting:
+                selection_failure = self._select_policies()
+                with self.journal._read_connection(self.journal.options.query_timeout) as (connection, _):
+                    rows = connection.execute("SELECT * FROM obs_policies WHERE state='active' ORDER BY rowid LIMIT ?",
+                                              (self.max_policies,)).fetchall()
             for row in rows:
                 try:
                     self._evaluate(row)
                     evaluated += 1
                 except Exception as error:
                     self._last_error = f"{type(error).__name__}: {error}"
-            self._clear_pending()
-            self._register_pending()
+            if has_episodes or rows or selection_failure is not None:
+                self._clear_pending()
+                self._register_pending()
             self._ticks += 1
-            self._wake.set()
+            if has_selecting or rows or has_episodes or has_outbox:
+                self._wake.set()
+            if selection_failure is not None:
+                self._last_error = selection_failure
+                return {"state": "degraded", "evaluated": evaluated, "error": selection_failure}
             return {"state": "evaluated", "evaluated": evaluated, "error": self._last_error}
         except Exception as error:
             self._last_error = f"{type(error).__name__}: {error}"
@@ -256,13 +341,15 @@ class StallSupervisor:
         previous = json.loads(row["continuity_id"]) if row["continuity_id"] else None
         sources = sorted(source["source_id"] for source in report["sources"])
         if previous:
+            from ..execution_kernel.budget import ClockCheckpoint
+
             checkpoint = ClockCheckpoint.from_dict(previous["clock"])
             elapsed = sample.elapsed_at - checkpoint.elapsed_at
             if checkpoint.effective_time(sample) is None or sample.wall_at < checkpoint.wall_at:
                 reason = "clock_continuity_unknown"
             elif elapsed > max(self.sample_interval * 2.5, self.journal.options.process_freshness):
                 reason = "sampling_gap"
-            elif previous.get("sources") != sources:
+            elif not set(previous.get("sources", ())).issubset(sources):
                 reason = "collector_identity_changed"
             elif previous.get("gap_count", 0) != report["collection_gaps"]:
                 reason = "collection_gap"
@@ -405,7 +492,21 @@ class StallSupervisor:
         if not self._delivery_lock.acquire(blocking=False):
             return {"state": "pending", "reason": "delivery_capacity_occupied"}
         try:
-            with self.journal._transaction(operation="stall.deliver_pending") as (connection, now):
+            if not self.journal.writer:
+                raise ObservationError("read-only observation journal cannot write")
+            deadline = time.monotonic() + self.journal.options.write_timeout
+            read_timeout = min(self.journal.options.query_timeout, self.journal.options.write_timeout)
+            with self.journal._read_connection(read_timeout) as (connection, budget):
+                now = float(self.journal.clock())
+                if not math.isfinite(now):
+                    raise ObservationError("observation wall clock is not finite")
+                ready = connection.execute(
+                    "SELECT 1 FROM obs_outbox WHERE (state='pending' AND next_attempt_at<=?) "
+                    "OR (state='delivering' AND expires_at<=?) LIMIT 1", (now, now)).fetchone()
+                budget.check()
+            if ready is None:
+                return {"state": "idle"}
+            with self.journal._transaction(operation="stall.deliver_pending", _deadline=deadline) as (connection, now):
                 connection.execute("UPDATE obs_outbox SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END,"
                                    "lease_id=NULL,owner=NULL,expires_at=NULL,next_attempt_at=?,revision=revision+1 "
                                    "WHERE state='delivering' AND expires_at<=?", (now, now))
@@ -494,16 +595,36 @@ class StallSupervisor:
         return self.journal.options.page_events if limit is None else min(limit, self.journal.options.page_events)
 
     def start(self) -> StallSupervisor:
-        with self._lifecycle_lock:
-            if self._closed:
+        self._lifecycle_lock.acquire()
+        try:
+            if self._closed or self._stop.is_set():
                 raise RuntimeError("stall supervisor is closed")
+            if ((self._sampler is not None and self._sampler_start != "started")
+                    or (self._delivery is not None and self._delivery_start != "started")):
+                raise RuntimeError("stall supervisor startup outcome is unknown")
             if self._sampler is None:
-                self._sampler = threading.Thread(target=self._sample_loop, name="dispatcher-stall-sampler", daemon=True)
+                self._sampler = threading.Thread(target=self._run_sampler, name="dispatcher-stall-sampler", daemon=True)
+                self._sampler_start = "unknown"
                 self._sampler.start()
+                self._sampler_start = "started"
+            if self._stop.is_set():
+                raise RuntimeError("stall supervisor is closing")
             if self.notification_bridge is not None and self._delivery is None:
-                self._delivery = threading.Thread(target=self._delivery_loop, name="dispatcher-stall-bridge", daemon=True)
+                self._delivery = threading.Thread(target=self._run_delivery, name="dispatcher-stall-bridge", daemon=True)
+                self._delivery_start = "unknown"
                 self._delivery.start()
+                self._delivery_start = "started"
+        finally:
+            self._lifecycle_lock.release()
         return self
+
+    def _run_sampler(self):
+        self._sampler_entered.set()
+        self._sample_loop()
+
+    def _run_delivery(self):
+        self._delivery_entered.set()
+        self._delivery_loop()
 
     def _sample_loop(self):
         while not self._stop.is_set():
@@ -525,18 +646,65 @@ class StallSupervisor:
         return {"ticks": self._ticks, "error": self._last_error, "closed": self._closed,
                 "sampler_alive": self._sampler is not None and self._sampler.is_alive(),
                 "delivery_alive": self._delivery is not None and self._delivery.is_alive(),
+                "startup_pending": ((self._sampler is not None and self._sampler_start not in ("started", "stopped"))
+                                    or (self._delivery is not None and self._delivery_start not in ("started", "stopped"))),
                 "delivery_capacity": 1, "delivery_occupied": self._delivery_lock.locked()}
+
+    @staticmethod
+    def _worker_pending(thread, state, entered, deadline):
+        if thread is None:
+            return state != "new"
+        if state != "started" and not entered.is_set():
+            return True
+        if thread is threading.current_thread():
+            return True
+        try:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        except RuntimeError:
+            return True
+        return thread.is_alive()
+
+    def _storage_close_pending(self, deadline: float) -> bool:
+        if not self._lifecycle_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return True
+        try:
+            sampler, state = self._sampler, self._sampler_start
+            delivery, delivery_state = self._delivery, self._delivery_start
+        finally:
+            self._lifecycle_lock.release()
+        sampler_pending = self._worker_pending(sampler, state, self._sampler_entered, deadline)
+        delivery_pending = self._worker_pending(delivery, delivery_state, self._delivery_entered, deadline)
+        return sampler_pending or delivery_pending
 
     def close(self, *, timeout: float = 1) -> dict[str, Any]:
         deadline = time.monotonic() + positive(timeout, "timeout")
         self._stop.set()
         self._wake.set()
         self._closed = True
-        for thread in (self._sampler, self._delivery):
-            if thread is not None:
-                thread.join(max(0.0, deadline - time.monotonic()))
+        if not self._lifecycle_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            report = self.health()
+            report["state"] = "pending"
+            return report
+        try:
+            sampler, sampler_state = self._sampler, self._sampler_start
+            delivery, delivery_state = self._delivery, self._delivery_start
+        finally:
+            self._lifecycle_lock.release()
+        sampler_pending = self._worker_pending(sampler, sampler_state, self._sampler_entered, deadline)
+        delivery_pending = self._worker_pending(delivery, delivery_state, self._delivery_entered, deadline)
+        if not sampler_pending and not delivery_pending:
+            if self._lifecycle_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                try:
+                    if self._sampler is sampler and sampler is not None:
+                        self._sampler_start = "stopped"
+                    if self._delivery is delivery and delivery is not None:
+                        self._delivery_start = "stopped"
+                finally:
+                    self._lifecycle_lock.release()
+            else:
+                sampler_pending = True
         report = self.health()
-        report["state"] = "pending" if report["sampler_alive"] or report["delivery_alive"] else "closed"
+        report["state"] = "pending" if sampler_pending or delivery_pending else "closed"
         return report
 
 

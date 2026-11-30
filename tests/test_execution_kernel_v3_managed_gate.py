@@ -191,6 +191,20 @@ class ManagedGateTests(unittest.TestCase):
             upgrade_kernel_schema_v10_to_v11(upgraded)
             from dispatcher_sdk.execution_kernel._sqlite_schema import upgrade_kernel_schema_v11_to_v12
             upgrade_kernel_schema_v11_to_v12(upgraded)
+            from dispatcher_sdk.execution_kernel._sqlite_schema import upgrade_kernel_schema_v12_to_v13
+            upgrade_kernel_schema_v12_to_v13(upgraded)
+            from dispatcher_sdk.execution_kernel._sqlite_schema import upgrade_kernel_schema_v13_to_v14
+            upgrade_kernel_schema_v13_to_v14(upgraded)
+            from dispatcher_sdk.execution_kernel._sqlite_schema import (
+                upgrade_kernel_schema_v14_to_v15, upgrade_kernel_schema_v15_to_v16,
+                upgrade_kernel_schema_v16_to_v17, upgrade_kernel_schema_v17_to_v18,
+                upgrade_kernel_schema_v18_to_v19,
+            )
+            upgrade_kernel_schema_v14_to_v15(upgraded)
+            upgrade_kernel_schema_v15_to_v16(upgraded)
+            upgrade_kernel_schema_v16_to_v17(upgraded)
+            upgrade_kernel_schema_v17_to_v18(upgraded)
+            upgrade_kernel_schema_v18_to_v19(upgraded)
         upgraded_kernel = SQLiteKernel(legacy_path)
         self.addCleanup(upgraded_kernel.close)
         snapshot = upgraded_kernel.get("legacy:one")

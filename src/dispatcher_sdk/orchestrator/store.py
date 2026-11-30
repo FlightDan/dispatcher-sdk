@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
+import math
+import time
+from contextvars import ContextVar
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from ..durability import configure_sqlite_connection
 from .._sqlite_admission import begin_immediate
+from .._sqlite_errors import is_sqlite_contention
 from ..storage_connection import connect as storage_connect
 from ..content import CONTENT_SCHEMA, decode_value, encode_value
-from .contracts import CommandConflict, OrchestrationError, HistoryExpired, EventCursorExpired, RunDisposed, TERMINAL, canonical
+from .contracts import (
+    CommandConflict,
+    CommandReceiptExpired,
+    EventCursorExpired,
+    HistoryExpired,
+    OrchestrationError,
+    RunDisposed,
+    TERMINAL,
+    canonical,
+)
+
+
+_CALLER_DEADLINES = ContextVar("orchestrator_caller_deadlines", default=())
+
+
+class _CallerOrchestratorDeadlineExpired(TimeoutError):
+    """The caller's deadline expired before a storage operation."""
 
 
 ORCHESTRATOR_SCHEMA_VERSION = 6
@@ -304,45 +325,124 @@ def initialize_storage_tracking(connection):
                 'UPDATE sdk_storage_clock SET mutation=mutation+1 WHERE singleton=1; END')
 
 
+@lru_cache(maxsize=1)
+def _expected_orchestrator_schema_objects():
+    from .notifications import NotificationsMixin
+    from .results import ResultsMixin
+
+    reference = sqlite3.connect(":memory:")
+    try:
+        execute_schema(reference, SCHEMA)
+        ResultsMixin._init_results(type("_Ref", (), {"max_result_deliveries": 5})(), reference)
+        NotificationsMixin._init_notifications(reference)
+        initialize_storage_tracking(reference)
+        return StoreMixin._schema_objects(reference)
+    finally:
+        reference.close()
+
+
 class StoreMixin:
+    def _failpoint(self, name):
+        return None
+
+    @contextmanager
+    def _caller_control_deadline(self, deadline):
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            raise ValueError("caller control deadline must be finite")
+        token = _CALLER_DEADLINES.set((*_CALLER_DEADLINES.get(), (self, deadline)))
+        try:
+            yield
+        finally:
+            _CALLER_DEADLINES.reset(token)
+
+    def _caller_deadline(self):
+        deadlines = [deadline for store, deadline in _CALLER_DEADLINES.get() if store is self]
+        return min(deadlines) if deadlines else None
+
+    @staticmethod
+    def _check_caller_deadline(deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _CallerOrchestratorDeadlineExpired("Orchestrator caller deadline elapsed")
+
     def _connect(self, *, configure=True):
-        connection = storage_connect(self.db_path, timeout=30)
+        deadline = self._caller_deadline()
+        self._check_caller_deadline(deadline)
+        connection = storage_connect(self.db_path, timeout=30 if deadline is None else 0)
         try:
             connection.row_factory = sqlite3.Row
             if configure:
-                configure_sqlite_connection(connection, self.db_path, durability=self.durability)
+                options = {} if deadline is None else {"timeout_seconds": max(.000001, deadline-time.monotonic())}
+                try:
+                    self._check_caller_deadline(deadline)
+                    configure_sqlite_connection(connection, self.db_path, durability=self.durability, **options)
+                except sqlite3.OperationalError as error:
+                    if is_sqlite_contention(error):
+                        self._check_caller_deadline(deadline)
+                    raise
+            if deadline is not None:
+                self._check_caller_deadline(deadline)
+                connection.execute("PRAGMA busy_timeout=0")
         except BaseException:
             connection.close()
             raise
         return connection
 
     def _initialize_store(self):
-        connection = self._connect(configure=False)
-        try:
-            # Do not change the persistent WAL setting on an unsupported store.
-            connection.execute("BEGIN")
-            self._validate_existing_store(connection)
-            connection.rollback()
-            configure_sqlite_connection(connection, self.db_path, durability=self.durability)
-            connection.execute("BEGIN IMMEDIATE")
-            if not self._validate_existing_store(connection):
-                execute_schema(connection, SCHEMA)
-                self._init_results(connection)
-                self._init_notifications(connection)
-                initialize_storage_tracking(connection)
-                connection.execute("INSERT INTO sdk_storage_clock VALUES(1,0)")
-                connection.execute("INSERT INTO sdk_schema_meta VALUES('orchestrator',?)",
-                                   (ORCHESTRATOR_SCHEMA_VERSION,))
-                import time
-                import uuid
-                connection.execute("INSERT INTO sdk_storage_identity VALUES(1,?,?,?)",
-                                   (uuid.uuid4().hex, uuid.uuid4().hex, time.time()))
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+        pool = getattr(self, "_pool", None)
+        use_pool = pool is not None and self._caller_deadline() is None
+        conn_ctx = pool.writer(configure=False) if use_pool else closing(self._connect(configure=False))
+        with conn_ctx as connection:
+            try:
+                def _create_tables() -> None:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if not self._validate_existing_store(connection):
+                        execute_schema(connection, SCHEMA)
+                        self._init_results(connection)
+                        self._init_notifications(connection)
+                        initialize_storage_tracking(connection)
+                        connection.execute("INSERT INTO sdk_storage_clock VALUES(1,0)")
+                        connection.execute("INSERT INTO sdk_schema_meta VALUES('orchestrator',?)",
+                                           (ORCHESTRATOR_SCHEMA_VERSION,))
+                        import time
+                        import uuid
+                        connection.execute("INSERT INTO sdk_storage_identity VALUES(1,?,?,?)",
+                                           (uuid.uuid4().hex, uuid.uuid4().hex, time.time()))
+                    connection.commit()
+
+                # Do not change the persistent WAL setting on an unsupported store.
+                connection.execute("BEGIN")
+                any_tables = connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+                already_valid = self._validate_existing_store(connection)
+                connection.rollback()
+                if not any_tables:
+                    connection.execute("PRAGMA synchronous = 0")
+                    row = connection.execute("PRAGMA auto_vacuum").fetchone()
+                    if row is not None and int(row[0]) == 0:
+                        connection.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                    try:
+                        _create_tables()
+                    except BaseException:
+                        if connection.in_transaction:
+                            connection.rollback()
+                        connection.execute(f"PRAGMA synchronous = {2 if self.durability == 'full' else 1}")
+                        raise
+                    configure_sqlite_connection(connection, self.db_path, durability=self.durability)
+                    return
+                configure_sqlite_connection(connection, self.db_path, durability=self.durability)
+                if already_valid:
+                    return
+                if self.durability == "full":
+                    connection.execute("PRAGMA synchronous = 1")
+                _create_tables()
+                if self.durability == "full":
+                    connection.execute("PRAGMA synchronous = 2")
+                    row = connection.execute("PRAGMA synchronous").fetchone()
+                    if row is None or int(row[0]) != 2:
+                        raise RuntimeError(f"SQLite refused synchronous=2: {None if row is None else row[0]!r}")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
 
     def _validate_existing_store(self, connection):
         tables = {row[0] for row in connection.execute(
@@ -356,16 +456,31 @@ class StoreMixin:
         marker = connection.execute("SELECT component,version FROM sdk_schema_meta").fetchall()
         if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
             raise OrchestrationError("unsupported orchestration schema version; use an explicit copy upgrade")
-        reference = sqlite3.connect(":memory:")
-        try:
-            execute_schema(reference, SCHEMA)
-            self._init_results(reference)
-            self._init_notifications(reference)
-            initialize_storage_tracking(reference)
-            if self._schema_objects(connection) != self._schema_objects(reference):
-                raise OrchestrationError("orchestration schema differs from its declared version")
-        finally:
-            reference.close()
+        from .notifications import NotificationsMixin
+        from .results import ResultsMixin, _integer
+
+        cls = type(self)
+        inst_dict = getattr(self, "__dict__", {})
+        if (
+            "_init_results" not in inst_dict
+            and "_init_notifications" not in inst_dict
+            and getattr(cls, "_init_results", None) is ResultsMixin._init_results
+            and getattr(cls, "_init_notifications", None) is NotificationsMixin._init_notifications
+        ):
+            _integer(getattr(self, "max_result_deliveries", 5), "max_result_deliveries")
+            expected = _expected_orchestrator_schema_objects()
+        else:
+            reference = sqlite3.connect(":memory:")
+            try:
+                execute_schema(reference, SCHEMA)
+                self._init_results(reference)
+                self._init_notifications(reference)
+                initialize_storage_tracking(reference)
+                expected = self._schema_objects(reference)
+            finally:
+                reference.close()
+        if self._schema_objects(connection) != expected:
+            raise OrchestrationError("orchestration schema differs from its declared version")
         identity = connection.execute(
             "SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1").fetchone()
         clock = connection.execute("SELECT mutation FROM sdk_storage_clock WHERE singleton=1").fetchone()
@@ -384,18 +499,99 @@ class StoreMixin:
                     "SELECT type,name,sql FROM sqlite_master WHERE (name GLOB 'sdk_*' OR tbl_name GLOB 'sdk_*') AND sql IS NOT NULL")}
 
     @contextmanager
-    def _transaction(self):
-        connection = self._connect()
-        try:
-            begin_immediate(connection)
-            yield connection
-            self._failpoint("before_commit")
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+    def _readonly(self):
+        pool = getattr(self, "_pool", None)
+        deadline = self._caller_deadline()
+        self._check_caller_deadline(deadline)
+        if pool is None:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN")
+                yield connection
+            finally:
+                if connection.in_transaction:
+                    connection.rollback()
+                connection.close()
+            return
+        with pool.reader(
+            busy_timeout_ms=0 if deadline is not None else None,
+            participant_timeout=0.0,
+        ) as connection:
+            already_in_tx = connection.in_transaction
+            if not already_in_tx:
+                if deadline is not None:
+                    while True:
+                        self._check_caller_deadline(deadline)
+                        try:
+                            connection.execute("BEGIN")
+                            connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                            break
+                        except sqlite3.OperationalError as error:
+                            if connection.in_transaction:
+                                connection.rollback()
+                            if not is_sqlite_contention(error):
+                                raise
+                            self._check_caller_deadline(deadline)
+                            time.sleep(min(.005, max(0, deadline - time.monotonic())))
+                else:
+                    connection.execute("BEGIN")
+            try:
+                yield connection
+            finally:
+                if not already_in_tx and connection.in_transaction:
+                    connection.rollback()
+
+    @contextmanager
+    def _transaction(self, *, boundary: bool = False):
+        deadline = self._caller_deadline()
+        pool = getattr(self, "_pool", None)
+
+        def run_tx(connection):
+            def admission(operation, *, committing=False):
+                while True:
+                    self._check_caller_deadline(deadline)
+                    try:
+                        return operation()
+                    except sqlite3.OperationalError as error:
+                        code = getattr(error, "sqlite_errorcode", None)
+                        busy = ((code & 255) == 5 if isinstance(code, int)
+                                else code is None and str(error).lower() == "database is locked")
+                        if (deadline is None or not is_sqlite_contention(error)
+                                or committing and (not busy or not connection.in_transaction)):
+                            raise
+                        self._check_caller_deadline(deadline)
+                        time.sleep(min(.005, max(0, deadline - time.monotonic())))
+            try:
+                if deadline is None:
+                    begin_immediate(connection)
+                else:
+                    admission(lambda: connection.execute("BEGIN IMMEDIATE"))
+                yield connection
+                self._failpoint("before_commit")
+                admission(connection.commit, committing=True)
+                self._orch_tx_seq = getattr(self, "_orch_tx_seq", 0) + 1
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+
+        if pool is None:
+            connection = self._connect()
+            try:
+                yield from run_tx(connection)
+            finally:
+                connection.close()
+            return
+
+        self._check_caller_deadline(deadline)
+        p_timeout = 30.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        with pool.writer(
+            busy_timeout_ms=0 if deadline is not None else 30000,
+            participant_timeout=p_timeout,
+        ) as connection:
+            yield from run_tx(connection)
+            if boundary and self.durability == "tiered" and not connection.in_transaction:
+                pool.sync_boundary()
 
     @staticmethod
     def _assert_not_disposed(connection, run_id):
@@ -494,6 +690,11 @@ class StoreMixin:
             "SELECT digest,response FROM sdk_commands WHERE run_id=? AND command_id=?",
             (run_id, command_id)).fetchone()
         if row is None:
+            if connection.execute(
+                "SELECT 1 FROM sdk_retention_times WHERE category='expired_command' AND record_key=?",
+                (canonical([run_id, command_id]),),
+            ).fetchone() is not None:
+                raise CommandReceiptExpired(run_id, command_id)
             return None
         if row["digest"] != fingerprint:
             raise CommandConflict("command identity already has different content")
@@ -515,17 +716,26 @@ class StoreMixin:
             "DO UPDATE SET high_water=excluded.high_water", (state["run_id"], cursor.lastrowid))
 
     @staticmethod
-    def _item_values(state, changes=None):
-        for key, value in state.items():
-            if key not in {"run_id", "revision", "tasks", "waits", "signals"}:
-                yield "root", key, value
+    def _item_values(state, changes=None, *, _skip_unchanged_roots=False):
         if changes is None:
+            for key, value in state.items():
+                if key not in {"run_id", "revision", "tasks", "waits", "signals"}:
+                    yield "root", key, value
             changes = {(section, key) for section in ("waits", "signals") for key in state[section]}
             for task_id, task in state["tasks"].items():
                 changes.add(("task", task_id))
                 changes.update(("attempt", canonical([task_id, index]))
                                for index in range(len(task["attempts"])))
+        else:
+            for key, value in state.items():
+                if key in {"run_id", "revision", "tasks", "waits", "signals"}:
+                    continue
+                if _skip_unchanged_roots and key in {"input", "definition", "application_state"} and ("root", key) not in changes:
+                    continue
+                yield "root", key, value
         for section, key in sorted(changes):
+            if section == "root":
+                continue
             if section == "task":
                 yield section, key, {k: v for k, v in state["tasks"][key].items() if k != "attempts"}
             elif section == "attempt":
@@ -535,7 +745,7 @@ class StoreMixin:
                 yield section, key, state[section][key]
 
     @classmethod
-    def _save(cls, connection, state, *, changes=None):
+    def _save(cls, connection, state, *, changes=None, _skip_unchanged_roots=False):
         connection.execute("UPDATE sdk_runs SET revision=?,state=? WHERE run_id=?",
                            (state["revision"], state["state"], state["run_id"]))
         connection.execute("INSERT INTO sdk_run_revisions VALUES(?,?)",
@@ -543,7 +753,7 @@ class StoreMixin:
         connection.execute(
             "INSERT INTO sdk_retention_times VALUES('revision',?,(julianday('now')-2440587.5)*86400.0)",
             (canonical([state["run_id"], state["revision"]]),))
-        for section, key, value in cls._item_values(state, changes):
+        for section, key, value in cls._item_values(state, changes, _skip_unchanged_roots=_skip_unchanged_roots):
             if section == "root" and key == "application_state":
                 streamed = connection.execute(
                     "SELECT i.value FROM sdk_run_items i WHERE i.run_id=? AND i.section='root' "

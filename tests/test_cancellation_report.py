@@ -1,6 +1,6 @@
 """Cancellation evidence must survive restart without inventing cleanup proof."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import ctypes
 import json
@@ -17,8 +17,9 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from dispatcher_sdk.execution_kernel import CASConflictError, RetryPolicy, Runtime, SandboxHandler, SandboxSpec, SandboxOutcomeUnknown
+from dispatcher_sdk.execution_kernel import CASConflictError, EffectRecoveryRequiredError, RetryPolicy, Runtime, SandboxHandler, SandboxSpec, SandboxOutcomeUnknown
 from dispatcher_sdk.execution_kernel.cancellation import CancellationJournal, inspect_cancellation_journal
+from dispatcher_sdk.execution_kernel.sqlite import SQLiteKernel
 from dispatcher_sdk.orchestrator import Orchestrator, Operations, inspect_cancellation
 from tests.test_runtime_host import wait_until
 from tests.test_runtime_host_cancel_tree import cancellable_process_tree
@@ -55,9 +56,63 @@ def _crash_after_commit(root):
     runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
 
 
+def _tree_with_effect(payload, context):
+    Path(payload["root"], "supervisor.pid").write_text(str(os.getppid()))
+    return context.effects.execute_once("tree-effect", "external", {},
+        lambda: cancellable_process_tree(payload, context))
+
+
+_tree_with_effect.__execution_kernel_revision__ = "nested-tree-effect-v1"
+
+
+@contextmanager
+def _fail_caller_read_after_cancellation(runtime):
+    kernel = runtime.kernel
+    cancel, get = kernel.cancel, kernel.get
+    caller = threading.get_ident()
+    committed = []
+
+    def commit(*args, **kwargs):
+        try:
+            return cancel(*args, **kwargs)
+        except EffectRecoveryRequiredError as error:
+            committed.append(error)
+            raise
+
+    def read(*args, **kwargs):
+        if committed and threading.get_ident() == caller:
+            raise sqlite3.OperationalError("injected read failure after cancellation commit")
+        return get(*args, **kwargs)
+
+    with patch.object(kernel, "cancel", side_effect=commit), patch.object(kernel, "get", side_effect=read):
+        yield committed
+
+
+def _die_cancelling_tree(root):
+    root = Path(root)
+    runtime = Runtime(str(root / "kernel.db"), {"tree": _tree_with_effect}, isolation_mode="process",
+                      cancellation_journal_path=str(root / "cancel.db"), source_id="test-source")
+    threading.Thread(target=runtime.run_once, daemon=True).start()
+    wait_until(lambda: (root / "tree.json").exists(), timeout=8)
+    wait_until(lambda: (root / "cancel-now").exists(), timeout=8)
+    cancel = runtime.kernel.cancel
+
+    def die_after_revocation(*args, **kwargs):
+        try:
+            cancel(*args, **kwargs)
+        except EffectRecoveryRequiredError:
+            os._exit(73)
+        raise AssertionError("expected the original performing effect to require recovery")
+
+    runtime.kernel.cancel = die_after_revocation
+    runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+
+
 class CancellationReportTests(unittest.TestCase):
     def setUp(self):
-        if self._testMethodName == "test_reopened_thread_runtime_cannot_prove_externally_claimed_cleanup":
+        if self._testMethodName in (
+                "test_reopened_thread_runtime_cannot_prove_externally_claimed_cleanup",
+                "test_post_commit_journal_failure_still_reaps_real_process_tree"):
             self.root = retained_directory("sdk-reopened-cancellation-report-")
             return
         if self._testMethodName in (
@@ -256,6 +311,75 @@ class CancellationReportTests(unittest.TestCase):
             release.set()
             runtime.close()
 
+    def test_post_commit_read_failure_cannot_leave_running_thread_authorized(self):
+        started, release = threading.Event(), threading.Event()
+
+        def perform():
+            started.set()
+            release.wait(10)
+            return "late"
+
+        def blocked(payload, context):
+            return context.effects.execute_once("thread-effect", "external", {}, perform)
+
+        blocked.__execution_kernel_revision__ = "cancel-read-thread-v1"
+        runtime, sdk = self.stack({"blocked": blocked})
+        with runtime, ThreadPoolExecutor(max_workers=1) as executor:
+            self.setup_task(runtime, sdk, "blocked")
+            future = executor.submit(runtime.run_once)
+            try:
+                self.assertTrue(started.wait(5))
+                current = runtime.kernel.get("x")
+                identity = ("x", current.attempt, current.fence)
+                authority = runtime._thread_authority_by_execution[identity]
+                self.assertTrue(authority.is_set())
+                with _fail_caller_read_after_cancellation(runtime) as committed:
+                    with self.assertRaises((EffectRecoveryRequiredError, sqlite3.OperationalError)) as caught:
+                        runtime.cancel("x", expected_revision=current.revision)
+                self.assertEqual(runtime.kernel.get("x").state, "recovery_required")
+                self.assertFalse(authority.is_set(), f"commit was followed by {caught.exception!r}")
+                self.assertIs(caught.exception, committed[0])
+                report = self.report(sdk)
+                self.assertEqual((report.kernel_attempt, report.fence), identity[1:])
+                self.assertEqual(report.local_process_tree_reaped.status, "not_applicable")
+                self.assertEqual(report.external_outcome.status, "unknown")
+            finally:
+                release.set()
+            future.result(timeout=10)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process containment")
+    def test_post_commit_read_failure_cannot_leave_process_tree_running(self):
+        runtime, sdk = self.stack({"tree": _tree_with_effect}, "process")
+        with runtime, ThreadPoolExecutor(max_workers=1) as executor:
+            self.setup_task(runtime, sdk, "tree", {"root": str(self.root)})
+            future = executor.submit(runtime.run_once)
+            pids = ()
+            try:
+                wait_until(lambda: (self.root / "tree.json").exists(), timeout=10)
+                pids = json.loads((self.root / "tree.json").read_text())
+                current = runtime.kernel.get("x")
+                with _fail_caller_read_after_cancellation(runtime) as committed:
+                    with self.assertRaises((EffectRecoveryRequiredError, sqlite3.OperationalError)) as caught:
+                        runtime.cancel("x", expected_revision=current.revision, timeout_seconds=2)
+                self.assertEqual(runtime.kernel.get("x").state, "recovery_required")
+                self.assertFalse(any(Path(f"/proc/{pid}").exists() for pid in pids),
+                                 f"processes survived cancellation followed by {caught.exception!r}")
+                self.assertIs(caught.exception, committed[0])
+                report = self.report(sdk)
+                self.assertEqual((report.kernel_attempt, report.fence), (current.attempt, current.fence))
+                self.assertEqual(report.local_process_tree_reaped.status, "confirmed")
+                self.assertEqual(report.external_outcome.status, "unknown")
+            finally:
+                # Re-enter without injection so the baseline failure can clean
+                # up its real descendants before the assertion is reported.
+                if not pids or any(Path(f"/proc/{pid}").exists() for pid in pids):
+                    snapshot = runtime.kernel.get("x")
+                    try:
+                        runtime.cancel("x", expected_revision=snapshot.revision, timeout_seconds=2)
+                    except EffectRecoveryRequiredError:
+                        pass
+            future.result(timeout=10)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process containment")
     def test_real_process_tree_receipt_survives_reopen(self):
         runtime, sdk = self.stack({"tree": cancellable_process_tree}, "process")
@@ -284,6 +408,106 @@ class CancellationReportTests(unittest.TestCase):
             self.assertEqual(report.local_process_tree_reaped.status, "confirmed")
             self.assertEqual(len(report.receipt_ids), 1)
 
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"),
+                         "requires Linux subreaper and pidfds")
+    def test_cancelled_tree_survives_runtime_loss_as_exact_cleanup_evidence(self):
+        runtime, sdk = self.stack({"tree": _tree_with_effect}, "process")
+        self.setup_task(runtime, sdk, "tree", {"root": str(self.root)})
+        self.cancel_task(sdk)
+        runtime.close()
+        # Stand in for init so this test controls exactly when the orphaned
+        # supervisor has been reaped, including in containers with no init.
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        supervisor = None
+        try:
+            with subprocess.Popen([sys.executable, "-c",
+                    "from tests.test_cancellation_report import _die_cancelling_tree; "
+                    "import sys; _die_cancelling_tree(sys.argv[1])", str(self.root)]) as owner:
+                wait_until(lambda: (self.root / "tree.json").exists(), timeout=10)
+                supervisor = int((self.root / "supervisor.pid").read_text())
+                pids = json.loads((self.root / "tree.json").read_text())
+                # Hold the real settlement writer past the normal 50 ms IPC
+                # handoff. The dead Runtime cannot retry on the child's behalf.
+                with closing(sqlite3.connect(runtime.settlement_storage["path"])) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    (self.root / "cancel-now").touch()
+                    self.assertEqual(owner.wait(timeout=8), 73)
+                    wait_until(lambda: all(not Path(f"/proc/{pid}").exists() for pid in pids), timeout=5)
+                    time.sleep(.12)
+                    writer.rollback()
+            reopened, sdk = self.stack({"tree": _tree_with_effect}, "process")
+            with reopened:
+                wait_until(lambda: os.waitid(os.P_PID, supervisor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                           is not None, timeout=5)
+                self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "unknown")
+                self.assertEqual(os.waitpid(supervisor, 0)[0], supervisor)
+                supervisor = None
+                report = self.report(sdk)
+                self.assertEqual((report.kernel_attempt, report.fence, report.execution_state),
+                                 (1, 1, "recovery_required"))
+                self.assertEqual((report.local_process_tree_reaped.status, report.local_process_tree_reaped.code),
+                                 ("confirmed", "posix_containment_and_supervisor_gone"))
+                self.assertEqual(report.external_outcome.status, "unknown")
+                self.assertFalse(report.execution_result_known)
+                def lose_ack(name):
+                    if name == "after_kernel_delivery":
+                        raise RuntimeError("injected loss of cancellation delivery confirmation")
+
+                first_delivery = Orchestrator(self.root / "app.db", reopened.kernel,
+                                              runtime=reopened, failpoint=lose_ack)
+                with self.assertRaisesRegex(RuntimeError, "loss of cancellation delivery confirmation"):
+                    first_delivery.flush()
+                self.assertEqual(self.report(sdk).command_delivered.status, "pending")
+                self.assertEqual(sdk.flush(), 1)
+                self.assertEqual(sdk.flush(), 0)
+                receipt = self.report(sdk)
+                self.assertEqual(receipt.command_delivered.status, "confirmed")
+                self.assertEqual((receipt.kernel_attempt, receipt.fence, receipt.execution_revision),
+                                 (report.kernel_attempt, report.fence, report.execution_revision))
+                self.assertEqual((receipt.local_process_tree_reaped.code, receipt.local_process_tree_reaped.source),
+                                 ("posix_containment_and_supervisor_gone", "cancellation_journal"))
+                self.assertEqual(receipt.external_outcome.status, "unknown")
+                for pid in pids:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+        finally:
+            try:
+                if supervisor is not None:
+                    # Release the fixture worker so the original supervisor can
+                    # perform its normal containment even on regression.
+                    pid_path = self.root / "tree.json"
+                    if pid_path.exists():
+                        # Only signal fixture descendants still belonging to
+                        # this unreaped supervisor.
+                        from dispatcher_sdk.execution_kernel._process_runtime import _stop_flush_descendants
+                        _stop_flush_descendants(supervisor, -1)
+                    wait_until(lambda: os.waitpid(supervisor, os.WNOHANG)[0] == supervisor, timeout=8)
+            finally:
+                self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
+
+    def test_delayed_exact_reap_receipt_is_visible_after_registration_loss_and_reopen(self):
+        runtime, sdk = self.stack({"echo": echo}, "process")
+        try:
+            self.setup_task(runtime, sdk, "echo")
+            lease = runtime.kernel.claim_and_start("fixture-owner", execution_id="x")
+            runtime.cancel("x", expected_revision=lease.revision, timeout_seconds=2)
+            self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "unknown")
+            # Synthetic receipt models a fact delivered only after the
+            # cancellation's original control window, for the same lease.
+            runtime._settlement_journal.note(lease, "process_cleanup",
+                {"state": "confirmed", "source": "runtime_supervisor_reaped"}, timeout_seconds=1)
+            self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "confirmed")
+        finally:
+            runtime.close()
+        reopened, sdk = self.stack({"echo": echo}, "process")
+        with reopened:
+            report = self.report(sdk)
+            self.assertEqual(report.local_process_tree_reaped.status, "confirmed")
+            self.assertEqual(report.local_process_tree_reaped.source, "settlement_journal")
+
     def test_stale_revision_records_failure_without_cleanup_proof(self):
         runtime, sdk = self.stack()
         with runtime:
@@ -306,6 +530,32 @@ class CancellationReportTests(unittest.TestCase):
             self.assertEqual(failure["details"]["authority"], "unknown")
             self.assertEqual(failure["details"]["type"], type(raised.exception).__name__)
             self.assertEqual(failure["details"]["message"], str(raised.exception))
+
+    def test_cancel_read_cannot_bind_new_generation_to_old_receipt(self):
+        runtime, sdk = self.stack()
+        with runtime:
+            self.setup_task(runtime, sdk)
+            before = runtime.kernel.get("x")
+            reserve = runtime.kernel.lifecycle_reserve
+            with closing(SQLiteKernel(runtime.kernel.db_path)) as other:
+                def interleave(*args, **kwargs):
+                    lease = other.claim_and_start("other-runtime", execution_id="x")
+                    self.assertIsNotNone(lease)
+                    other.cancel("x", lease=lease)
+                    return reserve(*args, **kwargs)
+
+                with patch.object(runtime.kernel, "lifecycle_reserve", side_effect=interleave):
+                    with self.assertRaisesRegex(CASConflictError, "generation changed"):
+                        runtime.cancel("x", expected_revision=before.revision)
+                current = other.get("x")
+            self.assertEqual((before.attempt, before.fence), (0, 0))
+            self.assertEqual((current.attempt, current.fence, current.state), (1, 1, "cancelled"))
+            stale_receipts = inspect_cancellation_journal(self.root / "cancel.db", source_id="test-source",
+                                                         kernel_path=runtime.kernel.db_path, snapshot=before)
+            self.assertEqual(len(stale_receipts.receipts), 1)
+            self.assertEqual(stale_receipts.receipts[0].phases, {})
+            self.assertEqual(runtime.cancel("x", expected_revision=current.revision), current)
+            self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "unknown")
 
     def test_receipts_cannot_cross_command_attempt_fence_or_source(self):
         runtime, sdk = self.stack()
@@ -545,12 +795,19 @@ class CancellationReportTests(unittest.TestCase):
                                            (invalid, note["note_id"]))
                     self.assertEqual(self.report(sdk).cleanup.status, "unknown")
             with closing(sqlite3.connect(journal.path)) as connection, connection:
+                original_source = connection.execute("SELECT source_id FROM settlement_meta").fetchone()[0]
                 connection.execute("UPDATE settlement_notes SET evidence_json=? WHERE note_id=?",
                                    (json.dumps(proof), note["note_id"]))
                 connection.execute("UPDATE settlement_meta SET source_id='foreign-source'")
-            report = self.report(sdk)
-            self.assertEqual(report.cleanup.status, "unknown")
-            self.assertIn("process_cleanup_evidence_unavailable:SettlementBindingError", report.issues)
+            try:
+                report = self.report(sdk)
+                self.assertEqual(report.cleanup.status, "unknown")
+                self.assertIn("process_cleanup_evidence_unavailable:SettlementBindingError", report.issues)
+            finally:
+                # The refusal is the assertion. Restore the deliberate fixture
+                # corruption before close drains retained factual diagnostics.
+                with closing(sqlite3.connect(journal.path)) as connection, connection:
+                    connection.execute("UPDATE settlement_meta SET source_id=?", (original_source,))
 
     def test_missing_settlement_cleanup_is_not_created_by_inspection(self):
         runtime, sdk = self.stack()
@@ -670,6 +927,36 @@ class CancellationReportTests(unittest.TestCase):
                     self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process containment")
+    def test_reap_receipt_precedes_blocked_optional_cleanup_observer(self):
+        runtime, sdk = self.stack({"tree": cancellable_process_tree}, "process")
+        observer_entered, release = threading.Event(), threading.Event()
+        def observer(receipt):
+            if receipt["state"] == "confirmed":
+                observer_entered.set()
+                release.wait(10)
+
+        runtime._process_cleanup_observer = observer
+        try:
+            self.setup_task(runtime, sdk, "tree", {"root": str(self.root)})
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                worker = executor.submit(runtime.run_once)
+                try:
+                    wait_until(lambda: (self.root / "tree.json").exists(), timeout=10)
+                    cancelled = executor.submit(runtime.cancel, "x",
+                        expected_revision=runtime.kernel.get("x").revision)
+                    self.assertTrue(observer_entered.wait(10))
+                    self.assertEqual(cancelled.result(timeout=3).state, "cancelled")
+                    runtime._retry_diagnostic_notes(time.monotonic() + 1, wait_for_writer=True)
+                    self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "confirmed")
+                    self.assertFalse(worker.done())
+                finally:
+                    release.set()
+                worker.result(timeout=10)
+        finally:
+            release.set()
+            runtime.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process containment")
     def test_post_commit_journal_failure_still_reaps_real_process_tree(self):
         runtime, sdk = self.stack({"tree": cancellable_process_tree}, "process")
         try:
@@ -692,15 +979,26 @@ class CancellationReportTests(unittest.TestCase):
                     for pid in pids:
                         with self.assertRaises(ProcessLookupError):
                             os.kill(pid, 0)
-                    report = self.report(sdk)
-                    self.assertEqual(report.local_process_tree_reaped.status, "confirmed")
-                    self.assertEqual(report.local_process_tree_reaped.source, "settlement_journal")
-                    self.assertEqual(report.cleanup.status, "confirmed")
-                    note_id = report.local_process_tree_reaped.details["note_id"]
-                    receipt_ids = report.receipt_ids
+                    immediate = self.report(sdk)
+                    # Revocation and reaping are synchronous; optional proof
+                    # delivery is not. The raised evidence error must not be
+                    # mistaken for a durable settlement note. Its owned drain
+                    # below must still deliver exact-generation proof.
+                    self.assertIn(immediate.local_process_tree_reaped.status, ("unknown", "confirmed"))
+                    (self.root / "immediate-cleanup.json").write_text(json.dumps({
+                        "tree_reaped": immediate.local_process_tree_reaped.status,
+                        "cleanup": immediate.cleanup.status,
+                        "attempt": current.attempt, "fence": current.fence,
+                    }, indent=2), encoding="utf-8")
                 finally:
                     runtime.close()
                 future.result(timeout=10)
+                report = self.report(sdk)
+                self.assertEqual(report.local_process_tree_reaped.status, "confirmed")
+                self.assertEqual(report.local_process_tree_reaped.source, "settlement_journal")
+                self.assertEqual(report.cleanup.status, "confirmed")
+                note_id = report.local_process_tree_reaped.details["note_id"]
+                receipt_ids = report.receipt_ids
         finally:
             runtime.close()
 

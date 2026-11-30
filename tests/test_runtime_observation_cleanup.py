@@ -4,10 +4,12 @@ from pathlib import Path
 import multiprocessing
 import tempfile
 import sqlite3
+import sys
 import threading
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from dispatcher_sdk.execution_kernel import Kernel, SQLiteKernel
 from dispatcher_sdk.execution_kernel.runtime import _ObservationCleanupPendingError, _UnpersistedSettlementsError
@@ -20,6 +22,10 @@ from tests._storage_evidence import StorageEvidence
 
 def completed_handler(payload, context):
     return {"original": "completed"}
+
+
+# Preserve every owner and both failures if fixture cleanup cannot be confirmed.
+_unconfirmed_observer_cleanup = []
 
 
 class RuntimeObservationCleanupTests(unittest.TestCase):
@@ -39,12 +45,39 @@ class RuntimeObservationCleanupTests(unittest.TestCase):
         path.mkdir()
         yield str(path)
 
+    def recover_original_result(self, runtime, result, deadline):
+        identity = (result.execution_id, result.attempt, result.fence)
+        self.assertEqual(identity, ("original", 1, 1))
+        while result.state == "running":
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, "observer hold expired before result publication")
+            runtime.recover_completions(timeout_seconds=min(.1, remaining))
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, "observer hold expired before result read")
+            try:
+                # get() is the public read; bound its control admission to the
+                # original fixture window rather than allowing an unbounded wait.
+                with runtime.kernel._control_lock(min(.1, remaining)):
+                    result = runtime.kernel.get("original")
+            except TimeoutError:
+                continue
+            except sqlite3.OperationalError as error:
+                if not runtime._storage_contention(error):
+                    raise
+                continue
+            self.assertLess(time.monotonic(), deadline, "observer hold expired during result read")
+            self.assertEqual((result.execution_id, result.attempt, result.fence), identity)
+            if result.state == "running":
+                time.sleep(min(.01, max(0., deadline - time.monotonic())))
+        return result
+
     @contextmanager
     def held_observer(self, runtime, *, expected_close_error=None):
         entered, release, joining, released_connection = (threading.Event() for _ in range(4))
         original_transaction = ObservationJournal._transaction
         original_join = ActivityRecorder._join_owned_workers
         held = []
+        hold_deadline = []
 
         @contextmanager
         def transaction(journal, **kwargs):
@@ -54,8 +87,9 @@ class RuntimeObservationCleanupTests(unittest.TestCase):
                     if threading.current_thread().name == "dispatcher-process-observer" and not held:
                         owned = current[0]
                         held.append(owned)
+                        hold_deadline.append(time.monotonic() + 10)
                         entered.set()
-                        if not release.wait(10):
+                        if not release.wait(max(0., hold_deadline[0] - time.monotonic())):
                             raise RuntimeError("fixture did not release its real SQLite connection")
                     yield current
             finally:
@@ -79,16 +113,48 @@ class RuntimeObservationCleanupTests(unittest.TestCase):
                     correlation_id="original", timeout_seconds=10, payload={}))
                 result = runtime.run_once()
                 self.assertTrue(entered.is_set(), "fixture did not hold an actual observer transaction")
+                result = self.recover_original_result(runtime, result, hold_deadline[0])
                 self.assertEqual(result.state, "succeeded")
                 self.assertEqual(result.result.value, {"original": "completed"})
                 yield result, released_connection, release, joining
         finally:
+            primary = sys.exc_info()[1]
             release.set()
             try:
                 runtime.close()
             except BaseException as error:
                 if error is not expected_close_error:
+                    _unconfirmed_observer_cleanup.append((runtime, self.root, held, release, primary, error))
+                    if primary is not None and (not isinstance(primary, Exception)
+                                                or isinstance(error, Exception)):
+                        raise primary.with_traceback(primary.__traceback__)
                     raise
+
+    def test_recover_original_result_delegates_and_reads_same_generation(self):
+        from contextlib import nullcontext
+
+        running = SimpleNamespace(execution_id="original", attempt=1, fence=1, state="running")
+        completed = SimpleNamespace(execution_id="original", attempt=1, fence=1, state="succeeded")
+        calls = []
+        kernel = SimpleNamespace(_control_lock=lambda timeout: nullcontext(),
+                                 get=lambda execution_id: completed)
+        runtime = SimpleNamespace(kernel=kernel,
+            recover_completions=lambda **kwargs: calls.append(kwargs))
+        self.assertIs(self.recover_original_result(runtime, running, time.monotonic() + 1), completed)
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(calls[0]["timeout_seconds"], 0)
+        self.assertLessEqual(calls[0]["timeout_seconds"], .1)
+
+    def test_recover_original_result_rejects_changed_generation(self):
+        from contextlib import nullcontext
+
+        running = SimpleNamespace(execution_id="original", attempt=1, fence=1, state="running")
+        changed = SimpleNamespace(execution_id="original", attempt=2, fence=2, state="succeeded")
+        kernel = SimpleNamespace(_control_lock=lambda timeout: nullcontext(),
+                                 get=lambda execution_id: changed)
+        runtime = SimpleNamespace(kernel=kernel, recover_completions=lambda **kwargs: ())
+        with self.assertRaises(AssertionError):
+            self.recover_original_result(runtime, running, time.monotonic() + 1)
 
     def test_close_waits_for_owned_real_sqlite_connection(self):
         with self.kernel_storage() as temporary:

@@ -1,26 +1,18 @@
-# 0.7.3 release and acceptance status
+# 0.8.0 release and acceptance status
 
 [English](Improvement-Status.md) | [简体中文](Improvement-Status-zh-CN.md) | [Home](Home.md)
 
-Updated 2026-11-02. This page records the v0.7.3 release and validation status, along with downstream acceptance that remains pending. See [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases) for the release artifact and tag. The [implementation status](https://github.com/FlightDan/dispatcher-sdk/blob/main/docs/SDK_0_7_2_IMPLEMENTATION_STATUS.md)
-contains item-by-item evidence and remaining work; the [improvement strategy](https://github.com/FlightDan/dispatcher-sdk/blob/main/docs/SDK_0_7_2_IMPROVEMENT_STRATEGY.md)
-describes the intended scope.
+Updated 2026-11-30. This page records the v0.8.0 release scope and validation status, along with downstream acceptance that remains separate. See [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases) for published artifacts and tags, and [PUBLIC_API.md](../docs/PUBLIC_API.md) / [AGENT_CONTROL.md](../docs/AGENT_CONTROL.md) for current contracts.
 
 ## Version boundary
 
-- v0.7.2 is the previous published baseline; its artifact and tag remain available for deployments pinned to that release.
-- v0.7.3 is the current release. This Wiki's quick-start and general user guides describe v0.7.3 unless a page explicitly identifies historical behavior.
-- Source changes, candidate wheels, the release artifact, downstream installation, real Run access and product acceptance are separate states. The status record identifies which artifact each test covers; earlier candidates do not verify the released package.
+- v0.7.3 (Kernel schema 12) and v0.7.2 remain available for deployments pinned to those releases.
+- v0.8.0 is the current release (Kernel schema 19, Orchestrator schema 6, Settlement Journal schema 4): adding declarative Agent control (`AgentApp`, `Orchestrator.mount_agents`), WAL 1-writer/N-reader pooling, `durability="tiered"`, zero-write `HandlerContext.budget`, 4 KiB content deduplication, dual-tier `RetentionPolicy.sliding_window` compaction, `Orchestrator.upgrade_run`, per-handler `handler-v1:` bindings and the 64 KiB `application_state` guardrail.
+- Source changes, candidate wheels, the release artifact, downstream installation, real Run access and product acceptance are separate states. Earlier `0.7.x` candidates do not verify `0.8.0`.
 
 ## Acceptance status
 
-The v0.7.3 SDK release includes the controlled interface for adopting, pausing, revising, activating and resuming a Run split across Kernel and Orchestrator stores, with synthetic test coverage. A focused cancellation-versus-resume race fails closed when a local cancellation intent has committed. Real old-Run access, continuous host writer isolation, the complete application projection and business-update sequence, and on-host acceptance remain outstanding for ModPort.
-
-Kernel schema 12 and Settlement Journal schema 4 provide exact lifecycle receipt keys and explicit generation retirement with bounded batches. The host must prove producer quiescence and retain any needed diagnostic history before pruning. Pre-persistence facts cannot be reconstructed; ambiguous pre-upgrade receipts stay pending for trusted reconciliation. This does not make all SDK metadata bounded.
-
-An isolated installation of the earlier pre-release `0.7.3.dev1` candidate reproduced rejected ModPort business updates after legacy Run adoption. The v0.7.3 release contains the controlled decision interface; synthetic legacy-store adoption, dispatch and process settlement are covered. ModPort still needs to adopt the interface and generate compliant identities for new executions, and on-host acceptance remains outstanding. See the [adoption guide](https://github.com/FlightDan/dispatcher-sdk/blob/main/docs/SPLIT_STORE_ADOPTION.md) for the interface constraints.
-
-Other SDK-01 through SDK-08 items have targeted implementation and test evidence, with remaining gaps in the detailed status record. Passing a targeted test or an earlier candidate wheel does not establish complete platform, failure-matrix, real-host or downstream acceptance.
+The v0.8.0 release includes full local regression, packaging, isolated-wheel consumer installation, typing (`mypy`), documentation checks, and synthetic acceptance for WAL concurrency, sliding-window storage lifecycle, single-engine hybrid agent mounting and live upgrade/guardrails. Historical v0.7.3 split-store adoption interfaces (`Orchestrator.apply_managed_operations`, `Orchestrator.upgrade_run`, cancellation and recovery) remain preserved. Real downstream ModPort on-host acceptance remains separate from SDK release testing; see [adoption guide](../docs/SPLIT_STORE_ADOPTION.md).
 
 ## Host responsibilities
 
@@ -30,4 +22,4 @@ Other SDK-01 through SDK-08 items have targeted implementation and test evidence
 - For external application storage, provide atomic source-version comparison, write fencing and durable receipts. The host must also constrain participants that can read the complete Run projection.
 - Verify handler entry, execution settlement and business acceptance separately. SDK implementation or a successful activation call alone does not prove that the product accepted the resumed work.
 
-Before opening or upgrading a database with v0.7.3, read [storage and upgrades](https://github.com/FlightDan/dispatcher-sdk/blob/main/docs/STORAGE_AND_UPGRADES.md). v0.7.3 uses Kernel schema 12, Orchestrator schema 6 and Settlement Journal schema 4; explicit copy upgrade does not adopt a Run, retire the source or stop already-open writers.
+Before opening or upgrading a database with v0.8.0, read [storage and upgrades](../docs/STORAGE_AND_UPGRADES.md) and [storage retention](../docs/STORAGE_RETENTION.md). v0.8.0 uses Kernel schema 19, Orchestrator schema 6 and Settlement Journal schema 4; explicit copy upgrade does not adopt a Run, retire the source or stop already-open writers.

@@ -16,7 +16,7 @@ from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import ExecutionLease, ExecutionResultV2, HandlerExecutionError, Kernel, RetryPolicy
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
 from dispatcher_sdk.execution_kernel import _process_runtime as process_runtime
-from dispatcher_sdk.execution_kernel.budget import sample_clock
+from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope, sample_clock
 from dispatcher_sdk.execution_kernel.sqlite import SQLiteKernel
 
 
@@ -71,6 +71,28 @@ def crash_with_captured_result(path, pipe):
 
 @unittest.skipUnless(os.name == 'posix', 'requires POSIX supervisor')
 class LargeHandoffRetryTests(unittest.TestCase):
+    def drain_lifecycle(self, runtime, execution_id='large'):
+        limits = runtime.kernel.get_execution_limits(execution_id)
+        envelope = BudgetEnvelope.from_dict(limits['envelope'])
+        view = envelope.view(sample=sample_clock())
+        self.assertEqual(view.clock_status, 'trusted')
+        self.assertIsNotNone(view.remaining_work_seconds)
+        deadline = time.monotonic() + min(3, view.remaining_work_seconds)
+        self.assertGreater(deadline, time.monotonic())
+        runtime._retry_diagnostic_notes(deadline, wait_for_writer=True,
+                                        priority_execution_id=execution_id)
+        with runtime._diagnostic_pending_lock:
+            pending = [item for item in runtime._diagnostic_pending.values()
+                       if item[0]['execution_id'] == execution_id]
+            finished = [token for token in runtime._lifecycle_finished
+                        if runtime._lifecycle_token_generations.get(token, (None,))[0] == execution_id]
+        self.assertEqual((pending, finished), ([], []), 'lifecycle drain did not complete within original deadline')
+
+    def assert_unknown_handoff(self, runtime, identity):
+        key = tuple(identity[field] for field in ('execution_id', 'attempt', 'fence'))
+        with runtime._diagnostic_pending_lock:
+            self.assertIn(key, runtime._diagnostic_unknown_handoffs)
+
     def test_recorded_reconciliation_rotates_after_deadline_exhaustion(self):
         runtime = object.__new__(runtime_module.Runtime)
         runtime._diagnostic_pending_lock = threading.Lock()
@@ -123,11 +145,13 @@ class LargeHandoffRetryTests(unittest.TestCase):
                     raise TimeoutError('committed; acknowledgement lost')
                 with patch.object(runtime._settlement_journal, 'settle', side_effect=commit_then_lose_ack):
                     self.assertEqual(runtime.run_once(execution_id='large').state, 'succeeded')
+                self.assert_unknown_handoff(runtime, runtime._settlement_journal.inspect('large')[0]['identity'])
                 self.assertTrue(runtime._diagnostics_block_admission('large'))
                 runtime.recover_completions(timeout_seconds=3, max_record_bytes=256 * 1024)
                 self.assertTrue(runtime._diagnostics_block_admission('large'))
                 reports = runtime.recover_completions(timeout_seconds=3, max_record_bytes=2 * 1024 * 1024)
                 self.assertTrue(any(item['state'] == 'recorded' for item in reports), reports)
+                self.drain_lifecycle(runtime)
                 self.assertFalse(runtime._diagnostics_block_admission('large'))
                 self.assertEqual(len(runtime.kernel.get('large').result.value['data']), 1100000)
             finally:
@@ -151,9 +175,11 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 with patch.object(runtime._settlement_journal, 'settle', side_effect=commit_then_lose_ack):
                     self.assertEqual(runtime.run_once(execution_id='large').state, 'queued')
                 self.assertEqual(runtime._settlement_journal.inspect('large')[0]['state'], 'recorded')
+                self.assert_unknown_handoff(runtime, runtime._settlement_journal.inspect('large')[0]['identity'])
                 self.assertTrue(runtime._diagnostics_block_admission('large'))
                 reports = runtime.recover_completions(timeout_seconds=3)
                 self.assertTrue(any(item['state'] == 'recorded' for item in reports), reports)
+                self.drain_lifecycle(runtime)
                 self.assertFalse(runtime._diagnostics_block_admission('large'))
                 self.assertEqual(runtime.recover_completions(timeout_seconds=3), ())
                 self.assertEqual(runtime.run_once(execution_id='large').result.value['attempt'], 2)
@@ -191,6 +217,7 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 self.assertEqual(record['state'], 'recorded')
                 self.assertEqual(seen, [{**record['identity'], 'state': 'recorded',
                                          'result_id': record['result']['result_id']}])
+                self.drain_lifecycle(runtime)
                 self.assertFalse(runtime._diagnostics_block_admission('large'))
                 self.assertEqual(runtime.recover_completions(timeout_seconds=3), ())
                 self.assertEqual(runtime.run_once(execution_id='large').result.value['attempt'], 2)
@@ -218,6 +245,25 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 self.assertIn('supervisor_completion_pending_checkpoint', record['evidence'])
                 # Model an equivalent still-live diagnostic marker on this Runtime.
                 identity = record['identity']
+                exact = tuple(identity[key] for key in ('execution_id', 'attempt', 'fence'))
+                producers = runtime.kernel.lifecycle_list_open_producers()['producers']
+                matching = [item for item in producers if tuple(item[key] for key in
+                            ('execution_id', 'attempt', 'fence')) == exact]
+                self.assertLessEqual(len(matching), 1, producers)
+                if matching:
+                    token = matching[0]['token']
+                    inspected = runtime.kernel.lifecycle_inspect_producer(token, identity=exact)
+                    self.assertEqual(inspected['state'], 'open')
+                    def verify(_credential, operation, actual, event):
+                        proof = (event or {}).get('proof', {})
+                        same = tuple(actual[key] for key in ('execution_id', 'attempt', 'fence')) == exact
+                        return {'allowed': operation == 'recover' and same and event.get('producer_id') == token,
+                                'producer_dead': process.exitcode == 0 and proof.get('joined') is True,
+                                'evidence_unknown_acknowledged': proof.get('unknown_acknowledged') is True,
+                                'expires_at': time.time() + 60}
+                    with patch.object(runtime.kernel, '_lifecycle_verifier', verify):
+                        self.assertTrue(runtime.kernel.lifecycle_recover_producer(token,
+                            {'joined': True, 'unknown_acknowledged': True}, identity=exact))
                 runtime._diagnostic_unknown_handoffs.add((identity['execution_id'], identity['attempt'], identity['fence']))
                 with patch.object(runtime._settlement_journal, 'settle', side_effect=TimeoutError('lost ACK')):
                     reports = runtime.recover_completions(timeout_seconds=3, max_record_bytes=1024 * 1024)
@@ -226,6 +272,7 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 self.assertTrue(runtime._diagnostics_block_admission('large'))
                 reports = runtime.recover_completions(timeout_seconds=3, max_record_bytes=1024 * 1024)
                 self.assertTrue(any(item['state'] == 'recorded' for item in reports), reports)
+                self.drain_lifecycle(runtime)
                 self.assertFalse(runtime._diagnostics_block_admission('large'))
                 self.assertEqual(runtime.run_once(execution_id='large').state, 'succeeded')
             finally:
@@ -245,6 +292,9 @@ class LargeHandoffRetryTests(unittest.TestCase):
                     correlation_id='large', timeout_seconds=30, payload={'large': True}, retry_policy=policy))
                 with patch.object(runtime._settlement_journal, 'settle', side_effect=TimeoutError('lost ACK')):
                     self.assertEqual(runtime.run_once(execution_id='large').state, 'queued')
+                self.assert_unknown_handoff(runtime, runtime._settlement_journal.pending()[0]['identity'])
+                self.drain_lifecycle(runtime)
+                self.assert_unknown_handoff(runtime, runtime._settlement_journal.pending()[0]['identity'])
                 ctx = multiprocessing.get_context('spawn')
                 reader, writer = ctx.Pipe(duplex=False)
                 process = ctx.Process(target=claim_in_other_process, args=(path, writer))
@@ -302,6 +352,7 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 reports = runtime.recover_completions(timeout_seconds=3)
                 self.assertTrue(any(item['state'] == 'recorded' for item in reports), reports)
                 self.assertEqual(runtime._settlement_journal.inspect('large')[0]['state'], 'recorded')
+                self.drain_lifecycle(runtime)
                 self.assertFalse(runtime._diagnostics_block_admission('large'))
                 self.assertEqual(runtime.run_once(execution_id='large').state, 'succeeded')
             finally:
@@ -319,6 +370,7 @@ class LargeHandoffRetryTests(unittest.TestCase):
                     correlation_id='large', timeout_seconds=30, payload={'large': True}, retry_policy=policy))
                 first = runtime.run_once(execution_id='large')
                 self.assertEqual(first.state, 'queued')
+                self.drain_lifecycle(runtime)
                 notes = runtime._settlement_journal.inspect_notes('large')['notes']
                 self.assertTrue(any(note['phase'] == 'supervisor_outcome_observed' and
                     note['evidence'].get('reason') == 'outcome_exceeds_limit' for note in notes))
@@ -349,6 +401,8 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 self.assertIn((identity['execution_id'], identity['attempt'], identity['fence']),
                               runtime._diagnostic_unknown_handoffs)
                 self.assertTrue(runtime._diagnostics_block_admission('large'))
+                self.drain_lifecycle(runtime)
+                self.assert_unknown_handoff(runtime, identity)
                 with patch.object(runtime, 'recover_completions', return_value=()):
                     self.assertEqual(runtime.run_once(execution_id='other').state, 'succeeded')
                 # A different generation and unrelated generic failure cannot be cleared.
@@ -366,6 +420,7 @@ class LargeHandoffRetryTests(unittest.TestCase):
                 with runtime._diagnostic_pending_lock:
                     runtime._diagnostic_unknown_handoffs.remove(('large', 99, 99))
                     runtime._diagnostic_failed_executions.remove('independent-failure')
+                self.drain_lifecycle(runtime)
                 second = runtime.run_once(execution_id='large')
                 self.assertEqual(second.state, 'succeeded')
                 self.assertEqual(second.result.value['attempt'], 2)

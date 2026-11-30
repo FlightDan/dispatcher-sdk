@@ -78,7 +78,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
     @contextmanager
     def timed_out_runtime(self):
         entered, release, finished, wrapper_finished = (threading.Event() for _ in range(4))
-        contexts, outcomes, errors, wall_calls, captures = [], [], [], [], []
+        contexts, outcomes, errors, wall_calls, captures, runtime_captures = [], [], [], [], [], []
         wall = [time.time()]
         capturing = threading.local()
         handler_state = SimpleNamespace(contexts=contexts)
@@ -92,7 +92,16 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
             handler_state.contexts.append(context)
             entered.set()
             release.wait()
-            finished.set()
+            capturing.active = True
+            try:
+                completed = capture_completion_time(context)
+                captures.append({'completed_at': completed, 'completion_time_known': True})
+            except Exception as error:
+                captures.append({'completion_time_known': False,
+                                 'completion_time_error': str(error)})
+            finally:
+                capturing.active = False
+                finished.set()
             return {"late_business": True}
 
         blocked.__execution_kernel_revision__ = "completion-reader-lifetime-v1"
@@ -108,14 +117,12 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                 if generation[0] == "original":
                     wrapper_finished.set()
 
-        def observed_capture(outcome, context):
-            capturing.active = True
+        def observed_capture(outcome, context, **options):
             try:
-                return capture(outcome, context)
+                return capture(outcome, context, **options)
             finally:
-                captures.append({key: outcome[key] for key in
-                                 ("completed_at", "completion_time_known", "completion_time_error") if key in outcome})
-                capturing.active = False
+                runtime_captures.append({key: outcome[key] for key in
+                                         ("completed_at", "completion_time_known", "completion_time_error") if key in outcome})
 
         runtime._thread_finished = observed_finished
         for execution_id in ("original", "queued"):
@@ -129,22 +136,26 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                 errors.append(error)
 
         driver = threading.Thread(target=drive, name="completion-reader-driver")
+        def expire():
+            wall[0] += 6
+            driver.join(2)
+            self.assertFalse(driver.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(outcomes), 1)
+            self.assertEqual(outcomes[0].state, "timed_out")
+            self.assertIsNone(runtime.run_once())
+            self.assertEqual(runtime.kernel.get("queued").state, "queued")
+            self.assertFalse(runtime._thread_slots.acquire(blocking=False))
+            return outcomes[0]
+
         with patch.object(runtime_module, "_capture_completion_time", side_effect=observed_capture):
             try:
                 driver.start()
                 self.assertTrue(entered.wait(2))
-                wall[0] += 6
-                driver.join(2)
-                self.assertFalse(driver.is_alive())
-                self.assertEqual(errors, [])
-                self.assertEqual(len(outcomes), 1)
-                self.assertEqual(outcomes[0].state, "timed_out")
-                self.assertIsNone(runtime.run_once())
-                self.assertEqual(runtime.kernel.get("queued").state, "queued")
-                self.assertFalse(runtime._thread_slots.acquire(blocking=False))
                 state = SimpleNamespace(runtime=runtime, context=contexts[0], release=release,
-                    finished=finished, wrapper_finished=wrapper_finished, original=outcomes[0],
-                    wall_calls=wall_calls, captures=captures)
+                    finished=finished, wrapper_finished=wrapper_finished, original=expire(),
+                    wall_calls=wall_calls, captures=captures, runtime_captures=runtime_captures,
+                    public_capture_active=lambda: getattr(capturing, 'active', False))
                 yield state
             finally:
                 release.set()
@@ -153,7 +164,8 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                     self.assertTrue(wrapper_finished.wait(1), "actual invocation wrapper did not finish")
                 runtime.close()
                 self.evidence["records"].append({"runtime_wall_samples": wall_calls,
-                    "completion_receipts": captures, "outcomes": [item.to_dict() for item in outcomes],
+                    "public_completion_receipts": captures, "runtime_completion_receipts": runtime_captures,
+                    "outcomes": [item.to_dict() for item in outcomes],
                     "driver_errors": [self.raw(error) for error in errors],
                     "cleanup_report": runtime._observation_cleanup_report})
 
@@ -186,7 +198,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
         return events
 
     def test_successful_close_refuses_late_reader_without_wall_sample_or_wal_recreation(self):
-        factory = clock_module._connect_readonly
+        factory = clock_module._connect_reservation
         opens = []
 
         def opened(*args, **options):
@@ -194,7 +206,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
             opens.append(connection)
             return connection
 
-        with self.timed_out_runtime() as state, patch.object(clock_module, "_connect_readonly", side_effect=opened):
+        with self.timed_out_runtime() as state, patch.object(clock_module, "_connect_reservation", side_effect=opened):
             state.runtime.close()
             state.runtime.close()
             self.assertTrue(state.runtime.kernel._connection_closed)
@@ -217,7 +229,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
     def test_admitted_actual_snapshot_retains_storage_until_body_and_physical_close_finish(self):
         held, release_read, draining = (threading.Event() for _ in range(3))
         connections, close_calls, close_errors = [], [], []
-        factory, read_floor = clock_module._connect_readonly, clock_module._read_floor
+        factory, read_floor = clock_module._connect_reservation, clock_module._read_floor
         close = storage_connection._ParticipatingConnection.close
 
         def opened(*args, **options):
@@ -251,7 +263,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                     close_errors.append(error)
 
             closer = threading.Thread(target=close_runtime, name="completion-reader-closer")
-            with patch.object(clock_module, "_connect_readonly", side_effect=opened), \
+            with patch.object(clock_module, "_connect_reservation", side_effect=opened), \
                     patch.object(clock_module, "_read_floor", side_effect=held_floor), \
                     patch.object(storage_connection._ParticipatingConnection, "close", observed_close), \
                     patch.object(state.context, "_drain_completion_readers", side_effect=observed_drain):
@@ -300,12 +312,13 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
         allow_close = threading.Event()
         connections, close_calls, sample_calls = [], [], []
         sentinel = OSError("real completion reader fixture refused physical close")
-        factory = clock_module._connect_readonly
+        factory = clock_module._connect_reservation
         close = storage_connection._ParticipatingConnection.close
         sample = clock_module.sample_clock
 
         def observed_sample(*args, **options):
-            sample_calls.append({"thread": threading.current_thread().name, "at": time.monotonic()})
+            if state.public_capture_active():
+                sample_calls.append({"thread": threading.current_thread().name, "at": time.monotonic()})
             return sample(*args, **options)
 
         def opened(*args, **options):
@@ -323,7 +336,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                         raise sentinel
                 return close(connection)
 
-            with patch.object(clock_module, "_connect_readonly", side_effect=opened), \
+            with patch.object(clock_module, "_connect_reservation", side_effect=opened), \
                     patch.object(storage_connection._ParticipatingConnection, "close", failing_close), \
                     patch.object(clock_module, "sample_clock", side_effect=observed_sample):
                 try:
@@ -380,7 +393,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
         allow_close = threading.Event()
         connections, refusals = [], []
         sentinel = OSError("actual reader close refused")
-        factory, read_floor = clock_module._connect_readonly, clock_module._read_floor
+        factory, read_floor = clock_module._connect_reservation, clock_module._read_floor
         close = storage_connection._ParticipatingConnection.close
 
         def opened(*args, **options):
@@ -403,7 +416,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                 raise sentinel
             return close(connection)
 
-        with self.actual_context() as state, patch.object(clock_module, "_connect_readonly", side_effect=opened), \
+        with self.actual_context() as state, patch.object(clock_module, "_connect_reservation", side_effect=opened), \
                 patch.object(clock_module, "_read_floor", side_effect=record_refusal), \
                 patch.object(storage_connection._ParticipatingConnection, "close", failing_close):
             try:
@@ -518,7 +531,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                 with self.record_lifecycle_acquires(state.context) as acquires, \
                         self.held_lifecycle(state.context, request) as held, \
                         patch.object(state.context, "_reserve_completion_reader", side_effect=observed_reserve), \
-                        patch.object(clock_module, "_connect_readonly", wraps=clock_module._connect_readonly) as opened:
+                        patch.object(clock_module, "_connect_reservation", wraps=clock_module._connect_reservation) as opened:
                     request.set()
                     self.assertTrue(held.wait(1))
                     state.phase[0] = "capture"
@@ -544,7 +557,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                     self.assertEqual(state.context._completion_readers, set())
                     self.assertFalse(state.context._completion_readers_pending())
                 state.context.close()
-                with patch.object(clock_module, "_connect_readonly", wraps=clock_module._connect_readonly) as opened:
+                with patch.object(clock_module, "_connect_reservation", wraps=clock_module._connect_reservation) as opened:
                     state.phase[0] = "capture"
                     with self.assertRaisesRegex(BudgetClockUnknownError, "completion_clock_context_closed"):
                         capture_completion_time(state.context)
@@ -562,7 +575,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                 owners, deadlines, opens = [], [], []
                 reserve = state.context._reserve_completion_reader
                 release = state.context._release_completion_reader
-                factory = clock_module._connect_readonly
+                factory = clock_module._connect_reservation
 
                 def observed_reserve(owner, budget):
                     deadlines.append({"started": budget.started, "deadline": budget.deadline})
@@ -584,7 +597,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
 
                     with patch.object(state.context, "_reserve_completion_reader", side_effect=observed_reserve), \
                             patch.object(state.context, "_release_completion_reader", side_effect=contended_release), \
-                            patch.object(clock_module, "_connect_readonly", side_effect=opened):
+                            patch.object(clock_module, "_connect_reservation", side_effect=opened):
                         state.phase[0] = "capture"
                         # Keep the budget's monotonic anchors intact while
                         # measuring this native wait with the duration clock.
@@ -614,7 +627,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
                         self.assertIsNone(opens[0]._participation)
                         self.assertTrue(state.context._completion_readers_pending())
                         self.assertIn(owners[0], state.context._completion_readers)
-                with patch.object(clock_module, "_connect_readonly", side_effect=opened):
+                with patch.object(clock_module, "_connect_reservation", side_effect=opened):
                     self.assertFalse(state.context._drain_completion_readers(time.monotonic() + 1))
                 self.assertEqual(len(opens), 1)
                 self.assertEqual(len(state.wall_calls), 1)
@@ -663,7 +676,7 @@ class CompletionReaderLifetimeTests(unittest.TestCase):
 
                 drainer = threading.Thread(target=drain, name="completion-cleanup-drain")
                 with patch.object(state.context, "_release_completion_reader", side_effect=contended_release), \
-                        patch.object(clock_module, "_connect_readonly", wraps=clock_module._connect_readonly) as opened:
+                        patch.object(clock_module, "_connect_reservation", wraps=clock_module._connect_reservation) as opened:
                     try:
                         drainer.start()
                         self.assertTrue(held.wait(1))

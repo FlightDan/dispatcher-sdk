@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 import uuid
 
+from .durability import _sync_directory
 from .maintenance import Lease, maintenance_lease
 
 
@@ -516,16 +517,6 @@ def _estimated_output_bytes(group: StoreGroupDescriptor) -> int:
     return total
 
 
-def _sync_directory(path: Path) -> None:
-    if os.name != "posix":
-        return
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _publish_manifest(root: Path, manifest: dict[str, Any]) -> Path:
     payload = _canonical(manifest) + b"\n"
     temporary = root / f".{_MANIFEST_NAME}.{uuid.uuid4().hex}.pending"
@@ -545,7 +536,7 @@ def _publish_manifest(root: Path, manifest: dict[str, Any]) -> Path:
         os.close(completed_descriptor)
         manifest_path = root / _MANIFEST_NAME
         os.link(temporary, manifest_path, follow_symlinks=False)
-        _sync_directory(root)
+        _sync_directory(root, close_on_exec=True)
         return manifest_path
     finally:
         if descriptor is not None:

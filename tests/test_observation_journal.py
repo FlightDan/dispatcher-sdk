@@ -134,6 +134,35 @@ class ObservationJournalTests(unittest.TestCase):
     def recorder(self, **kwargs):
         return ActivityRecorder(self.journal, self.identity, clock=self.clock, monotonic=self.clock, **kwargs)
 
+    def test_native_activity_source_checkpoints_survive_recent_history_truncation(self):
+        journal = self.open_journal(options=ObservationOptions(page_events=2))
+        recorder = ActivityRecorder(journal, self.identity, source_scope="handler", clock=self.clock)
+        recorder._native_activity({"cycle": 1, "source": "tools", "source_state": "unknown",
+                                   "reason": "disconnected"})
+        recorder._native_activity({"cycle": 1, "source": "tools", "phase": "tool_returned"})
+        for count in (1, 2, 3):
+            recorder._native_activity({"cycle": 1, "source": "proxy", "phase": "proxy_forwarded",
+                                       "byte_count": count})
+        self.assertEqual(recorder.flush()["state"], "persisted")
+        read = journal._native_activity_events(self.identity, timeout=.2)
+        self.assertTrue(read["history_truncated"])
+        self.assertEqual([event["byte_count"] for event in read["events"]], [2, 3])
+        tools = [event for event in read["summaries"] if event["source"] == "tools"]
+        self.assertEqual([event.get("phase") for event in tools], ["tool_returned", None])
+        self.assertEqual(tools[1]["source_state"], "unknown")
+        self.assertFalse(journal._native_activity_events(ObservationIdentity("execution", 2, 2),
+                                                        timeout=.2)["events"])
+
+        replacement = ActivityRecorder(journal, self.identity, source_scope="handler", clock=self.clock)
+        replacement._native_activity({"cycle": 1, "source": "session", "phase": "cycle_started"})
+        self.assertEqual(replacement.flush()["state"], "persisted")
+        recorder._native_activity({"cycle": 1, "source": "proxy", "phase": "proxy_forwarded", "byte_count": 4})
+        self.assertEqual(recorder.flush()["state"], "persisted")
+        read = journal._native_activity_events(self.identity, timeout=.2)
+        self.assertTrue(read["collector_replaced"])
+        self.assertEqual([event["phase"] for event in read["summaries"]], ["cycle_started"])
+        self.assertEqual(read["events"], read["summaries"])
+
     def test_raw_bytes_without_newline_have_immediate_and_persisted_views(self):
         recorder = self.recorder()
         recorder.report_bytes("stdout", b"one")
@@ -435,9 +464,11 @@ class ObservationJournalTests(unittest.TestCase):
         from dispatcher_sdk.observability.journal import _ObservationWriteBudgetExceeded
         original_connect, original_read = module.sqlite3.connect, self.journal._committed_batch_replay
         connections, read_deadlines = [], []
+        owner = threading.current_thread()
 
         def connect(path, *args, **kwargs):
-            connections.append(str(path))
+            if threading.current_thread() is owner:
+                connections.append(str(path))
             return original_connect(path, *args, **kwargs)
 
         def read(identity, source_id, sequence, deadline, connection):
@@ -446,8 +477,8 @@ class ObservationJournalTests(unittest.TestCase):
             time.sleep(self.options.write_timeout + .01)
             return result
 
-        # StorageEvidence shares its SQLite proxy with settlement workers.
-        # Give this test a private proxy so only journal connections are counted.
+        # Other threads can use this module while patched; count all connections
+        # by the synchronous write owner without changing their connections.
         journal_sqlite = SimpleNamespace(**vars(module.sqlite3))
         journal_sqlite.connect = connect
         with patch.object(module, "sqlite3", journal_sqlite), \
@@ -459,7 +490,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertTrue(caught.exception.rollback_confirmed)
         self.assertEqual(len(read_deadlines), 1)
         self.assertEqual(len(connections), 1)
-        self.assertIn("mode=rw", connections[0])
+        self.assertEqual(connections[0], self.journal.path.as_uri() + "?mode=rw")
 
     def test_late_old_attempt_is_history_without_changing_current(self):
         old = self.recorder(source_id="old")

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .contracts import ExecutionSnapshot
 
 
 class ExecutionKernelError(RuntimeError):
@@ -28,6 +31,10 @@ class CASConflictError(ExecutionKernelError):
 
 class StorageIsolationError(ExecutionKernelError):
     pass
+
+
+class LegacySettlementAuthorityUnknown(StorageIsolationError):
+    """An old settlement cannot establish authority over this generation."""
 
 
 class BudgetScanContinuation(ExecutionKernelError):
@@ -116,6 +123,9 @@ class EffectIndeterminateError(ExecutionKernelError):
 
 
 class EffectRecoveryRequiredError(EffectIndeterminateError):
+    # Only Kernel.cancel attaches this after its transaction commits.
+    _cancellation_snapshot: ExecutionSnapshot | None = None
+
     def __init__(self, effect_id: str, message: str = "effect requires explicit recovery") -> None:
         self.effect_id = effect_id
         super().__init__(f"{message}: {effect_id}")
@@ -123,3 +133,19 @@ class EffectRecoveryRequiredError(EffectIndeterminateError):
 
 class LifecycleReceiptExpiredError(ExecutionKernelError):
     """The delivered payload was pruned after the explicit replay cutoff."""
+
+
+class _KernelAdmissionTimeout(TimeoutError):
+    """Bounded Kernel lock or transaction admission cutoff elapsed."""
+
+
+class _TransactionAdmissionDeadlineExceeded(_KernelAdmissionTimeout):
+    """The strict transaction cutoff elapsed before its body was entered."""
+
+
+class _ControlAdmissionTimeout(_KernelAdmissionTimeout):
+    """Control scope expired before yielding; cleanup must still succeed."""
+
+
+class _BudgetSamplingAdmissionTimeout(_KernelAdmissionTimeout):
+    """Sampling window expired before registering this observation's marker."""

@@ -42,7 +42,7 @@ CREATE TABLE sdk_content_objects(
 """
 
 CONTENT_PREFIX = "sdk-content-v1:"
-DEFAULT_THRESHOLD = 64 * 1024
+DEFAULT_THRESHOLD = 4 * 1024
 MAX_LOGICAL_BYTES = 128 * 1024 * 1024
 MAX_ENCODED_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 100
@@ -368,20 +368,85 @@ class _Decoder:
             return total
         raise ContentIntegrityError(f"encoded content has invalid node tag {tag!r}")
 
-    def decode(self, node: list[Any], depth: int = 0) -> Any:
-        logical_bytes = self.measure(node, depth)
-        self._check_bound(logical_bytes)
+    def _decode_and_measure(self, node: list[Any], depth: int = 0) -> tuple[Any, int]:
+        if depth > self.max_depth:
+            raise ContentIntegrityError(
+                f"encoded content exceeds maximum depth {self.max_depth}"
+            )
+        if not node or type(node[0]) is not str:
+            raise ContentIntegrityError("encoded content has an invalid typed node")
         tag = node[0]
-        if tag == "null":
-            return None
-        if tag in {"bool", "int", "float", "string"}:
-            return node[1]
+        if tag == "null" and len(node) == 1:
+            self._check_bound(4)
+            return None, 4
+        if tag == "bool" and len(node) == 2 and type(node[1]) is bool:
+            size = 4 if node[1] else 5
+            self._check_bound(size)
+            return node[1], size
+        if tag == "int" and len(node) == 2 and type(node[1]) is int:
+            size = len(str(node[1]))
+            self._check_bound(size)
+            return node[1], size
+        if (
+            tag == "float"
+            and len(node) == 2
+            and type(node[1]) is float
+            and math.isfinite(node[1])
+        ):
+            size = _canonical_bytes(node[1])
+            self._check_bound(size)
+            return node[1], size
+        if tag == "string" and len(node) == 2 and type(node[1]) is str:
+            size = _canonical_bytes(node[1])
+            self._check_bound(size)
+            return node[1], size
         if tag == "ref":
             digest, expected = self._reference_fields(node)
-            return self._load(digest, expected, depth)
-        if tag == "list":
-            return [self.decode(child, depth + 1) for child in node[1]]
-        return {entry[0]: self.decode(entry[1], depth + 1) for entry in node[1]}
+            self._check_bound(expected)
+            return self._load(digest, expected, depth), expected
+        if tag == "list" and len(node) == 2 and type(node[1]) is list:
+            total = 2
+            items = []
+            for index, child in enumerate(node[1]):
+                if type(child) is not list:
+                    raise ContentIntegrityError("list contains an invalid typed node")
+                decoded_child, child_size = self._decode_and_measure(child, depth + 1)
+                total += child_size + (1 if index else 0)
+                self._check_bound(total)
+                items.append(decoded_child)
+            self._check_bound(total)
+            return items, total
+        if tag == "dict" and len(node) == 2 and type(node[1]) is list:
+            total = 2
+            previous: str | None = None
+            result: dict[str, Any] = {}
+            for index, entry in enumerate(node[1]):
+                if (
+                    type(entry) is not list
+                    or len(entry) != 2
+                    or type(entry[0]) is not str
+                    or type(entry[1]) is not list
+                ):
+                    raise ContentIntegrityError("object contains an invalid entry")
+                key = entry[0]
+                if previous is not None and key <= previous:
+                    raise ContentIntegrityError(
+                        "object keys are duplicated or not canonically ordered"
+                    )
+                previous = key
+                total += _canonical_bytes(key) + 1
+                decoded_val, val_size = self._decode_and_measure(entry[1], depth + 1)
+                total += val_size + (1 if index else 0)
+                self._check_bound(total)
+                result[key] = decoded_val
+            self._check_bound(total)
+            return result, total
+        raise ContentIntegrityError(f"encoded content has invalid node tag {tag!r}")
+
+    def decode(self, node: list[Any], depth: int = 0) -> Any:
+        decoded, logical_bytes = self._decode_and_measure(node, depth)
+        self._check_bound(logical_bytes)
+        return decoded
 
     def _load(self, digest: str, expected: int, depth: int) -> Any:
         self._check_bound(expected)
@@ -436,20 +501,25 @@ class _Decoder:
                 raise ContentIntegrityError(
                     f"content object {digest} failed digest verification"
                 )
-            measured = self.measure(node, depth)
+            self.active.add(digest)
+            try:
+                decoded, measured = self._decode_and_measure(node, depth)
+            finally:
+                self.active.remove(digest)
             if measured != logical_bytes:
                 raise ContentIntegrityError(
                     f"content object {digest} logical length metadata is invalid"
                 )
-            verified = (node, logical_bytes)
-            self.verified[digest] = verified
-        elif verified[1] != expected:
+            self.verified[digest] = (node, logical_bytes)
+            return decoded
+        if verified[1] != expected:
             raise ContentIntegrityError(
                 f"content object {digest} logical length does not match reference"
             )
         self.active.add(digest)
         try:
-            return self.decode(verified[0], depth)
+            decoded, _ = self._decode_and_measure(verified[0], depth)
+            return decoded
         finally:
             self.active.remove(digest)
 
@@ -547,7 +617,6 @@ def decode_value(
     )
     root_encoded = encoded[len(CONTENT_PREFIX) :]
     root = decoder.parse(root_encoded, "encoded root")
-    decoder._check_bound(decoder.measure(root))
     return decoder.decode(root)
 
 

@@ -12,6 +12,26 @@ from dispatcher_sdk.execution_kernel import _sqlite_base
 
 
 class DurabilityTests(unittest.TestCase):
+    def test_existing_wal_is_verified_without_renegotiation_under_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'existing.db'
+            with closing(sqlite3.connect(path)) as writer:
+                configure_sqlite_connection(writer, path)
+                writer.execute('CREATE TABLE preserved(value INTEGER)')
+                writer.execute('INSERT INTO preserved VALUES (1)')
+                writer.commit()
+                writer.execute('BEGIN IMMEDIATE')
+                try:
+                    with closing(sqlite3.connect(path)) as reader:
+                        statements = []
+                        reader.set_trace_callback(statements.append)
+                        configure_sqlite_connection(reader, path, timeout_seconds=.1)
+                        self.assertEqual([(1,)], reader.execute('SELECT * FROM preserved').fetchall())
+                        self.assertFalse(any('journal_mode =' in sql for sql in statements))
+                        self.assertEqual(2, reader.execute('PRAGMA synchronous').fetchone()[0])
+                finally:
+                    writer.rollback()
+
     def test_profiles_apply_to_every_connection_and_preserve_existing_data(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "shared.db"

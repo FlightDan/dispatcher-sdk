@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 import inspect
 import json
 import math
@@ -18,6 +19,7 @@ from ..storage_connection import _connect_readonly, connect as storage_connect
 import time
 from typing import Any, Callable, Iterator, Literal, TypedDict, cast
 import uuid
+import weakref
 
 from ..durability import Durability, configure_sqlite_connection, validate_durability
 from .._sqlite_admission import begin_immediate
@@ -88,20 +90,25 @@ def _inbox_schema_objects(connection: sqlite3.Connection) -> dict[tuple[str, str
         "(lower(name) GLOB 'notification_inbox_*' OR lower(tbl_name) GLOB 'notification_inbox_*')")}
 
 
+@lru_cache(maxsize=1)
+def _expected_inbox_schema_objects() -> dict[tuple[str, str], str]:
+    reference = sqlite3.connect(":memory:")
+    try:
+        for statement in _SCHEMA:
+            reference.execute(statement)
+        return _inbox_schema_objects(reference)
+    finally:
+        reference.close()
+
+
 def validate_inbox_schema(connection: sqlite3.Connection) -> None:
     """Validate an existing inbox without writing to the supplied connection.
 
     An absent, partial or unsupported inbox is rejected. Callers that permit a
     database without an inbox must check for its namespace before calling.
     """
-    reference = sqlite3.connect(":memory:")
-    try:
-        for statement in _SCHEMA:
-            reference.execute(statement)
-        if _inbox_schema_objects(connection) != _inbox_schema_objects(reference):
-            raise ValueError("notification inbox schema differs from its declared version")
-    finally:
-        reference.close()
+    if _inbox_schema_objects(connection) != _expected_inbox_schema_objects():
+        raise ValueError("notification inbox schema differs from its declared version")
     marker = connection.execute("SELECT component,version FROM main.notification_inbox_meta").fetchall()
     if len(marker) != 1 or tuple(marker[0]) != ("notification_inbox", INBOX_SCHEMA_VERSION):
         raise ValueError("unsupported notification inbox schema version")
@@ -193,18 +200,42 @@ class NotificationInbox:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN")
             if _inbox_schema_objects(connection):
                 validate_inbox_schema(connection)
+                connection.rollback()
             else:
-                for statement in _SCHEMA:
-                    connection.execute(statement)
-            connection.commit()
+                connection.rollback()
+                connection.execute("BEGIN IMMEDIATE")
+                if _inbox_schema_objects(connection):
+                    validate_inbox_schema(connection)
+                else:
+                    for statement in _SCHEMA:
+                        connection.execute(statement)
+                connection.commit()
         except BaseException:
             connection.rollback()
             raise
         finally:
             connection.close()
+        self._idle_prune_dirty_hooks: list[Any] = []
+
+    def _register_idle_prune_hook(self, hook: Any) -> None:
+        self._idle_prune_dirty_hooks.append(hook)
+
+    def _notify_idle_prune_dirty(self) -> None:
+        alive: list[Any] = []
+        for hook in list(self._idle_prune_dirty_hooks):
+            fn = hook() if isinstance(hook, weakref.ReferenceType) else hook
+            if fn is None:
+                continue
+            alive.append(hook)
+            try:
+                fn()
+            except Exception:
+                pass
+        if len(alive) != len(self._idle_prune_dirty_hooks):
+            self._idle_prune_dirty_hooks = alive
 
     def _connect(self) -> sqlite3.Connection:
         connection = storage_connect(self.db_path, timeout=30, isolation_level=None)
@@ -436,7 +467,9 @@ class NotificationInbox:
                 "UPDATE main.notification_inbox_messages SET state='consumed',expires_at=NULL,last_error=NULL,"
                 "settlement=?,revision=revision+1,updated_at=? WHERE source_id=? AND notification_id=?",
                 (canonical({"kind": "consumed"}), now, lease.source_id, lease.notification_id))
-            return self._record(self._row(connection, lease.source_id, lease.notification_id))
+            record = self._record(self._row(connection, lease.source_id, lease.notification_id))
+        self._notify_idle_prune_dirty()
+        return record
 
     def fail(self, lease: InboxLease, *, error: dict[str, Any], retry_delay: float = 1) -> InboxRecord:
         _check_lease(lease)

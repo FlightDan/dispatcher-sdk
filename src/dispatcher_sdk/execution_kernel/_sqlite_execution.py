@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 import json
 import math
 from typing import Optional
@@ -17,6 +18,7 @@ from ._sqlite_completion import ExecutionCompletionMixin
 from ._sqlite_effects import EffectStoreMixin
 from ._sqlite_outbox import ResultOutboxMixin
 from ._sqlite_recovery import EffectRecoveryMixin
+from ._managed_claims import claim_counter_mirror_access, run_control_row, unlimited_adoption
 from .supervision import SupervisionMixin
 from .budget import BudgetClockUnknownError, BudgetEnvelope, sample_clock
 from .contracts import ExecutionCommandV2, ExecutionLease, ExecutionSnapshot
@@ -31,8 +33,10 @@ from .errors import (
     StaleFenceError,
 )
 from .transitions import reduce_state
+from .settlement import SettlementJournal, _COMMITTED_SETTLEMENT_PHASE
 from .projection_gate import ProjectionGateMixin
 from .control_takeover import ControlTakeoverMixin
+from .sampling_recovery import SamplingRecoveryMixin
 
 
 class _LifecycleDenied(StorageIsolationError):
@@ -90,7 +94,7 @@ def _next_claim_row(connection, timestamp: float, revisions: Optional[tuple[str,
         predicate += " AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s " \
                      "WHERE s.execution_id=k.execution_id)"
     return connection.execute(
-        """SELECT k.* FROM kernel_executions AS k WHERE """ + predicate + """
+        """SELECT k.* FROM kernel_executions AS k WHERE """ + predicate + f"""
            AND (
                (k.execution_id NOT GLOB 'sdk-managed:*' AND NOT EXISTS (
                    SELECT 1 FROM kernel_managed_executions AS membership
@@ -111,7 +115,9 @@ def _next_claim_row(connection, timestamp: float, revisions: Optional[tuple[str,
                                  ',' || json_quote(m.execution_id) || ',')>0),0)=0)
                      AND (
                          (
-                             c.claims_used < c.max_claims
+                             (c.claims_used < c.max_claims OR (
+                                 c.max_claims=c.claims_used AND c.claims_used < {MAX_SQLITE_INTEGER}
+                                 AND {unlimited_adoption('c.run_id')}))
                              AND c.deadline_at > ?
                              AND (
                                  (c.state = 'active' AND m.generation = c.generation)
@@ -127,6 +133,7 @@ def _next_claim_row(connection, timestamp: float, revisions: Optional[tuple[str,
 
 
 class SQLiteKernel(
+    SamplingRecoveryMixin,
     ControlTakeoverMixin,
     ProjectionGateMixin,
     SupervisionMixin,
@@ -246,11 +253,7 @@ class SQLiteKernel(
             raise StorageIsolationError("control transaction requires the current Kernel schema")
 
     def _run_control_snapshot(self, connection, run_id: str):
-        row = connection.execute(
-            "SELECT run_id,control_epoch,generation,state,max_claims,claims_used,deadline_at "
-            "FROM kernel_run_controls WHERE run_id=?",
-            (run_id,),
-        ).fetchone()
+        row = run_control_row(connection, run_id)
         if row is None:
             return None
         drain_ids = tuple(
@@ -450,11 +453,13 @@ class SQLiteKernel(
                             "orchestrator_incarnation", "membership_source", "claims_source", "isolation_lease_id"):
                     if type(manifest[key]) is not str or not manifest[key].strip():
                         raise ValueError("missing evidence identity")
-                for key in ("generation", "claims_used", "max_claims", "page_seq"):
+                for key in ("generation", "claims_used", "page_seq"):
                     if type(manifest[key]) is not int or not 0 <= manifest[key] <= MAX_SQLITE_INTEGER:
                         raise ValueError("invalid budget or generation")
-                if manifest["claims_used"] > manifest["max_claims"]:
-                    raise ValueError("consumed budget exceeds limit")
+                claim_limit = manifest["max_claims"]
+                if claim_limit is not None and (
+                        type(claim_limit) is not int or not manifest["claims_used"] <= claim_limit <= MAX_SQLITE_INTEGER):
+                    raise ValueError("invalid claim limit")
                 deadline = self._number(manifest["deadline_at"], "deadline_at", minimum=0.0)
                 lease_expiry = self._number(manifest["isolation_expires_at"], "isolation expiry", minimum=0.0)
                 expiry = self._number(verified["expires_at"], "authority expiry", minimum=0.0)
@@ -539,8 +544,13 @@ class SQLiteKernel(
                 if registered or bool(exists) != (member["status"] == "accepted"):
                     raise CASConflictError("legacy membership conflicts with local execution state")
             if initial is None:
+                # Schema 19 requires max_claims >= claims_used. With an
+                # explicitly unlimited adoption, mirror the count in that
+                # column. The sealed manifest supplies the policy. Older SDKs
+                # see an exhausted count and cannot dispatch new claims.
+                stored_limit = manifest["claims_used"] if claim_limit is None else claim_limit
                 connection.execute("INSERT INTO kernel_run_controls VALUES(?,0,?,'paused',?,?,?)",
-                                   (run_id, manifest["generation"], manifest["max_claims"], manifest["claims_used"], deadline))
+                                   (run_id, manifest["generation"], stored_limit, manifest["claims_used"], deadline))
                 connection.execute("INSERT INTO kernel_run_authorities VALUES(?,?,0,?,?,NULL)",
                                    (run_id, manifest["generation"], worker, worker_expiry))
             connection.executemany("INSERT INTO kernel_managed_executions VALUES(?,?,?,0)",
@@ -800,11 +810,11 @@ class SQLiteKernel(
                 "ORDER BY page_seq DESC LIMIT 1", (decision["barrier_operation_id"],)).fetchone()
             if capture is None or not json.loads(capture[0])["capture_complete"]:
                 raise CASConflictError("revision installation requires a complete initial local capture")
-            control = connection.execute("SELECT generation,control_epoch,state,claims_used,max_claims,deadline_at "
-                                         "FROM kernel_run_controls WHERE run_id=?", (run_id,)).fetchone()
-            if (control is None or (control[0], control[1], control[2]) !=
+            row = run_control_row(connection, run_id)
+            if (row is None or (row[2], row[1], row[3]) !=
                     (decision["source_generation"], decision["source_control_epoch"], "paused")):
                 raise CASConflictError("revision decision source control changed")
+            control = self._run_control_value(row)
             authority = connection.execute("SELECT generation,control_epoch,principal,expires_at,revoked_at "
                                            "FROM kernel_run_authorities WHERE run_id=?", (run_id,)).fetchone()
             if (authority is None or authority[0] != decision["source_generation"]
@@ -829,7 +839,8 @@ class SQLiteKernel(
                        "worker_expires_at": worker_expiry, "target_control_epoch": target_epoch,
                        "previous_authority": {"generation": authority[0], "control_epoch": authority[1],
                                               "principal": authority[2], "expires_at": authority[3]},
-                       "claims_used": control[3], "max_claims": control[4], "deadline_at": control[5],
+                       "claims_used": control["claims_used"], "max_claims": control["max_claims"],
+                       "deadline_at": control["deadline_at"],
                        "cleanup": "unknown", "activation": "closed"}
             connection.execute("INSERT INTO kernel_revision_installs VALUES(?,?,?,?)",
                                (decision["decision_id"], run_id, decision["barrier_operation_id"],
@@ -1024,8 +1035,8 @@ class SQLiteKernel(
             return json.loads(encoded)
 
     def inspect_budget_policy(self, run_id: str, generation: int) -> dict | None:
-        with self._lock:
-            row = self._connection.execute('SELECT policy_json FROM kernel_budget_policies WHERE run_id=? AND generation=?', (run_id, generation)).fetchone()
+        with self._readonly_connection(None) as connection:
+            row = connection.execute('SELECT policy_json FROM kernel_budget_policies WHERE run_id=? AND generation=?', (run_id, generation)).fetchone()
             return None if row is None else json.loads(row[0])
 
     def declare_budget_dependencies(self, credential, *, expected_declaration: dict) -> dict:
@@ -1488,11 +1499,9 @@ class SQLiteKernel(
         if (self._has_unresolved_control_barrier(connection, row[5])
                 and not self._drain_barrier_allows(connection, row[5], execution_id)):
             raise CASConflictError("managed Run has an unresolved local pause barrier")
-        if row[4] <= timestamp:
-            error = CASConflictError("managed Run deadline has elapsed")
-            error._budget_deadline = {
-                "source": "run", "deadline_at": row[4], "observed_at": timestamp}
-            raise error
+        self._check_run_deadline(row[4], timestamp)
+        if operation == "start":
+            self._precommit_run_deadline = row[4]
         if row[3] == "active" and row[0] == row[2]:
             return
         if (
@@ -1506,48 +1515,53 @@ class SQLiteKernel(
         )
 
     def _charge_managed_claim(self, connection, execution_id: str, *, timestamp: float) -> None:
-        authority = connection.execute("SELECT run_id FROM kernel_managed_executions WHERE execution_id=?",
-                                       (execution_id,)).fetchone()
+        authority = connection.execute(
+            f"SELECT m.run_id,{unlimited_adoption('m.run_id')},c.deadline_at "
+            "FROM kernel_managed_executions AS m JOIN kernel_run_controls AS c ON c.run_id=m.run_id "
+            "WHERE m.execution_id=?",
+            (execution_id,),
+        ).fetchone()
         if authority is not None:
             self._claim_checked_authority(connection, authority[0], "claim", timestamp, execution_id=execution_id)
             if (self._has_unresolved_control_barrier(connection, authority[0])
                     and not self._drain_barrier_allows(connection, authority[0], execution_id)):
                 raise CASConflictError("managed Run has an unresolved local pause barrier")
-        if not execution_id.startswith(MANAGED_EXECUTION_PREFIX):
-            mapping = connection.execute(
-                "SELECT 1 FROM kernel_managed_executions WHERE execution_id=?",
-                (execution_id,),
-            ).fetchone()
-            if mapping is None:
-                return
-        cursor = connection.execute(
-            """UPDATE kernel_run_controls SET claims_used=claims_used+1
-               WHERE run_id=(SELECT run_id FROM kernel_managed_executions
-                             WHERE execution_id=?)
-                 AND claims_used < max_claims AND deadline_at > ?
-                 AND EXISTS (
-                     SELECT 1 FROM kernel_managed_executions AS m
-                     WHERE m.execution_id=? AND m.run_id=kernel_run_controls.run_id
-                       AND (
-                           (kernel_run_controls.state='active'
-                                AND m.generation=kernel_run_controls.generation)
-                           OR (kernel_run_controls.state='pausing' AND m.drain_allowed=1)
-                       )
-                 )""",
-            (execution_id, timestamp, execution_id),
-        )
+            self._precommit_run_deadline = authority[2]
+        if authority is None and not execution_id.startswith(MANAGED_EXECUTION_PREFIX):
+            return
+        assignments = "claims_used=claims_used+1"
+        budget_predicate = "claims_used < max_claims"
+        access = nullcontext()
+        if authority is not None and authority[1]:
+            assignments += ",max_claims=claims_used+1"
+            budget_predicate = f"max_claims=claims_used AND claims_used < {MAX_SQLITE_INTEGER}"
+            access = claim_counter_mirror_access(connection, self._authorizer)
+        with access:
+            cursor = connection.execute(
+                f"""UPDATE kernel_run_controls SET {assignments}
+                   WHERE run_id=(SELECT run_id FROM kernel_managed_executions
+                                 WHERE execution_id=?)
+                     AND {budget_predicate}
+                     AND deadline_at > ?
+                     AND EXISTS (
+                         SELECT 1 FROM kernel_managed_executions AS m
+                         WHERE m.execution_id=? AND m.run_id=kernel_run_controls.run_id
+                           AND (
+                               (kernel_run_controls.state='active'
+                                    AND m.generation=kernel_run_controls.generation)
+                               OR (kernel_run_controls.state='pausing' AND m.drain_allowed=1)
+                           )
+                     )""",
+                (execution_id, timestamp, execution_id),
+            )
         self._cas(cursor, "managed Run claim budget")
 
     def get_run_control(self, run_id: str) -> dict | None:
         """Read one durable control snapshot without advancing the Kernel clock."""
 
         run_id = self._managed_run_id(run_id)
-        with self._lock:
-            self._connection.execute("BEGIN")
-            try:
-                return self._run_control_snapshot(self._connection, run_id)
-            finally:
-                self._connection.rollback()
+        with self._readonly_connection(None) as connection:
+            return self._run_control_snapshot(connection, run_id)
 
     def register_run_control(
         self, run_id: str, *, max_claims: int, deadline_at: float
@@ -1741,9 +1755,7 @@ class SQLiteKernel(
                 return receipt
             if self._has_unresolved_control_barrier(connection, run_id):
                 raise CASConflictError("managed Run already has a local pause barrier")
-            row = connection.execute(
-                "SELECT run_id,control_epoch,generation,state,max_claims,claims_used,deadline_at "
-                "FROM kernel_run_controls WHERE run_id=?", (run_id,)).fetchone()
+            row = run_control_row(connection, run_id)
             if row is None:
                 raise ExecutionNotFoundError(f"managed Run control {run_id!r} is not registered")
             control = self._run_control_value(row)
@@ -2646,6 +2658,30 @@ class SQLiteKernel(
         return changed
 
     def reap(self) -> list[ExecutionSnapshot]:
+        if (
+            not self._lock._is_owned()
+            and self._completion_clock_connection_path is not None
+            and self._connection is self._delivery_connection_owner
+        ):
+            with self._readonly_connection(timeout_seconds=.1) as ro:
+                clock = ro.execute("SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
+                now_ts = (
+                    max(self._wall_time(), self._number(clock[0], "clock watermark", minimum=0.0))
+                    if clock is not None
+                    else self._wall_time()
+                )
+                due = ro.execute(
+                    """SELECT 1 FROM kernel_executions e
+                       WHERE e.state IN ('leased', 'running')
+                         AND e.lease_expires_at IS NOT NULL AND e.lease_expires_at <= ?
+                         AND NOT EXISTS (SELECT 1 FROM kernel_supervisor_obligations so
+                             WHERE so.execution_id=e.execution_id AND so.attempt=e.attempt
+                               AND so.fence=e.fence AND so.resolution_json IS NULL)
+                       LIMIT 1""",
+                    (now_ts,),
+                ).fetchone()
+            if due is None:
+                return []
         with self._transaction() as (connection, timestamp):
             ids = []
             while True:
@@ -2665,8 +2701,8 @@ class SQLiteKernel(
         if after is not None and (type(after) is not tuple or len(after) != 2 or
                 any(type(value) is not int or value < 0 for value in after)):
             raise ValueError("after must be an attempt and fence pair")
-        with self._control_lock(None):
-            rows = self._connection.execute(
+        with self._readonly_connection(None) as connection:
+            rows = connection.execute(
                 "SELECT attempt,fence,registered_at,resolution_json FROM kernel_supervisor_obligations "
                 "WHERE execution_id=? AND (attempt>? OR (attempt=? AND fence>?)) "
                 "ORDER BY attempt,fence LIMIT ?",
@@ -2787,7 +2823,14 @@ class SQLiteKernel(
                 revision=row["revision"],
             )
             lease_id = uuid.uuid4().hex
-            attempt = row["attempt"] + 1
+            control_redelivery = False
+            if row["redelivery_count"] > 0:
+                ev = connection.execute(
+                    "SELECT event_type FROM kernel_events WHERE execution_id = ? AND revision = ?",
+                    (row["execution_id"], row["revision"]),
+                ).fetchone()
+                control_redelivery = ev is not None and ev[0] == "control_redelivery_scheduled"
+            attempt = row["attempt"] if (control_redelivery and row["attempt"] >= 1) else (row["attempt"] + 1)
             fence = row["fence"] + 1
             revision = row["revision"] + 1
             expires_at = self._checked_add(timestamp, duration, "lease_seconds")
@@ -2847,6 +2890,9 @@ class SQLiteKernel(
         budget_scan_cursor: dict | None = None,
         lifecycle_producer_id: str | None = None,
         lifecycle_slots: int = 0,
+        completion_admission_version: int | None = None,
+        completion_admission_handlers: frozenset[tuple[str, int]] | None = None,
+        _claimed_snapshot: list[ExecutionSnapshot] | None = None,
     ) -> Optional[ExecutionLease]:
         """Atomically lease and start one queued execution.
 
@@ -2855,6 +2901,8 @@ class SQLiteKernel(
         running row remains fenced and is recovered by normal lease expiry.
         """
 
+        if completion_admission_version is not None and (type(completion_admission_version) is not int or completion_admission_version != 1):
+            raise ValueError("unsupported completion admission version")
         if type(owner) is not str or not owner.strip():
             raise ValueError("owner must be a non-empty string")
         if execution_id is not None and (type(execution_id) is not str or not execution_id.strip()):
@@ -2921,11 +2969,46 @@ class SQLiteKernel(
         return self._claim_and_start(owner, revisions=revisions, floor=floor, safety=safety,
             execution_id=execution_id, timeout_seconds=timeout_seconds, child_pool=child_pool,
             exclude_execution_ids=excluded, budget_scan_cursor=budget_scan_cursor,
-            lifecycle_producer_id=lifecycle_producer_id, lifecycle_slots=lifecycle_slots)
+            lifecycle_producer_id=lifecycle_producer_id, lifecycle_slots=lifecycle_slots,
+            completion_admission_version=completion_admission_version,
+            completion_admission_handlers=completion_admission_handlers,
+            _claimed_snapshot=_claimed_snapshot)
 
     def _claim_and_start(self, owner, *, revisions, floor, safety, execution_id,
                          timeout_seconds, child_pool, exclude_execution_ids, budget_scan_cursor,
-                         lifecycle_producer_id=None, lifecycle_slots=0):
+                         lifecycle_producer_id=None, lifecycle_slots=0, completion_admission_version=None,
+                         completion_admission_handlers=None, _claimed_snapshot=None):
+        if (
+            execution_id is None
+            and budget_scan_cursor is None
+            and not self._lock._is_owned()
+            and self._completion_clock_connection_path is not None
+            and self._connection is self._delivery_connection_owner
+        ):
+            with self._readonly_connection(timeout_seconds=timeout_seconds) as ro:
+                clock = ro.execute("SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
+                now_ts = (
+                    max(self._wall_time(), self._number(clock[0], "clock watermark", minimum=0.0))
+                    if clock is not None
+                    else self._wall_time()
+                )
+                reapable = ro.execute(
+                    """SELECT 1 FROM kernel_executions e
+                       WHERE e.state IN ('leased', 'running')
+                         AND e.lease_expires_at IS NOT NULL AND e.lease_expires_at <= ?
+                         AND NOT EXISTS (SELECT 1 FROM kernel_supervisor_obligations so
+                             WHERE so.execution_id=e.execution_id AND so.attempt=e.attempt
+                               AND so.fence=e.fence AND so.resolution_json IS NULL)
+                       LIMIT 1""",
+                    (now_ts,),
+                ).fetchone()
+                candidate = (
+                    True
+                    if reapable is not None
+                    else _next_claim_row(ro, now_ts, revisions, None, exclude_execution_ids) is not None
+                )
+            if not candidate:
+                return None
         with self._transaction(timeout_seconds=timeout_seconds) as (connection, timestamp):
             self._reap_in_transaction(connection, timestamp)
             row = self._next_budget_eligible_claim(connection, timestamp, revisions, execution_id, exclude_execution_ids, budget_scan_cursor)
@@ -2964,7 +3047,14 @@ class SQLiteKernel(
                 revision=row["revision"] + 1,
             )
             lease_id = uuid.uuid4().hex
-            attempt = row["attempt"] + 1
+            control_redelivery = False
+            if row["redelivery_count"] > 0:
+                ev = connection.execute(
+                    "SELECT event_type FROM kernel_events WHERE execution_id = ? AND revision = ?",
+                    (row["execution_id"], row["revision"]),
+                ).fetchone()
+                control_redelivery = ev is not None and ev[0] == "control_redelivery_scheduled"
+            attempt = row["attempt"] if (control_redelivery and row["attempt"] >= 1) else (row["attempt"] + 1)
             fence = row["fence"] + 1
             if lifecycle_producer_id is not None:
                 self._authorize_lifecycle(connection, row['execution_id'], attempt, fence, 'reserve', timestamp, {'producer_id': lifecycle_producer_id})
@@ -3008,6 +3098,14 @@ class SQLiteKernel(
                 data={"owner": owner, "attempt": attempt, "fence": fence},
                 timestamp=timestamp,
             )
+            admitted_completion_version = completion_admission_version
+            if admitted_completion_version is not None and completion_admission_handlers is not None:
+                row_command = json.loads(row["command_json"])
+                if (
+                    row_command.get("handler_id"),
+                    row_command.get("handler_contract_version"),
+                ) not in completion_admission_handlers:
+                    admitted_completion_version = None
             self._event(
                 connection,
                 execution_id=row["execution_id"],
@@ -3015,10 +3113,12 @@ class SQLiteKernel(
                 event_type="started",
                 from_state="leased",
                 to_state="running",
-                data={"attempt": attempt, "fence": fence},
+                data={"attempt": attempt, "fence": fence, **(
+                    {"completion_admission_version": admitted_completion_version}
+                    if admitted_completion_version is not None else {})},
                 timestamp=timestamp,
             )
-            return ExecutionLease(
+            lease = ExecutionLease(
                 execution_id=row["execution_id"],
                 lease_id=lease_id,
                 owner=owner,
@@ -3027,6 +3127,16 @@ class SQLiteKernel(
                 expires_at=expires_at,
                 revision=running_revision,
             )
+            if admitted_completion_version is not None:
+                connection.execute(
+                    "INSERT INTO kernel_completion_admissions VALUES(?,?,?,?,?)",
+                    (lease.execution_id, lease.attempt, lease.fence,
+                     admitted_completion_version, encode_json(lease.to_dict())))
+            if _claimed_snapshot is not None:
+                # The Runtime may use this only after claim_and_start returns
+                # the committed lease, even if a later read is unavailable.
+                _claimed_snapshot.append(self._snapshot(self._get_row(connection, lease.execution_id)))
+            return lease
 
     def _authorize_lifecycle(self, connection, execution_id, attempt, fence, operation, timestamp, event=None, *, precommit=True):
         membership = connection.execute("SELECT m.run_id,m.generation FROM kernel_managed_executions m JOIN kernel_run_authorities a ON a.run_id=m.run_id WHERE m.execution_id=?", (execution_id,)).fetchone()
@@ -3111,8 +3221,8 @@ class SQLiteKernel(
     def lifecycle_append(self, token, event_id, phase, payload, *, identity=None, timeout_seconds=None, include_status=False):
         if any(type(v) is not str or not v.strip() or len(v) > 256 for v in (token, event_id, phase)) or type(payload) is not dict:
             raise ValueError("invalid lifecycle event")
-        if phase == 'producer_recovered_evidence_may_be_missing':
-            raise ValueError('producer recovery phase is reserved for the Kernel')
+        if phase in ('producer_recovered_evidence_may_be_missing', _COMMITTED_SETTLEMENT_PHASE):
+            raise ValueError('lifecycle phase is reserved for the Kernel')
         encoded = encode_json(payload)
         if len(encoded.encode('utf-8')) > 1048576:
             raise ValueError("lifecycle payload exceeds limit")
@@ -3132,11 +3242,52 @@ class SQLiteKernel(
             producer = connection.execute("SELECT slots,state FROM kernel_lifecycle_producers WHERE token=?", (token,)).fetchone()
             if producer is None or producer['state'] != 'open':
                 raise ValueError("lifecycle producer is not open")
-            used = connection.execute("SELECT COUNT(*) FROM kernel_lifecycle_outbox WHERE token=? AND delivered=0", (token,)).fetchone()[0]
+            used = connection.execute("SELECT COUNT(*) FROM kernel_lifecycle_outbox "
+                "WHERE token=? AND delivered=0 AND phase<>?", (token, _COMMITTED_SETTLEMENT_PHASE)).fetchone()[0]
             if used >= producer['slots']:
                 raise RuntimeError("lifecycle producer reservation exhausted")
             sequence = connection.execute("INSERT INTO kernel_lifecycle_outbox(token,event_id,phase,payload_json,delivered) VALUES(?,?,?,?,0)", (token, event_id, phase, encoded)).lastrowid
+            self._lifecycle_insert_seq += 1
             return (sequence, False) if include_status else sequence
+
+    def lifecycle_append_batch(self, items, *, timeout_seconds=None):
+        prepared = []
+        for token, event_id, phase, payload, identity in items:
+            if any(type(v) is not str or not v.strip() or len(v) > 256 for v in (token, event_id, phase)) or type(payload) is not dict:
+                raise ValueError("invalid lifecycle event")
+            if phase in ('producer_recovered_evidence_may_be_missing', _COMMITTED_SETTLEMENT_PHASE):
+                raise ValueError('lifecycle phase is reserved for the Kernel')
+            encoded = encode_json(payload)
+            if len(encoded.encode('utf-8')) > 1048576:
+                raise ValueError("lifecycle payload exceeds limit")
+            prepared.append((token, event_id, phase, encoded, identity))
+        results = []
+        with self._transaction(timeout_seconds=timeout_seconds) as (connection, _):
+            for token, event_id, phase, encoded, identity in prepared:
+                producer_identity = connection.execute("SELECT execution_id,attempt,fence FROM kernel_lifecycle_producers WHERE token=?", (token,)).fetchone()
+                if producer_identity is None:
+                    raise ValueError("lifecycle producer does not exist")
+                self._lifecycle_qualify_token(connection, producer_identity, identity)
+                self._authorize_lifecycle(connection, *tuple(producer_identity), 'append', _, {'producer_id': token, 'event_id': event_id, 'phase': phase, 'payload': json.loads(encoded)})
+                event = connection.execute("SELECT sequence,token,phase,payload_json,delivered FROM kernel_lifecycle_outbox WHERE event_id=?", (event_id,)).fetchone()
+                if event is not None:
+                    if event['payload_json'] is None:
+                        raise LifecycleReceiptExpiredError("lifecycle receipt payload expired after delivery")
+                    if tuple(event)[1:4] != (token, phase, encoded):
+                        raise ValueError("lifecycle event id already used")
+                    results.append((event_id, bool(event[4])))
+                    continue
+                producer = connection.execute("SELECT slots,state FROM kernel_lifecycle_producers WHERE token=?", (token,)).fetchone()
+                if producer is None or producer['state'] != 'open':
+                    raise ValueError("lifecycle producer is not open")
+                used = connection.execute("SELECT COUNT(*) FROM kernel_lifecycle_outbox "
+                    "WHERE token=? AND delivered=0 AND phase<>?", (token, _COMMITTED_SETTLEMENT_PHASE)).fetchone()[0]
+                if used >= producer['slots']:
+                    raise RuntimeError("lifecycle producer reservation exhausted")
+                connection.execute("INSERT INTO kernel_lifecycle_outbox(token,event_id,phase,payload_json,delivered) VALUES(?,?,?,?,0)", (token, event_id, phase, encoded))
+                self._lifecycle_insert_seq += 1
+                results.append((event_id, False))
+        return results
 
     def lifecycle_peek(self, *, execution_id=None, exclude_execution_ids=(), after_sequence=0, timeout_seconds=None):
         if (not isinstance(exclude_execution_ids, (tuple, list)) or len(exclude_execution_ids) > 128
@@ -3158,6 +3309,8 @@ class SQLiteKernel(
             connection = self._connection
             timestamp = max(self._wall_time(), connection.execute("SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()[0])
             rows = connection.execute("SELECT o.sequence,o.event_id,p.execution_id,p.attempt,p.fence,o.phase,o.payload_json FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token WHERE o.delivered=0" + exclusion + " ORDER BY o.sequence LIMIT 128", parameters).fetchall()
+            if execution_id is None and not exclude_execution_ids and after_sequence == 0:
+                self._lifecycle_empty_at_seq = self._lifecycle_insert_seq if not rows else None
             for row in rows:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("lifecycle peek deadline elapsed")
@@ -3180,7 +3333,230 @@ class SQLiteKernel(
                 return result
             return {'continuation': rows[-1]['sequence']} if len(rows) == 128 else None
 
+    def lifecycle_peek_batch(self, *, execution_id=None, exclude_execution_ids=(), after_sequence=0,
+                             limit=8, max_bytes=262144, timeout_seconds=None):
+        """Read an ordered, bounded prefix for one execution without acknowledging it."""
+        if type(limit) is not int or not 1 <= limit <= 8 or type(max_bytes) is not int or max_bytes < 1 or max_bytes > 1048576:
+            raise ValueError('invalid lifecycle batch bound')
+        if (not isinstance(exclude_execution_ids, (tuple, list)) or len(exclude_execution_ids) > 128
+                or any(type(item) is not str or not item or len(item) > 4096 for item in exclude_execution_ids)):
+            raise ValueError("invalid lifecycle exclusions")
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("invalid lifecycle continuation")
+        if execution_id is not None and (type(execution_id) is not str or not execution_id or len(execution_id) > 4096):
+            raise ValueError("invalid lifecycle execution id")
+        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        def remaining():
+            if deadline is None:
+                return None
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise TimeoutError('lifecycle batch peek deadline elapsed')
+            return value
+        if type(self).lifecycle_peek is _BASE_SQLITE_LIFECYCLE_PEEK and 'lifecycle_peek' not in getattr(self, '__dict__', {}):
+            exclusion = "" if not exclude_execution_ids else " AND p.execution_id NOT IN (" + ",".join("?" for _ in exclude_execution_ids) + ")"
+            parameters = tuple(exclude_execution_ids)
+            exclusion += " AND o.sequence>? AND NOT EXISTS (SELECT 1 FROM kernel_lifecycle_outbox older JOIN kernel_lifecycle_producers op ON op.token=older.token WHERE op.execution_id=p.execution_id AND older.delivered=0 AND older.sequence<o.sequence)"
+            parameters += (after_sequence,)
+            if execution_id is not None:
+                exclusion += " AND p.execution_id=?"
+                parameters += (execution_id,)
+            with self._control_lock(remaining()):
+                db = self._connection
+                timestamp = max(self._wall_time(), db.execute("SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()[0])
+                scan_rows = db.execute("SELECT o.sequence,o.event_id,p.execution_id,p.attempt,p.fence,o.phase,o.payload_json FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token WHERE o.delivered=0" + exclusion + " ORDER BY o.sequence LIMIT 128", parameters).fetchall()
+                if execution_id is None and not exclude_execution_ids and after_sequence == 0:
+                    self._lifecycle_empty_at_seq = self._lifecycle_insert_seq if not scan_rows else None
+                head = None
+                legacy = None
+                store_id = None
+                for row in scan_rows:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("lifecycle peek deadline elapsed")
+                    try:
+                        self._authorize_lifecycle(db, row['execution_id'], row['attempt'], row['fence'], 'peek', timestamp, precommit=False)
+                    except _LifecycleDenied:
+                        continue
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("lifecycle peek deadline elapsed")
+                    head = dict(row)
+                    head['payload'] = json.loads(head.pop('payload_json'))
+                    legacy = db.execute("SELECT legacy_max_sequence FROM kernel_lifecycle_metadata WHERE singleton=1").fetchone()[0]
+                    if head['sequence'] <= legacy:
+                        head['receiver_note_id'] = head['event_id']
+                        head['receiver_store_id'] = None
+                    else:
+                        store_id = db.execute("SELECT store_id FROM kernel_store_identity WHERE singleton=1").fetchone()[0]
+                        head['receiver_note_id'] = None
+                        head['receiver_store_id'] = store_id
+                    break
+                if head is None:
+                    return {'continuation': scan_rows[-1]['sequence']} if len(scan_rows) == 128 else None
+                if head['phase'] == _COMMITTED_SETTLEMENT_PHASE or len(encode_json(head['payload']).encode('utf-8')) > max_bytes:
+                    return [head]
+                rows = db.execute('''SELECT o.sequence,o.event_id,p.execution_id,p.attempt,p.fence,o.phase,
+                    length(CAST(o.payload_json AS BLOB)) AS payload_bytes,
+                    CASE WHEN length(CAST(o.payload_json AS BLOB))<=? THEN o.payload_json END AS payload_json
+                    FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token
+                    WHERE p.execution_id=? AND o.delivered=0 ORDER BY o.sequence LIMIT ?''',
+                    (max_bytes, head['execution_id'], limit)).fetchall()
+                if not rows or rows[0]['sequence'] != head['sequence'] or rows[0]['event_id'] != head['event_id']:
+                    return []
+                total, result = 0, []
+                for idx, row in enumerate(rows):
+                    remaining()
+                    size = row['payload_bytes']
+                    if size is None:
+                        raise LifecycleReceiptExpiredError('lifecycle receipt payload expired after delivery')
+                    if result and (row['phase'] == _COMMITTED_SETTLEMENT_PHASE or total + size > max_bytes):
+                        break
+                    if idx == 0:
+                        result.append(head)
+                        total += size
+                        if total > max_bytes:
+                            break
+                        continue
+                    try:
+                        self._authorize_lifecycle(db, row['execution_id'], row['attempt'], row['fence'], 'peek', timestamp, precommit=False)
+                    except _LifecycleDenied:
+                        break
+                    if store_id is None and row['sequence'] > legacy:
+                        store_id = db.execute('SELECT store_id FROM kernel_store_identity WHERE singleton=1').fetchone()[0]
+                    result.append({key: row[key] for key in ('sequence','event_id','execution_id','attempt','fence','phase')})
+                    result[-1].update(payload=json.loads(row['payload_json']),
+                        receiver_note_id=row['event_id'] if row['sequence'] <= legacy else None,
+                        receiver_store_id=None if row['sequence'] <= legacy else store_id)
+                    total += size
+                    if total > max_bytes:
+                        break  # One valid oversized head still makes progress.
+                remaining()
+                return result
+        head = self.lifecycle_peek(execution_id=execution_id, exclude_execution_ids=exclude_execution_ids,
+                                   after_sequence=after_sequence, timeout_seconds=remaining())
+        if head is None or 'continuation' in head:
+            return head
+        if head['phase'] == _COMMITTED_SETTLEMENT_PHASE or len(encode_json(head['payload']).encode('utf-8')) > max_bytes:
+            return [head]
+        with self._control_lock(remaining()):
+            db = self._connection
+            timestamp = max(self._wall_time(), db.execute('SELECT watermark FROM kernel_clock WHERE singleton=1').fetchone()[0])
+            rows = db.execute('''SELECT o.sequence,o.event_id,p.execution_id,p.attempt,p.fence,o.phase,
+                length(CAST(o.payload_json AS BLOB)) AS payload_bytes,
+                CASE WHEN length(CAST(o.payload_json AS BLOB))<=? THEN o.payload_json END AS payload_json
+                FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token
+                WHERE p.execution_id=? AND o.delivered=0 ORDER BY o.sequence LIMIT ?''',
+                (max_bytes, head['execution_id'], limit)).fetchall()
+            if not rows or rows[0]['sequence'] != head['sequence'] or rows[0]['event_id'] != head['event_id']:
+                return []
+            legacy = db.execute('SELECT legacy_max_sequence FROM kernel_lifecycle_metadata WHERE singleton=1').fetchone()[0]
+            store_id = db.execute('SELECT store_id FROM kernel_store_identity WHERE singleton=1').fetchone()[0]
+            total, result = 0, []
+            for row in rows:
+                remaining()
+                size = row['payload_bytes']
+                if size is None:
+                    raise LifecycleReceiptExpiredError('lifecycle receipt payload expired after delivery')
+                if result and (row['phase'] == _COMMITTED_SETTLEMENT_PHASE or total + size > max_bytes):
+                    break
+                try:
+                    self._authorize_lifecycle(db, row['execution_id'], row['attempt'], row['fence'], 'peek', timestamp, precommit=False)
+                except _LifecycleDenied:
+                    break
+                result.append({key: row[key] for key in ('sequence','event_id','execution_id','attempt','fence','phase')})
+                result[-1].update(payload=json.loads(row['payload_json']),
+                    receiver_note_id=row['event_id'] if row['sequence'] <= legacy else None,
+                    receiver_store_id=None if row['sequence'] <= legacy else store_id)
+                total += size
+                if total > max_bytes:
+                    break  # One valid oversized head still makes progress.
+            remaining()
+            return result
+
+    def _verify_committed_settlement_receipt(self, row, store_id, sequence, payload, deadline):
+        if row['phase'] != _COMMITTED_SETTLEMENT_PHASE or row['delivered']:
+            return
+        binding = payload['journal']
+        if binding['kernel_path'] != str(self._completion_clock_connection_path):
+            raise StorageIsolationError('committed settlement Kernel binding differs')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('committed settlement proof deadline elapsed')
+        journal = SettlementJournal.open_readonly(**binding, timeout_seconds=min(.1, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('committed settlement proof deadline elapsed')
+        identity = {key: row[key] for key in ('execution_id', 'attempt', 'fence')}
+        if not journal.lifecycle_receipt_committed(identity, row['phase'], payload,
+                store_id=store_id, outbox_sequence=sequence, timeout_seconds=min(.1, remaining)):
+            raise StorageIsolationError('committed settlement requires exact journal receipt')
+
+    def lifecycle_ack_batch(self, events, *, finish_tokens=(), timeout_seconds=None):
+        """Atomically ACK an ordered receiver-proven execution prefix."""
+        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        def remaining():
+            if deadline is None:
+                return None
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise TimeoutError('lifecycle batch ACK deadline elapsed')
+            return value
+        if type(events) not in (list, tuple) or not 1 <= len(events) <= 8:
+            raise ValueError('invalid lifecycle ACK batch')
+        if any(type(item) not in (list, tuple) or len(item) != 2 or type(item[0]) is not int or item[0] < 1
+               or type(item[1]) is not str or not item[1] for item in events):
+            raise ValueError('invalid lifecycle ACK item')
+        if any(events[i][0] >= events[i + 1][0] for i in range(len(events) - 1)):
+            raise ValueError('lifecycle ACK batch must be strictly ordered')
+        if type(finish_tokens) not in (list, tuple) or any(type(t) is not str or not t for t in finish_tokens):
+            raise ValueError('invalid lifecycle finish tokens')
+        with self._transaction(timeout_seconds=remaining(), strict_deadline=deadline) as (connection, timestamp):
+            store_id = connection.execute('SELECT store_id FROM kernel_store_identity WHERE singleton=1').fetchone()[0]
+            execution_id = None
+            for sequence, event_id in events:
+                remaining()
+                row = connection.execute('''SELECT o.delivered,p.execution_id,p.attempt,p.fence,o.phase,o.payload_json
+                    FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token
+                    WHERE o.sequence=? AND o.event_id=?''', (sequence, event_id)).fetchone()
+                if row is None:
+                    raise ValueError('lifecycle ACK event missing')
+                if row['payload_json'] is None:
+                    raise LifecycleReceiptExpiredError('lifecycle receipt payload expired after delivery')
+                if execution_id is None:
+                    execution_id = row['execution_id']
+                if row['execution_id'] != execution_id:
+                    raise ValueError('lifecycle ACK batch crosses executions')
+                payload = json.loads(row['payload_json'])
+                self._verify_committed_settlement_receipt(row, store_id, sequence, payload,
+                    deadline if deadline is not None else time.monotonic() + .1)
+                self._authorize_lifecycle(connection, execution_id, row['attempt'], row['fence'], 'ack', timestamp,
+                    {'store_id': store_id, 'sequence': sequence, 'event_id': event_id,
+                     'phase': row['phase'], 'payload': payload})
+                remaining()
+                if not row['delivered']:
+                    older = connection.execute('''SELECT 1 FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p
+                        ON p.token=o.token WHERE p.execution_id=? AND o.delivered=0 AND o.sequence<? LIMIT 1''',
+                        (execution_id, sequence)).fetchone()
+                    if older is not None:
+                        raise ValueError('lifecycle ACK batch omits an earlier event')
+                    connection.execute('UPDATE kernel_lifecycle_outbox SET delivered=1 WHERE sequence=? AND event_id=?', (sequence,event_id))
+            for token in finish_tokens:
+                producer_identity = connection.execute(
+                    "SELECT execution_id,attempt,fence FROM kernel_lifecycle_producers WHERE token=?",
+                    (token,),
+                ).fetchone()
+                if producer_identity is not None:
+                    self._lifecycle_qualify_token(connection, producer_identity, None)
+                    self._authorize_lifecycle(
+                        connection, *tuple(producer_identity), 'finish', timestamp, {'producer_id': token}
+                    )
+                    connection.execute(
+                        "UPDATE kernel_lifecycle_producers SET state='closed',slots=0 WHERE token=?",
+                        (token,),
+                    )
+            return True
+
     def lifecycle_ack(self, sequence, event_id, *, timeout_seconds=None):
+        deadline = time.monotonic() + (.1 if timeout_seconds is None else timeout_seconds)
         with self._transaction(timeout_seconds=timeout_seconds) as (connection, _):
             row = connection.execute("SELECT o.delivered,p.execution_id,p.attempt,p.fence,o.phase,o.payload_json FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token WHERE o.sequence=? AND o.event_id=?", (sequence, event_id)).fetchone()
             if row is None:
@@ -3188,9 +3564,11 @@ class SQLiteKernel(
             if row['payload_json'] is None:
                 raise LifecycleReceiptExpiredError("lifecycle receipt payload expired after delivery")
             store_id = connection.execute("SELECT store_id FROM kernel_store_identity WHERE singleton=1").fetchone()[0]
+            payload = json.loads(row['payload_json'])
+            self._verify_committed_settlement_receipt(row, store_id, sequence, payload, deadline)
             self._authorize_lifecycle(connection, row['execution_id'], row['attempt'], row['fence'], 'ack', _,
                                       {'store_id': store_id, 'sequence': sequence, 'event_id': event_id,
-                                       'phase': row['phase'], 'payload': json.loads(row['payload_json'])})
+                                       'phase': row['phase'], 'payload': payload})
             if row['delivered']:
                 return True
             older = connection.execute("SELECT 1 FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token WHERE p.execution_id=? AND o.delivered=0 AND o.sequence<? LIMIT 1", (row['execution_id'], sequence)).fetchone()
@@ -3338,6 +3716,7 @@ class SQLiteKernel(
                 connection.execute("INSERT INTO kernel_lifecycle_outbox(token,event_id,phase,payload_json,delivered) VALUES(?,?,?,?,0)",
                     (token, str(uuid.uuid4()), 'producer_recovered_evidence_may_be_missing',
                      marker_payload))
+                self._lifecycle_insert_seq += 1
             elif row['state'] != 'open' and marker is None:
                 raise StorageIsolationError('closed producer has no durable recovery disposition')
             connection.execute("UPDATE kernel_lifecycle_producers SET state='closed',slots=0 WHERE token=?", (token,))
@@ -3353,23 +3732,43 @@ class SQLiteKernel(
             cursor = connection.execute("UPDATE kernel_lifecycle_producers SET state='closed',slots=0 WHERE token=?", (token,))
             return cursor.rowcount == 1
 
+    def _ready_queue_hint(self, limit: int = 1) -> int:
+        """Best-effort read-only count of ready queued executions up to limit."""
+        capped = max(1, int(limit))
+        try:
+            with self._readonly_connection(0.05) as connection:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM kernel_executions "
+                    "WHERE state = 'queued' AND next_attempt_at <= ? LIMIT ?)",
+                    (self._wall_time(), capped),
+                ).fetchone()
+                return int(row[0]) if row is not None else 0
+        except Exception:
+            return capped
+
     def _verify_active_lease_readonly(self, lease: ExecutionLease) -> ExecutionSnapshot:
         """Inspect delivery authority without advancing the durable clock.
 
         Each call reads fresh autocommit state and inherits any enclosing
         control deadline. Business authorization continues to use ``verify``.
         """
-        with self._control_lock(None):
-            if self._connection.in_transaction:
-                raise StorageIsolationError("readonly lease inspection requires autocommit")
-            clock = self._connection.execute(
+        if self._lock._is_owned() and self._connection.in_transaction:
+            raise StorageIsolationError("readonly lease inspection requires autocommit")
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._connection.in_transaction:
+                    raise StorageIsolationError("readonly lease inspection requires autocommit")
+            finally:
+                self._lock.release()
+        with self._readonly_connection(None) as connection:
+            clock = connection.execute(
                 "SELECT watermark FROM kernel_clock WHERE singleton = 1"
             ).fetchone()
             if clock is None:
                 raise RuntimeError("kernel logical clock row is missing")
             timestamp = max(self._wall_time(), self._number(
                 clock["watermark"], "clock watermark", minimum=0.0))
-            row = self._assert_lease(self._connection, lease, timestamp=timestamp,
+            row = self._assert_lease(connection, lease, timestamp=timestamp,
                                      states={"leased", "running"})
             return self._snapshot(row)
 
@@ -3485,3 +3884,4 @@ class SQLiteKernel(
 
 
 ExecutionKernel = SQLiteKernel
+_BASE_SQLITE_LIFECYCLE_PEEK = SQLiteKernel.lifecycle_peek

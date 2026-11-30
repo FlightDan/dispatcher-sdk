@@ -111,6 +111,9 @@ class _LocalCancellationDiagnostics:
             "unknown_reason": "cancellation_diagnostics_not_persisted"}
 
 
+_PROCESS_CLEANUP_SOURCES = ("runtime_supervisor_reaped", "posix_containment_and_supervisor_gone")
+
+
 CANCELLATION_SCHEMA_VERSION = 1
 _META = """CREATE TABLE cancellation_meta (
  version INTEGER NOT NULL CHECK(version=1), source_id TEXT NOT NULL,
@@ -146,7 +149,7 @@ def _validate_evidence(stage: str, evidence: Any, request=None) -> None:
         if request is not None and (evidence["attempt"], evidence["fence"]) != (request["attempt"], request["fence"]):
             raise ValueError("cancellation authority evidence belongs to another generation")
     elif stage == "process_cleanup":
-        allowed = {"runtime_supervisor_reaped": "confirmed", "execution_never_claimed": "not_applicable",
+        allowed = {**dict.fromkeys(_PROCESS_CLEANUP_SOURCES, "confirmed"), "execution_never_claimed": "not_applicable",
                    "thread_authority_is_not_thread_termination": "not_applicable",
                    "no_local_supervisor_evidence": "unknown"}
         if (set(evidence) != {"state", "code"} or type(evidence["code"]) is not str
@@ -155,7 +158,7 @@ def _validate_evidence(stage: str, evidence: Any, request=None) -> None:
         if request is not None:
             if evidence["code"] == "execution_never_claimed" and request["attempt"] != 0:
                 raise ValueError("claimed execution cannot have never-claimed evidence")
-            if evidence["code"] == "runtime_supervisor_reaped" and request["isolation_mode"] != "process":
+            if evidence["code"] in _PROCESS_CLEANUP_SOURCES and request["isolation_mode"] != "process":
                 raise ValueError("process evidence from a thread-only runtime")
     elif stage == "remote_cleanup":
         if (set(evidence) != {"state", "code", "reports"}

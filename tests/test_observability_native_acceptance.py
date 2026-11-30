@@ -575,8 +575,9 @@ class NativeWallClock:
         return self.value
 
 
-def crash_controller(database, root):
+def crash_controller(database, root, deadline):
     runtime = Kernel.open_sqlite(database, {"work": native_crash_gate}, isolation_mode="process")
+    deadline = min(deadline, time.monotonic() + 12)
     invoke = runtime._invoke_process
     driver_failed = threading.Event()
     errors = []
@@ -629,6 +630,28 @@ def crash_controller(database, root):
             if any(not isinstance(value, dict) or value.get("state") != "confirmed"
                    for value in checkpoints):
                 raise AssertionError("native receipt did not confirm its available budget checkpoints")
+        # Cleanup is an asynchronously delivered lifecycle fact. Drain the
+        # real producer and read the exact generation before crashing, while
+        # the returned business outcome is still blocked in this wrapper.
+        identity = {key: getattr(lease, key) for key in ("execution_id", "attempt", "fence")}
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("exact supervisor cleanup receipt was not durable before fixture deadline")
+            runtime._retry_diagnostic_notes(deadline, wait_for_writer=True,
+                                            priority_execution_id=lease.execution_id)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("exact supervisor cleanup receipt was not durable before fixture deadline")
+            handoff = runtime._settlement_journal.inspect_supervisor_handoff(
+                identity, timeout_seconds=min(.1, remaining))
+            receipt["supervisor_handoff"] = handoff
+            write_json(Path(root) / "controller-native-receipt.json", receipt)
+            fact = handoff["facts"]["supervisor_reap"]
+            if (fact.get("state") == "observed" and fact.get("evidence") ==
+                    {"state": "confirmed", "source": "runtime_supervisor_reaped"}):
+                break
+            time.sleep(min(.01, max(0, deadline - time.monotonic())))
         # This positive recovery fixture crashes only after its samplers have
         # settled and the worker tree is reaped. Separate armed-crash fixtures
         # retain the required unknown-clock refusal path.
@@ -652,7 +675,7 @@ def crash_controller(database, root):
 
     driver = threading.Thread(target=drive)
     driver.start()
-    if not driver_failed.wait(12):
+    if not driver_failed.wait(max(0, deadline - time.monotonic())):
         raise TimeoutError("native receipt crash stage exceeded the original fixture barrier")
     raise AssertionError("native receipt crash stage failed: " + repr(errors))
 
@@ -790,7 +813,9 @@ class NativeObservabilityAcceptanceTests(unittest.TestCase):
         self.assertFalse((self.root / "entered.json").exists())
         (self.root / "release-deserialization").touch()
         self.await_marker("entered")
-        entered = self.snapshot(runtime, command, "before-model", lambda report: "handler_entered" in self.phases(report))
+        entered = self.snapshot(runtime, command, "before-model",
+            lambda report: {"handler_entered", "worker_ready"} <= self.phases(report))
+        self.assertIn("handler_entered", self.phases(entered))
         self.assertIn("worker_ready", self.phases(entered))
         self.assertEqual(0, self.count(entered, "model_requests"))
         self.assertEqual("confirmed", entered["budget"]["entry_state"])
@@ -1133,11 +1158,12 @@ class NativeObservabilityAcceptanceTests(unittest.TestCase):
         command = self.submit(runtime, timeout=.8, retry=RetryPolicy(max_attempts=2,
             initial_backoff_seconds=0, max_backoff_seconds=0, retry_timeouts=True))
         runtime.close()
+        controller_deadline = time.monotonic() + 15
         controller = multiprocessing.get_context("spawn").Process(target=crash_controller,
-            args=(str(self.root / "kernel.sqlite3"), str(self.root)))
+            args=(str(self.root / "kernel.sqlite3"), str(self.root), controller_deadline))
         controller.start()
         try:
-            controller.join(15)
+            controller.join(max(0, controller_deadline - time.monotonic()))
             self.assertFalse(controller.is_alive())
             self.assertEqual(73, controller.exitcode)
         finally:

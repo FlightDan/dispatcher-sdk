@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 import os
 import sqlite3
 import subprocess
@@ -129,9 +130,15 @@ class ProjectionConsumerTests(unittest.TestCase):
         result = self.consumer().drain("run", callback, should_stop=lambda: stopped)
         self.assertEqual(result.status, "interrupted")
         self.assertEqual(self.sdk.get_subscription("run", "projection"), 0)
-        with patch("dispatcher_sdk.orchestrator.projection.time.monotonic", side_effect=[0, 0, 0, 2]):
-            result = self.consumer().drain("run", self.persist, timeout_seconds=1)
+        now = [0.0]
+        def persist_then_expire(identity, event):
+            disposition = self.persist(identity, event)
+            now[0] = 2.0
+            return disposition
+        with patch("dispatcher_sdk.orchestrator.projection.time", SimpleNamespace(monotonic=lambda: now[0])):
+            result = self.consumer().drain("run", persist_then_expire, timeout_seconds=1)
         self.assertEqual(result.status, "interrupted")
+        self.assertEqual((result.processed, result.replayed), (1, 1))
         self.assertEqual(self.sdk.get_subscription("run", "projection"), 0)
 
     def test_prior_pages_survive_failure_and_callback_mutation(self):

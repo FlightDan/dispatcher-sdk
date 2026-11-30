@@ -4,11 +4,15 @@ Registry revision checks are mocked for the test lifetime. The simulated
 authority and lease do not establish actual host isolation.
 """
 import json
+from contextlib import contextmanager
 import os
 import queue
+import shutil
+import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +21,19 @@ from dispatcher_sdk.execution_kernel import CASConflictError, ExecutionCommandV2
 from dispatcher_sdk.execution_kernel.errors import StorageIsolationError
 from dispatcher_sdk.orchestrator import Orchestrator
 from tests.test_split_store_process_adoption import _adopt_in_process, _revise_in_process
+
+
+@contextmanager
+def _pause_evidence_directory():
+    directory = tempfile.mkdtemp(prefix="sdk-nested-pause-")
+    try:
+        yield directory
+    except BaseException:
+        # Preserve the original stores, including their WAL files, in place.
+        # Never copy a live database or change its rows for diagnostics.
+        raise
+    else:
+        shutil.rmtree(directory)
 
 
 def _identity(context, directory, name):
@@ -143,7 +160,7 @@ class _Controller:
 @unittest.skipUnless(os.name == "posix", "requires POSIX process containment")
 class NestedSplitPauseTests(unittest.TestCase):
     def test_active_nested_chain_pause_revision_resume(self):
-        with tempfile.TemporaryDirectory() as directory, \
+        with _pause_evidence_directory() as directory, \
              patch.object(runtime_module, "registry_revision", return_value="fixture-registry"), \
              patch.object(runtime_module, "handler_revision", return_value="fixture-handler"):
             kernel_path, orchestrator_path = (str(Path(directory) / name) for name in ("kernel.sqlite", "orchestrator.sqlite"))
@@ -154,13 +171,13 @@ class NestedSplitPauseTests(unittest.TestCase):
                 registry_revision="fixture-handler", correlation_id="legacy", causation_id=None, handler_id="new",
                 handler_contract_version=1, retry_policy=RetryPolicy(), timeout_seconds=5, payload={})
             kernel.submit(legacy)
+            sdk.create_run("legacy", command_id="create", definition={})
+            sdk.apply_operations("legacy", command_id="waiting", expected_revision=0,
+                operations=[], application_state={"wait": "pending"})
+            retained_events = sdk.read_events("legacy")
+            self.assertEqual([event["kind"] for event in retained_events],
+                             ["run.created", "application.decided"])
             with sdk._transaction() as db:
-                db.execute("INSERT INTO sdk_runs VALUES('legacy',0,'running')")
-                state = {"run_id": "legacy", "revision": 0, "state": "running", "generation": 0,
-                         "input": None, "definition": {}, "application_state": {"wait": "pending"},
-                         "tasks": {}, "waits": {}, "signals": {}}
-                sdk._save(db, state)
-                sdk._event(db, state, "legacy.waiting", {"value": "retained"})
                 identity = db.execute("SELECT store_id,incarnation FROM sdk_storage_identity").fetchone()
             manifest = {"operation_id": "adopt", "run_id": "legacy", "kernel_store_id": kernel.kernel_store_identity(),
                 "orchestrator_store_id": identity[0], "orchestrator_incarnation": identity[1], "generation": 0,
@@ -170,8 +187,8 @@ class NestedSplitPauseTests(unittest.TestCase):
                 "isolation_lease_id": "fixture-lease", "isolation_expires_at": expiry, "isolation_held": True}
             kernel.close()
             results = queue.Queue()
-            _adopt_in_process(orchestrator_path, kernel_path, manifest, False, results)
-            _revise_in_process(orchestrator_path, kernel_path, manifest, "commit", results)
+            _adopt_in_process(orchestrator_path, kernel_path, manifest, False, results, source_revision=1)
+            _revise_in_process(orchestrator_path, kernel_path, manifest, "commit", results, source_revision=1)
             controller = _Controller(orchestrator_path, kernel_path, expiry)
             runtime = None
             driver = None
@@ -253,7 +270,19 @@ class NestedSplitPauseTests(unittest.TestCase):
                 self.assertGreaterEqual(after["claims_used"], before["claims_used"])
                 Path(directory, "release").touch()
                 driver.join(15)
-                self.assertFalse(driver.is_alive(), errors)
+                if driver.is_alive():
+                    # Capture before finally joins/closes the runtime; cleanup
+                    # can otherwise erase the original wait location.
+                    frames = sys._current_frames()
+                    stacks = {
+                        thread.name: traceback.format_stack(frames[thread.ident])
+                        for thread in threading.enumerate()
+                        if thread.ident in frames
+                    }
+                    self.fail({"evidence_directory": directory,
+                        "errors": errors, "outcomes": outcomes,
+                        "thread_stacks": stacks,
+                        "diagnostic_errors": dict(runtime._diagnostic_errors)})
                 self.assertEqual(errors, [])
                 for node, identity in identities.items():
                     snapshot = runtime.kernel.get(identity["execution_id"])
@@ -264,6 +293,9 @@ class NestedSplitPauseTests(unittest.TestCase):
                                      (identity["attempt"], identity["fence"]))
                 with self.assertRaises((CASConflictError, StorageIsolationError)):
                     runtime.submit_managed(denied, run_id="legacy", generation=generation)
+                # Retire the original generation's finished lifecycle producers
+                # while its exact receiver authorization is still available.
+                runtime.close()
                 fresh = Kernel.open_sqlite(kernel_path, {"new": _new}, isolation_mode="process",
                     authority_verifier=_WorkerAuthority(expiry, next_generation, next_epoch, next_admission), worker_credential="worker",
                     lifecycle_verifier=verify_lifecycle)
@@ -279,8 +311,7 @@ class NestedSplitPauseTests(unittest.TestCase):
                     fresh_obligation = fresh.kernel.inspect_supervisor_obligations(cmd.execution_id)["obligations"][0]
                     self.assertEqual(fresh_obligation["resolution"]["result_id"], result.result.result_id)
                     self.assertEqual(fresh.kernel.get_run_control("legacy")["claims_used"], after["claims_used"] + 1)
-                    with sdk._transaction() as db:
-                        self.assertEqual(db.execute("SELECT kind FROM sdk_events WHERE run_id='legacy' ORDER BY sequence LIMIT 1").fetchone()[0], "legacy.waiting")
+                    self.assertEqual(sdk.read_events("legacy")[:len(retained_events)], retained_events)
                 finally:
                     fresh.close()
             finally:

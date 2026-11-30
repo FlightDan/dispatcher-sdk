@@ -297,6 +297,24 @@ class ParentBudgetFloorTests(unittest.TestCase):
                         self.assertIn('withheld_acceptance', evidence)
                         self.assertIsNone(second, evidence)
                     if second is None:
+                        obligations = runtime.kernel.inspect_supervisor_obligations('original')['obligations']
+                        unresolved = any(item['attempt'] == first.attempt and item['fence'] == first.fence
+                                         and item['state'] == 'unresolved' for item in obligations)
+                        evidence['retry_obligations_before_host_decision'] = obligations
+                        if not unresolved:
+                            # A refused claim can also mean the completed
+                            # driver's asynchronous lifecycle facts remain
+                            # undelivered. That is not host cleanup authority.
+                            self.assertFalse(require_host_resolution, evidence)
+                            with runtime._diagnostic_pending_lock:
+                                evidence['retry_pending_phases'] = [item[1] for item in
+                                    runtime._diagnostic_pending.values()
+                                    if item[0]['execution_id'] == 'original']
+                            runtime._retry_diagnostic_notes(time.monotonic() + 1,
+                                wait_for_writer=True, priority_execution_id='original')
+                            second = runtime.run_once(execution_id='original')
+                            self.assertIsNotNone(second, evidence)
+                    if second is None:
                         # A parent-enforced cutoff can reap the supervisor
                         # without its accepting a timeout disposition. The
                         # exact cleanup receipt alone does not authorize

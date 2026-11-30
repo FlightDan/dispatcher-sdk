@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +24,39 @@ SDK_SOURCE = ROOT / "src" / "dispatcher_sdk"
 class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
     """Prove the Kernel can be packaged and consumed without Dispatcher code."""
 
+    def assert_wheel_metadata(self, wheel: Path) -> set[str]:
+        self.assertTrue(wheel.name.startswith("dispatcher_sdk-0.8.0-"))
+        with zipfile.ZipFile(wheel) as archive:
+            self.assertIn("dispatcher_sdk/py.typed", archive.namelist())
+            packaged_python = {name for name in archive.namelist() if name.endswith(".py")}
+            metadata_name = next(name for name in archive.namelist()
+                                 if name.endswith(".dist-info/METADATA"))
+            metadata = email.message_from_bytes(archive.read(metadata_name))
+            self.assertEqual(metadata["Name"], "dispatcher-sdk")
+            self.assertEqual(metadata["Version"], "0.8.0")
+            requirements = metadata.get_all("Requires-Dist", [])
+            self.assertEqual(len(requirements), 2)
+            self.assertEqual(set(metadata.get_all("Provides-Extra")), {"agents", "opensandbox"})
+            self.assertTrue(any(re.fullmatch(
+                r'opensandbox\s*==\s*0\.1\.16\s*;\s*extra == [\"\']opensandbox[\"\']', value)
+                for value in requirements))
+            self.assertTrue(any(re.fullmatch(
+                r'PyYAML\s*(?:<7,>=6\.0\.2|>=6\.0\.2,<7)\s*;\s*extra == [\"\']agents[\"\']', value)
+                for value in requirements))
+            entry_name = next(name for name in archive.namelist()
+                              if name.endswith(".dist-info/entry_points.txt"))
+            entries = configparser.ConfigParser()
+            entries.read_string(archive.read(entry_name).decode('utf-8'))
+            self.assertEqual(entries.sections(), ['console_scripts'])
+            self.assertEqual(dict(entries['console_scripts']),
+                             {'dispatcher-agents': 'dispatcher_sdk.agents.cli:main'})
+            for document in ("LICENSE", "NOTICE"):
+                entries = [name for name in archive.namelist()
+                           if ".dist-info/" in name and name.endswith("/" + document)]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(archive.read(entries[0]), (ROOT / document).read_bytes())
+        return packaged_python
+
     def test_kernel_imports_only_standard_library_and_itself(self) -> None:
         for source in (SDK_SOURCE / "execution_kernel").glob("*.py"):
             for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
@@ -37,7 +72,8 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
 
     def _run(self, command: list[str], *, cwd: Path,
              timeout: float = 300,
-             evidence_directory: Path | None = None) -> subprocess.CompletedProcess[str]:
+             evidence_directory: Path | None = None,
+             observe_pipes: bool = False) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
         environment["PYTHONNOUSERSITE"] = "1"
@@ -56,8 +92,19 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                 "returncode": returncode, "timed_out": timed_out,
             }, indent=2), encoding="utf-8")
 
+        run = subprocess.run
+        if observe_pipes and evidence_directory is not None:
+            try:
+                from tests._subprocess_pipe_diagnostics import PrivateLiveSink, RunPipeDiagnostics
+                evidence_directory.mkdir(parents=True, exist_ok=True)
+                sink = PrivateLiveSink(directory=evidence_directory)
+                run = RunPipeDiagnostics(sink=sink).run
+            except Exception:
+                # Evidence collection must not prevent the original command.
+                run = subprocess.run
+
         try:
-            completed = subprocess.run(
+            completed = run(
                 command, cwd=cwd, env=environment, capture_output=True,
                 text=True, check=False, timeout=timeout,
             )
@@ -139,28 +186,7 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
             )
             wheels = tuple(wheelhouse.glob("*.whl"))
             self.assertEqual(len(wheels), 1)
-            self.assertTrue(wheels[0].name.startswith("dispatcher_sdk-0.7.3-"))
-            with zipfile.ZipFile(wheels[0]) as archive:
-                self.assertIn("dispatcher_sdk/py.typed", archive.namelist())
-                packaged_python = {
-                    name for name in archive.namelist() if name.endswith(".py")
-                }
-                metadata_name = next(name for name in archive.namelist()
-                                     if name.endswith(".dist-info/METADATA"))
-                metadata = email.message_from_bytes(archive.read(metadata_name))
-                self.assertEqual(metadata["Name"], "dispatcher-sdk")
-                self.assertEqual(metadata["Version"], "0.7.3")
-                requirements = metadata.get_all("Requires-Dist", [])
-                self.assertEqual(len(requirements), 1)
-                self.assertRegex(requirements[0], r'^opensandbox\s*==\s*0\.1\.16\s*;\s*extra == [\"\']opensandbox[\"\']$')
-                self.assertEqual(metadata.get_all("Provides-Extra"), ["opensandbox"])
-                self.assertFalse(any(name.endswith("entry_points.txt") for name in archive.namelist()))
-                for document in ("LICENSE", "NOTICE"):
-                    entries = [name for name in archive.namelist()
-                               if ".dist-info/" in name and name.endswith("/" + document)]
-                    self.assertEqual(len(entries), 1)
-                    self.assertEqual(archive.read(entries[0]),
-                                     (ROOT / document).read_bytes())
+            packaged_python = self.assert_wheel_metadata(wheels[0])
             expected_python = {"dispatcher_sdk/" + str(path.relative_to(SDK_SOURCE)).replace("\\", "/")
                                for path in SDK_SOURCE.rglob("*.py")}
             self.assertEqual(packaged_python, expected_python)
@@ -212,19 +238,75 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
             installed_suite = root / "installed-suite"
             shutil.copytree(ROOT / "tests", installed_suite / "tests",
                             ignore=shutil.ignore_patterns("__pycache__", "test_packaging.py",
-                                                          "test_execution_kernel_isolated_consumer.py"))
-            # The contention test exercises a checkout CLI against the installed
-            # wheel; copy only that fixture, never the SDK source tree.
-            (installed_suite / "scripts").mkdir()
-            shutil.copy2(ROOT / "scripts" / "benchmark_sqlite_contention.py",
-                         installed_suite / "scripts" / "benchmark_sqlite_contention.py")
-            shutil.copy2(ROOT / "scripts" / "release_candidate.py",
-                         installed_suite / "scripts" / "release_candidate.py")
-            self._run([str(interpreter), "-m", "unittest", "discover", "-s", "tests", "-v"],
+                                                          "test_execution_kernel_isolated_consumer.py",
+                                                          "test_isolated_consumer_diagnostics.py"))
+            # Installed tests also import verifier helpers. Preserve their
+            # script dependencies without exposing the SDK source tree.
+            shutil.copytree(ROOT / "scripts", installed_suite / "scripts",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            runner = installed_suite / "run_installed_tests.py"
+            runner.write_text(textwrap.dedent("""
+                import faulthandler
+                import os
+                import sys
+                import time
+                import traceback
+                import unittest
+
+                class RetainedResult(unittest.TextTestResult):
+                    def startTest(self, test):
+                        super().startTest(test)
+                        self.started = time.perf_counter()
+                        self.stream.writeln("Test began: " + test.id() +
+                                            " monotonic=" + str(self.started))
+                        self.stream.flush()
+                        # Keep the original test and suite deadlines intact,
+                        # but retain all Python stacks if this test stalls.
+                        faulthandler.dump_traceback_later(120, repeat=True)
+
+                    def stopTest(self, test):
+                        faulthandler.cancel_dump_traceback_later()
+                        self.stream.writeln("Test elapsed: " + test.id() +
+                                            " seconds=" + str(time.perf_counter() - self.started))
+                        self.stream.flush()
+                        super().stopTest(test)
+
+                    def report(self, test, error):
+                        self.stream.writeln("Immediate traceback: " + test.id())
+                        traceback.print_exception(*error, file=self.stream)
+                        self.stream.flush()
+
+                    def addError(self, test, error):
+                        super().addError(test, error)
+                        self.report(test, error)
+
+                    def addFailure(self, test, error):
+                        super().addFailure(test, error)
+                        self.report(test, error)
+
+                    def addSubTest(self, test, subtest, error):
+                        super().addSubTest(test, subtest, error)
+                        if error is not None:
+                            self.report(subtest, error)
+
+                if __name__ == "__main__":
+                    sys.stderr.write("Installed suite PID: " + str(os.getpid()) + "\\n")
+                    sys.stderr.flush()
+                    suite = unittest.defaultTestLoader.discover("tests")
+                    if suite.countTestCases() == 0:
+                        raise RuntimeError("installed test discovery returned no tests")
+                    result = unittest.TextTestRunner(verbosity=2, resultclass=RetainedResult).run(suite)
+                    # Preserve stacks if non-daemon threads prevent interpreter
+                    # shutdown after the unittest summary. This watchdog does
+                    # not change the original suite or outer timeout.
+                    faulthandler.dump_traceback_later(30, repeat=True)
+                    sys.exit(0 if result.wasSuccessful() else 1)
+                """), encoding="utf-8")
+            self._run([str(interpreter), "-X", "faulthandler", str(runner)],
                       # This runs the complete installed suite, including SQLite
                       # FULL durability fixtures; it needs its own suite budget.
                       cwd=installed_suite, timeout=2700,
-                      evidence_directory=evidence / "installed-suite")
+                      evidence_directory=evidence / "installed-suite", observe_pipes=True)
 
             consumer = root / "consumer.py"
             consumer.write_text(
@@ -240,7 +322,7 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                     import importlib.util
                     import dispatcher_sdk
                     from importlib.metadata import version
-                    assert version("dispatcher-sdk") == "0.7.3"
+                    assert version("dispatcher-sdk") == "0.8.0"
                     assert importlib.util.find_spec("agent_dispatcher") is None
                     assert importlib.util.find_spec("agent_dispatcher_sdk") is None
                     assert not any(name.startswith("dispatcher_sdk.")

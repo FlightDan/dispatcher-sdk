@@ -147,7 +147,6 @@ def inspect_work_availability(
         if run is None:
             raise OrchestrationError("unknown run")
         clock = connection.execute("SELECT watermark,event_sequence FROM authority.kernel_clock WHERE singleton=1").fetchone()
-        # current_time is the Kernel's documented non-mutating logical clock.
         now = max(orchestrator.kernel.current_time(), clock["watermark"])
         registration = _run_registration_source(connection)
         join = (registration + " CROSS JOIN authority.kernel_executions k "
@@ -169,13 +168,15 @@ def inspect_work_availability(
         retry = connection.execute("SELECT MIN(k.next_attempt_at)" + join + " AND k.state='queued' AND k.next_attempt_at>?", (run_id, now)).fetchone()[0]
         lease = connection.execute("SELECT MIN(k.lease_expires_at)" + join + " AND k.state IN ('leased','running') AND k.lease_expires_at>?", (run_id, now)).fetchone()[0]
         recovery = count("k.state='recovery_required'")
-        active_ids = {row[0] for row in connection.execute(
-            "SELECT s.execution_id" + registration + " WHERE s.run_id=? AND s.active=1", (run_id,))}
         effect_rows = [] if effect_scan_limit == 0 else connection.execute(
-            "SELECT execution_id,state FROM authority.kernel_effects LIMIT ?",
-            (effect_scan_limit + 1,)).fetchall()
+            "SELECT e.execution_id,e.state"
+            + registration
+            + " CROSS JOIN authority.kernel_effects e ON e.execution_id=s.execution_id"
+            + " WHERE s.run_id=? AND s.active=1 LIMIT ?",
+            (run_id, effect_scan_limit + 1),
+        ).fetchall()
         effects_complete = effect_scan_limit > 0 and len(effect_rows) <= effect_scan_limit
-        unknown = sum(row[0] in active_ids and row[1] in ('performing', 'indeterminate')
+        unknown = sum(row[1] in ('performing', 'indeterminate')
                       for row in effect_rows) if effects_complete else None
         pending_sync = count("k.state IN ('succeeded','failed','timed_out','cancelled','dead')")
         missing = connection.execute("SELECT COUNT(*)" + registration + " LEFT JOIN authority.kernel_executions k ON k.execution_id=s.execution_id WHERE s.run_id=? AND s.active=1 AND k.execution_id IS NULL", (run_id,)).fetchone()[0]

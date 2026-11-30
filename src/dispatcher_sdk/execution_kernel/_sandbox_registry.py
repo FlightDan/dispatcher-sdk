@@ -22,6 +22,35 @@ def validate_registry(connection):
     return rows[0][1]
 
 
+def _initialize_registry_tables_in_tx(connection) -> str:
+    store_id = uuid4().hex
+    connection.execute(_META)
+    connection.execute(_JOURNALS)
+    connection.execute("INSERT INTO runtime_sandbox_meta VALUES(1,?)", (store_id,))
+    return store_id
+
+
+def _read_or_initialize_registry_on_connection(connection) -> tuple[str, tuple[str, ...]]:
+    objects = dict(connection.execute("SELECT name,sql FROM sqlite_master WHERE name GLOB 'runtime_sandbox_*'"))
+    if objects:
+        store_id = validate_registry(connection)
+        paths = tuple(r[0] for r in connection.execute("SELECT path FROM runtime_sandbox_journals ORDER BY path"))
+        return store_id, paths
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        objects = dict(connection.execute("SELECT name,sql FROM sqlite_master WHERE name GLOB 'runtime_sandbox_*'"))
+        if not objects:
+            _initialize_registry_tables_in_tx(connection)
+        store_id = validate_registry(connection)
+        paths = tuple(r[0] for r in connection.execute("SELECT path FROM runtime_sandbox_journals ORDER BY path"))
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+    return store_id, paths
+
+
 def register_journals(db_path, paths, *, durability, initialize_only=False):
     if str(db_path) == ":memory:":
         return None

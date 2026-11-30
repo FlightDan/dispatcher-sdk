@@ -33,6 +33,19 @@ def main():
                 failures.append(f"{document.relative_to(root)}: missing {target}")
     if failures:
         raise SystemExit("\n".join(failures))
+    from dispatcher_sdk.agents import ApplicationSpec
+
+    defaults = ApplicationSpec({"coder": {}}).to_dict()["defaults"]
+    for name in ("docs/AGENT_CONTROL.md", "wiki/Agent-Control.md", "wiki/Agent-Control-zh-CN.md"):
+        registries = []
+        for block in re.findall(r"```json\n(.*?)\n```", (root / name).read_text(encoding="utf-8"), re.DOTALL):
+            value = json.loads(block)
+            if isinstance(value, dict) and {"runtime", "budget", "trigger"} <= value.keys():
+                registries.append(value)
+        if len(registries) != 1:
+            raise SystemExit(f"{name}: expected one complete default registry")
+        if registries[0] != defaults:
+            raise SystemExit(f"{name}: default registry differs from installed ApplicationSpec")
     environment = os.environ.copy()
     environment.pop("PYTHONPATH", None)
     environment["PYTHONNOUSERSITE"] = "1"
@@ -65,7 +78,11 @@ def main():
             (directory / "readme_snippet.py").write_text(code, encoding="utf-8")
             # Keep handlers in __main__; Windows imports this script as
             # __mp_main__, so only the original parent installs diagnostics.
-            prelude = ("if __name__ == '__main__':\n"
+            prelude = ("import sys as _entry_evidence_sys\n"
+                       f"_entry_evidence_sys.path.append({str(root)!r})\n"
+                       "from tests._readme_evidence import install_entry_diagnostics as _entry_diagnostics\n"
+                       f"_entry_diagnostics({str(directory)!r})\n\n"
+                       "if __name__ == '__main__':\n"
                        "    import sys as _evidence_sys\n"
                        f"    _evidence_sys.path.append({str(root)!r})\n"
                        "    from tests._readme_evidence import install as _install_evidence\n"

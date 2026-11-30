@@ -4,12 +4,40 @@ import threading
 import unittest
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from dispatcher_sdk.application_budget import ApplicationBudget, BudgetError
 
 
 class ApplicationBudgetTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def missing_table_observation(self, table):
+        from dispatcher_sdk import application_budget
+
+        observations = []
+
+        class MissingTableConnection(sqlite3.Connection):
+            def execute(connection, sql, *args, **kwargs):
+                result = super().execute(sql, *args, **kwargs)
+                if sql.startswith("SELECT name FROM sqlite_master WHERE type='table' AND name IN"):
+                    rows = list(result)
+                    observations.append(rows)
+                    return iter(row for row in rows if row[0] != table)
+                return result
+
+        def connect(*args, **kwargs):
+            return sqlite3.connect(*args, factory=MissingTableConnection, **kwargs)
+
+        proxy = SimpleNamespace(**{**vars(sqlite3), "connect": connect})
+        with patch.object(application_budget, "sqlite3", proxy):
+            yield
+        self.assertEqual(len(observations), 1)
+        self.assertIn((table,), observations[0])
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name=?", (table,)).fetchall(), [(table,)])
+        ApplicationBudget(self.path)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -91,10 +119,9 @@ class ApplicationBudgetTests(unittest.TestCase):
         self.assertEqual(self.ledger.inspect("run", "agent", "tokens")["reserved"], 6)
 
     def test_missing_ledger_table_fails_closed_on_reopen(self):
-        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("DROP TABLE application_reservations")
-        with self.assertRaisesRegex(BudgetError, "incomplete"):
-            ApplicationBudget(self.path)
+        with self.missing_table_observation("application_reservations"):
+            with self.assertRaisesRegex(BudgetError, "incomplete"):
+                ApplicationBudget(self.path)
 
     def test_legacy_import_replay_and_restart_preserve_usage(self):
         manifest = dict(allowance=20, deadline=30, spent=7, source="host ledger export",
@@ -116,10 +143,9 @@ class ApplicationBudgetTests(unittest.TestCase):
             restarted.import_legacy("run", "agent", "tokens", **manifest)
 
     def test_missing_import_table_fails_closed_on_reopen(self):
-        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("DROP TABLE application_budget_imports")
-        with self.assertRaisesRegex(BudgetError, "incomplete"):
-            ApplicationBudget(self.path)
+        with self.missing_table_observation("application_budget_imports"):
+            with self.assertRaisesRegex(BudgetError, "incomplete"):
+                ApplicationBudget(self.path)
 
     def test_reservation_history_limit_is_scoped_and_fails_closed(self):
         with patch("dispatcher_sdk.application_budget._MAX_RESERVATIONS", 2):
@@ -131,11 +157,14 @@ class ApplicationBudgetTests(unittest.TestCase):
                 self.ledger.reserve("run", "agent", "tokens", "third", amount=1)
             self.ledger.create("run", "other", "tokens", allowance=10, deadline=20)
             self.assertTrue(self.ledger.reserve("run", "other", "tokens", "first", amount=1)["spend_authorized"])
-            with contextlib.closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("INSERT INTO application_reservations VALUES(?,?,?,?,?,'settled',?)",
-                           ("run", "agent", "tokens", "external", 1, 1))
+            # Model a store created under a larger history limit using the
+            # public ledger API, then reopen it under the smaller limit.
+            with patch("dispatcher_sdk.application_budget._MAX_RESERVATIONS", 3):
+                self.ledger.reserve("run", "agent", "tokens", "external", amount=1)
+                self.ledger.settle("run", "agent", "tokens", "external", actual=1)
+            reopened = ApplicationBudget(self.path, clock=lambda: self.now)
             with self.assertRaisesRegex(BudgetError, "history exceeds"):
-                self.ledger.inspect("run", "agent", "tokens")
+                reopened.inspect("run", "agent", "tokens")
 
     def test_import_manifest_byte_limit(self):
         with patch("dispatcher_sdk.application_budget._MAX_IMPORT_BYTES", 80):
@@ -162,18 +191,39 @@ class ApplicationBudgetTests(unittest.TestCase):
             self.assertEqual(restarted.inspect('run', 'agent', 'tokens')['spent'], 2)
 
     def test_missing_archive_total_fails_closed(self):
+        from dispatcher_sdk import application_budget
+
         self.ledger.reserve('run', 'agent', 'tokens', 'old', amount=2)
         self.ledger.settle('run', 'agent', 'tokens', 'old', actual=1)
         self.ledger.archive_settled('run', 'agent', 'tokens')
-        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
-            db.execute('DELETE FROM application_budget_archive_totals')
-        with self.assertRaisesRegex(BudgetError, 'archived usage'):
-            self.ledger.reserve('run', 'agent', 'tokens', 'new', amount=1)
+        observed = []
+
+        class MissingTotalConnection(sqlite3.Connection):
+            def execute(connection, sql, *args, **kwargs):
+                result = super().execute(sql, *args, **kwargs)
+                if sql.startswith("SELECT CASE WHEN typeof(spent)") and "FROM application_budget_archive_totals" in sql:
+                    observed.append(result.fetchone())
+                    return SimpleNamespace(fetchone=lambda: None)
+                return result
+
+        def connect(*args, **kwargs):
+            return sqlite3.connect(*args, factory=MissingTotalConnection, **kwargs)
+
+        proxy = SimpleNamespace(**{**vars(sqlite3), "connect": connect})
+        with patch.object(application_budget, "sqlite3", proxy):
+            with self.assertRaisesRegex(BudgetError, 'archived usage'):
+                self.ledger.reserve('run', 'agent', 'tokens', 'new', amount=1)
+        self.assertEqual(observed, [('1',)])
+        self.assertEqual(self.ledger.inspect('run', 'agent', 'tokens')['spent'], 1)
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT spent FROM application_budget_archive_totals').fetchall(), [('1',)])
+            self.assertIsNone(db.execute("SELECT 1 FROM application_reservations WHERE request_id='new'").fetchone())
 
     def test_v2_migration_retains_usage(self):
         self.ledger.reserve('run', 'agent', 'tokens', 'old', amount=2)
         self.ledger.settle('run', 'agent', 'tokens', 'old', actual=1)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('DROP TABLE application_budget_groups')
             db.execute('DROP TABLE application_budget_archive')
             db.execute('DROP TABLE application_budget_archive_totals')
             db.execute('UPDATE application_budget_meta SET version=2')

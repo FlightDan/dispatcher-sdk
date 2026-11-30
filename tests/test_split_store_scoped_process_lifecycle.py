@@ -1,6 +1,8 @@
 """Split-store public lifecycle across processes with a synthetic scoped budget host."""
 import contextlib
 import json
+import shutil
+from functools import partial
 import hashlib
 import multiprocessing
 import os
@@ -83,7 +85,7 @@ def _activate_scoped_process(orchestrator_path, kernel_path, manifest, results):
         decision = dict(db.execute("SELECT * FROM sdk_revision_decisions WHERE operation_id='adopt'").fetchone())
     envelope.update(decision_id="adopt", operation_id="adopt", barrier_operation_id="adopt", run_id="legacy",
         orchestrator_store_id=operation["orchestrator_store_id"], orchestrator_incarnation=operation["orchestrator_incarnation"],
-        kernel_store_id=operation["kernel_store_id"], source_revision=0, source_generation=0, source_control_epoch=2,
+        kernel_store_id=operation["kernel_store_id"], source_revision=decision["source_revision"], source_generation=0, source_control_epoch=2,
         target_generation=1, deployment={"handler": "v2"}, revision={"v": 2},
         source_application_state=json.loads(decision["source_application_state"]),
         target_application_state=json.loads(decision["target_application_state"]), content_pages={},
@@ -188,10 +190,22 @@ def _activate_scoped_process(orchestrator_path, kernel_path, manifest, results):
     kernel.close()
 
 
+@contextmanager
+def _retained_scoped_directory():
+    directory = tempfile.mkdtemp(prefix='sdk-scoped-process-lifecycle-')
+    try:
+        yield directory
+    except BaseException:
+        print('scoped_lifecycle_failure_directory=' + directory, flush=True)
+        raise
+    else:
+        shutil.rmtree(directory)
+
+
 @unittest.skipUnless(sys.platform.startswith('linux'), 'requires fork inheritance of synthetic bookkeeping')
 class SplitStoreScopedProcessLifecycleTests(unittest.TestCase):
     def test_paused_activation_resume_and_host_scoped_budget_across_processes(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with _retained_scoped_directory() as directory:
             token_path = str(Path(directory) / 'synthetic-tokens.sqlite')
             with _synthetic_bookkeeping(token_path):
                 opath, kpath = str(Path(directory) / 'orchestrator.sqlite'), str(Path(directory) / 'kernel.sqlite')
@@ -201,13 +215,15 @@ class SplitStoreScopedProcessLifecycleTests(unittest.TestCase):
                 kernel.submit(ExecutionCommandV2(execution_id='legacy-execution', idempotency_key='legacy-key',
                     registry_revision='host-supplied', correlation_id='legacy', causation_id=None, handler_id='handler',
                     handler_contract_version=1, retry_policy=RetryPolicy(), timeout_seconds=1, payload={}))
+                # Create the unmanaged state through supported SDK operations.
+                # Historical synthetic legacy.waiting rows are not this fixture.
+                sdk.create_run('legacy', command_id='create', definition={})
+                sdk.apply_operations('legacy', command_id='waiting', expected_revision=0,
+                    operations=[], application_state={'wait': 'pending'})
+                retained_events = sdk.read_events('legacy')
+                self.assertEqual([event['kind'] for event in retained_events],
+                                 ['run.created', 'application.decided'])
                 with sdk._transaction() as db:
-                    db.execute("INSERT INTO sdk_runs VALUES('legacy',0,'running')")
-                    state = {'run_id': 'legacy', 'revision': 0, 'state': 'running', 'generation': 0,
-                             'input': None, 'definition': {}, 'application_state': {'wait': 'pending'},
-                             'tasks': {}, 'waits': {}, 'signals': {}}
-                    sdk._save(db, state)
-                    sdk._event(db, state, 'legacy.waiting', {'value': 'retained'})
                     identity = db.execute('SELECT store_id,incarnation FROM sdk_storage_identity').fetchone()
                 manifest = {'operation_id': 'adopt', 'run_id': 'legacy', 'kernel_store_id': kernel.kernel_store_identity(),
                     'orchestrator_store_id': identity[0], 'orchestrator_incarnation': identity[1], 'generation': 0,
@@ -220,8 +236,8 @@ class SplitStoreScopedProcessLifecycleTests(unittest.TestCase):
                 results = context.Queue()
                 try:
                     for target, args, expected in (
-                        (_adopt_in_process, (opath, kpath, manifest, False, results), ('paused', 'closed')),
-                        (_revise_in_process, (opath, kpath, manifest, 'commit', results), (1, '{"revision":2,"wait":"pending"}')),
+                        (partial(_adopt_in_process, source_revision=1), (opath, kpath, manifest, False, results), ('paused', 'closed')),
+                        (partial(_revise_in_process, source_revision=1), (opath, kpath, manifest, 'commit', results), (1, '{"revision":2,"wait":"pending"}')),
                         (_activate_scoped_process, (opath, kpath, manifest, results),
                          ('paused', 'active', 4, 7, deadline, {'revision': 2, 'wait': 'pending'})),
                     ):
@@ -240,8 +256,7 @@ class SplitStoreScopedProcessLifecycleTests(unittest.TestCase):
                         control = kernel.get_run_control('legacy')
                         self.assertEqual((control['claims_used'], control['max_claims'], control['deadline_at']), (4, 7, deadline))
                         sdk = Orchestrator(opath, kernel)
-                        with sdk._transaction() as db:
-                            self.assertEqual(db.execute("SELECT kind FROM sdk_events WHERE run_id='legacy' ORDER BY rowid LIMIT 1").fetchone()[0], 'legacy.waiting')
+                        self.assertEqual(sdk.read_events('legacy')[:len(retained_events)], retained_events)
                     finally:
                         kernel.close()
                 finally:

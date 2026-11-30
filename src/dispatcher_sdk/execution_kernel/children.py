@@ -9,16 +9,19 @@ service. Nothing in this module releases a live parent's memory reservation.
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import threading
 import time
 from typing import Any, Iterator, Mapping, Protocol
 import uuid
+import weakref
 
 from .._inspection import InspectionBudgetExceeded
 from .._sqlite_errors import is_sqlite_contention
@@ -59,6 +62,21 @@ def _transient_control_error(error: Exception) -> bool:
     transaction = getattr(error, "observation_transaction", None)
     if transaction is not None and transaction.outcome != "not_applied":
         return False
+    from .errors import _TransactionAdmissionDeadlineExceeded
+    if type(error) is _TransactionAdmissionDeadlineExceeded:
+        # Only the private pre-body cutoff is an untouched admission attempt.
+        # A tagged sampling obligation or cleanup failure remains uncertain.
+        context = getattr(error, 'execution_context', None)
+        return (error.__cause__ is None and not hasattr(error, 'budget_sample_token')
+                and type(context) is dict
+                and context.get('execution_assignment') == 'execution_unassigned'
+                and context.get('phase') == 'claim'
+                and not any(key in context for key in ('execution_id', 'attempt', 'fence')))
+    if (type(error) is TimeoutError
+            and str(error) == "budget receipt exhausted its original window"):
+        # Rollback/cleanup failure can rethrow this same original exception
+        # with a cause. Unknown cleanup is never ordinary admission contention.
+        return error.__cause__ is None
     if (isinstance(error, BudgetClockUnknownError)
             and str(error) == "budget_clock_sample_unresolved:sampling"):
         # Wait for a live owner's publication within the original child window.
@@ -280,6 +298,44 @@ class _RetryWindow:
             self.on_advance(self.envelope)
         return max(0., min(view.remaining_work_seconds, self.deadline - time.monotonic()))
 
+    def _poll_remaining(self, *, check_clock: bool = False) -> float:
+        from .child_factual_read import uses_independent_reader
+        if (self._pending_sample is not None
+                or not hasattr(self.kernel, "_sample_budget")
+                or self.execution_id is None
+                or "_sample_budget" in vars(self.kernel)
+                or not uses_independent_reader(self.kernel)):
+            return self.remaining()
+        with self.project():
+            proj_remaining = self.remaining()
+        try:
+            wall = self.kernel._wall_time()
+            wall_sample = replace(
+                self.envelope.checkpoint,
+                wall_at=max(self.envelope.checkpoint.wall_at, wall),
+                elapsed_at=time.monotonic(),
+            )
+            wall_view = self.envelope.view(sample=wall_sample)
+        except Exception:
+            return self.remaining()
+        wall_remaining = wall_view.remaining_work_seconds
+        if (proj_remaining <= .25
+                or wall_view.clock_status != "trusted"
+                or wall_remaining is None
+                or wall_remaining <= .25
+                or abs(wall - (self.envelope.checkpoint.wall_at + max(0.0, wall_sample.elapsed_at - self.envelope.checkpoint.elapsed_at))) >= 1.0):
+            return self.remaining()
+        if check_clock:
+            check_fn = getattr(self.kernel, "_assert_budget_clock", None)
+            control_lock = getattr(self.kernel, "_control_lock", None)
+            if check_fn is not None and control_lock is not None:
+                try:
+                    with control_lock(.1):
+                        check_fn(self.kernel._connection, self.execution_id)
+                except Exception:
+                    return self.remaining()
+        return min(proj_remaining, wall_remaining)
+
     @contextmanager
     def project(self):
         """Use the just-guarded floor while an authority operation owns its lock."""
@@ -478,6 +534,54 @@ def _wait_parent_entry(kernel: Any, lease: ExecutionLease, envelope: BudgetEnvel
 _LEGACY_SETTLEMENT = object()
 
 
+class _ChildWaitState:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.seq = 0
+        self.key_seqs: dict[tuple[str, str], int] = {}
+
+    def notify(self, key: tuple[str, str] | None = None) -> None:
+        with self.cond:
+            if key is None:
+                self.seq += 1
+            else:
+                if len(self.key_seqs) >= 16384:
+                    self.key_seqs.clear()
+                    self.seq += 1
+                else:
+                    self.key_seqs[key] = self.key_seqs.get(key, 0) + 1
+            self.cond.notify_all()
+
+    def snapshot(self, key: tuple[str, str]) -> tuple[int, int]:
+        with self.cond:
+            return (self.seq, self.key_seqs.get(key, 0))
+
+    def wait_key(self, key: tuple[str, str], snap: tuple[int, int], timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while self.seq == snap[0] and self.key_seqs.get(key, 0) == snap[1]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self.cond.wait(remaining)
+
+
+_CHILD_WAIT_LOCK = threading.Lock()
+_CHILD_WAIT_STATES: weakref.WeakValueDictionary[str, _ChildWaitState] = weakref.WeakValueDictionary()
+
+
+def _get_child_wait_state(journal: Any) -> _ChildWaitState:
+    path = getattr(journal, "path", None)
+    key = (f"mem:{id(journal)}" if path is None or str(path) == ":memory:"
+           else str(Path(path).expanduser().resolve(strict=False)))
+    with _CHILD_WAIT_LOCK:
+        state = _CHILD_WAIT_STATES.get(key)
+        if state is None:
+            state = _ChildWaitState()
+            _CHILD_WAIT_STATES[key] = state
+        return state
+
+
 class _Store:
     def __init__(self, journal: Any, settlement_binding: Any = _LEGACY_SETTLEMENT) -> None:
         self.journal = journal
@@ -486,6 +590,7 @@ class _Store:
         self._local = threading.local()
         self._floors = {}
         self._floor_lock = threading.Lock()
+        self._wait_state = _get_child_wait_state(journal)
 
     def _facts(self, *, writer=False, timeout_seconds=.1):
         kernel_path = getattr(self.journal, "kernel_path", None)
@@ -558,8 +663,9 @@ class _Store:
                         duration = min(window.remaining(), deadline - time.monotonic())
                     if duration <= 0:
                         raise SettlementBusyError("child checkpoint inspection admission budget elapsed")
-                    report = read_receipt(lambda: facts.inspect_notes(row["child_execution_id"], limit=50,
-                                                 max_bytes=256*1024, timeout_seconds=duration))
+                    report = read_receipt(lambda page_duration=duration: facts.inspect_notes(
+                        row["child_execution_id"], limit=50,
+                        max_bytes=256 * 1024, timeout_seconds=page_duration))
                     truncated = report.get("truncated") or any(note.get("truncated") for note in report["notes"])
                     if (report.get("timed_out") and not truncated and
                             report.get("unknown_reason") == "settlement_notes_inspection_timeout"):
@@ -711,6 +817,45 @@ class _Store:
                     (state, encoded_error, now, self.source_id, row["wait_id"]))
         with self._floor_lock:
             self._floors.pop(row["wait_id"], None)
+        ws = getattr(self, "_wait_state", None)
+        if ws is not None:
+            ws.notify((row["parent_execution_id"], row["request_id"]))
+
+
+_PRELOADED_AWAIT_WINDOW = threading.local()
+
+
+def _push_await_window(owner: Any, request_id: str, window: Any) -> None:
+    stack = getattr(_PRELOADED_AWAIT_WINDOW, "stack", None)
+    if stack is None:
+        stack = []
+        _PRELOADED_AWAIT_WINDOW.stack = stack
+    stack.append((owner, request_id, window))
+
+
+def _pop_await_window(owner: Any, request_id: Any) -> Any:
+    if request_id is None:
+        return None
+    stack = getattr(_PRELOADED_AWAIT_WINDOW, "stack", None)
+    if not stack:
+        return None
+    for idx in range(len(stack) - 1, -1, -1):
+        entry_owner, entry_req, win = stack[idx]
+        if entry_owner is owner and entry_req == request_id:
+            del stack[idx]
+            return win
+    return None
+
+
+def _discard_await_window(owner: Any, request_id: str, window: Any) -> None:
+    stack = getattr(_PRELOADED_AWAIT_WINDOW, "stack", None)
+    if not stack:
+        return
+    for idx in range(len(stack) - 1, -1, -1):
+        entry_owner, entry_req, win = stack[idx]
+        if entry_owner is owner and entry_req == request_id and win is window:
+            del stack[idx]
+            return
 
 
 class HandlerChildren:
@@ -720,6 +865,9 @@ class HandlerChildren:
     raises ChildExecutionError with that same dictionary in ``result``. Waiting
     consumes the parent's original work window; no parent memory is released.
     Request IDs are scoped to one parent execution and replay durable responses.
+    Concurrent calls share the same durable parent and bounded child capacity.
+    Use distinct request IDs for concurrent calls and at most one active waiter
+    per request ID; a completed request may be replayed sequentially.
     """
 
     def __init__(self, kernel: Any, command: ExecutionCommandV2,
@@ -729,6 +877,7 @@ class HandlerChildren:
         self.kernel, self.command, self.parent_lease = kernel, command, parent_lease
         self._budget_context = _budget_context
         self._completion_capture = None
+        self._child_budget_lock = threading.Lock()
         self.budget_envelope = budget_envelope
         self.service_spec = dict(service_spec)
         self.capacity = self.service_spec.get("capacity", 1)
@@ -770,6 +919,12 @@ class HandlerChildren:
                                       execution_id=self.command.execution_id) from exc
 
     def _budget(self, request_id: str, timeout_seconds: float | None) -> BudgetEnvelope:
+        # Only local checkpoint/derivation is serialized; child execution and
+        # waits continue independently within their original work windows.
+        with self._child_budget_lock:
+            return self._budget_locked(request_id, timeout_seconds)
+
+    def _budget_locked(self, request_id: str, timeout_seconds: float | None) -> BudgetEnvelope:
         # Establish the original local cutoff from persisted clock authority.
         # The retry window arms before it first samples the current wall clock.
         sample = sample_clock(wall_time=self.budget_envelope.checkpoint.wall_at)
@@ -892,6 +1047,12 @@ class HandlerChildren:
         except ChildExecutionError as exc:
             self.store.finish(row, "cancelled", error={"code": exc.code, "message": str(exc)})
             raise
+        wake = self.service_spec.get("_wake_child_service")
+        if callable(wake):
+            try:
+                wake()
+            except Exception:
+                pass
         return row
 
     def run(self, handler_id: str, payload: Any, *, request_id: str,
@@ -916,7 +1077,11 @@ class HandlerChildren:
         self._active(window)
         row = _retry(window, lambda: self._enqueue(request_id=request_id, child_id=child_id, action="run",
                             child_command=child, envelope=envelope, window=window), store=self.store)
-        return self._await(row)
+        _push_await_window(self, request_id, window)
+        try:
+            return self._await(row)
+        finally:
+            _discard_await_window(self, request_id, window)
 
     def wait_for(self, execution_id: str, *, request_id: str,
                  timeout_seconds: float | None = None, reason: str = "child_result") -> dict[str, Any]:
@@ -942,7 +1107,11 @@ class HandlerChildren:
                 reason = "child_owned_by_another_parent"
         row = _retry(window, lambda: self._enqueue(request_id=request_id, child_id=execution_id, action=action,
                             child_command=None, envelope=envelope, reason=reason, window=window), store=self.store)
-        return self._await(row)
+        _push_await_window(self, request_id, window)
+        try:
+            return self._await(row)
+        finally:
+            _discard_await_window(self, request_id, window)
 
     def _result(self, value: dict[str, Any]) -> dict[str, Any]:
         if value.get("status") != "succeeded":
@@ -953,8 +1122,14 @@ class HandlerChildren:
 
     def _await(self, row: Mapping[str, Any]) -> dict[str, Any]:
         _inspect_parent_revocation(self.kernel, self.parent_lease)
-        window = _RetryWindow(BudgetEnvelope.from_dict(json.loads(row["budget_json"])), self.kernel,
-                              execution_id=row["parent_execution_id"])
+        _window = _pop_await_window(self, row.get("request_id"))
+        if (_window is not None and _window.kernel is self.kernel
+                and row["parent_execution_id"] == _window.execution_id
+                and row["budget_json"] == _encode(_window.envelope.to_dict())):
+            window = _window
+        else:
+            window = _RetryWindow(BudgetEnvelope.from_dict(json.loads(row["budget_json"])), self.kernel,
+                                  execution_id=row["parent_execution_id"])
         attached = False
         try:
             self.store.attach(row, window)
@@ -1148,6 +1323,8 @@ class HandlerChildren:
             return None
 
     def _await_window(self, row: Mapping[str, Any], window: _RetryWindow) -> dict[str, Any]:
+        delay = .05
+        prior = None
         while True:
             # A captured floor owned by this window must be published before
             # the read-only authority check can pass its sampling guard.
@@ -1155,6 +1332,12 @@ class HandlerChildren:
             if window._pending_sample is not None:
                 window._resume_sample()
             self._active(window, delivery=True)
+            wait_state = getattr(self.store, "_wait_state", None)
+            wait_key = (row.get("parent_execution_id", self.command.execution_id), row["request_id"])
+            if wait_state is not None:
+                wait_snap = wait_state.snapshot(wait_key)
+            else:
+                wait_snap = (0, 0)
             current = _retry(window, lambda: self.store.request(self.command.execution_id, row["request_id"]), store=self.store)
             if current is None:
                 raise ChildExecutionError("child_registration_missing", "durable child registration disappeared")
@@ -1179,13 +1362,23 @@ class HandlerChildren:
             window._child_pending_diagnostic = (
                 {"code": "parent_revocation_unknown", "message": "parent revocation state is unknown"}
                 if type(cause) is dict and cause.get("code") == "parent_revocation_unknown" else None)
-            remaining = window.remaining()
+            # Idle waiters must not continuously compete with child claim and
+            # completion writers. Each observation still checks authority and
+            # samples the budget; backoff changes only the sleep between them.
+            signature = (current["state"], current["response_json"], current["error_json"])
+            delay = min(.5, delay * 2) if signature == prior else .05
+            prior = signature
+            remaining = window._poll_remaining() if hasattr(window, "_poll_remaining") else window.remaining()
             if remaining is None:
                 raise BudgetClockUnknownError("child clock continuity cannot be established")
             if remaining <= 0:
                 raise ChildExecutionError("child_wait_timeout", "child wait exhausted its inherited work window",
                                           execution_id=current["child_execution_id"])
-            time.sleep(min(.05, remaining))
+            wait_for = min(delay, remaining)
+            if wait_state is None:
+                time.sleep(wait_for)
+            elif wait_for > 0:
+                wait_state.wait_key(wait_key, wait_snap, wait_for)
 
 
 class ChildService:
@@ -1216,40 +1409,174 @@ class ChildService:
         self._lock = threading.Lock()
         self._pool: ThreadPoolExecutor | None = None
         self._revocation_pool: ThreadPoolExecutor | None = None
+        self._shutdown_owners: dict[ThreadPoolExecutor, dict[str, Any]] = {}
+        self._cleanup_thread: threading.Thread | None = None
+        self._cleanup_entered = threading.Event()
+        self._cleanup_start_returned = False
+        self._cleanup_request = threading.Event()
+        self._cleanup_done = threading.Event()
+        self._uncertain_submissions: set[object] = set()
         self._thread: threading.Thread | None = None
+        self._startup_state = "new"
+        self._thread_entered = threading.Event()
+        self._thread_start_returned = False
         self._futures: dict[str, tuple[Future[Any], dict[str, Any]]] = {}
         self._revocation_futures: dict[str, Future[Any]] = {}
         self._last_error: str | None = None
         self._last_renewal = 0.0
+        self._last_tick_idle = False
+        self._last_empty_obs_stamp: tuple[tuple[int, int] | None, tuple[int, int] | None] | None = None
+        self._last_empty_tick_mono = 0.0
 
     def start(self) -> ChildService:
         with self._lock:
-            if self._thread is not None:
-                return self
             if self._stop.is_set():
                 raise RuntimeError("child service has been closed")
-            self._pool = ThreadPoolExecutor(max_workers=self.capacity, thread_name_prefix="sdk-child")
-            self._revocation_pool = ThreadPoolExecutor(max_workers=self.capacity, thread_name_prefix="sdk-child-revoke")
-            self._thread = threading.Thread(target=self._coordinate, name="sdk-child-coordinator", daemon=True)
-            self._thread.start()
+            if self._startup_state == "running":
+                return self
+            if self._startup_state != "new":
+                raise RuntimeError("child service startup outcome is unknown")
+            self._startup_state = "starting"
+            try:
+                self._cleanup_thread = threading.Thread(target=self._cleanup_loop,
+                    name="sdk-child-pool-close", daemon=True)
+                self._cleanup_thread.start()
+                self._cleanup_start_returned = True
+                if self._stop.is_set():
+                    raise RuntimeError("child service is closing")
+                self._pool = ThreadPoolExecutor(max_workers=self.capacity, thread_name_prefix="sdk-child")
+                self._revocation_pool = ThreadPoolExecutor(max_workers=self.capacity, thread_name_prefix="sdk-child-revoke")
+                self._thread = threading.Thread(target=self._coordinate_entry, name="sdk-child-coordinator", daemon=True)
+                self._thread.start()
+                self._thread_start_returned = True
+                self._startup_state = "running"
+            except BaseException:
+                self._startup_state = "unknown"
+                raise
         return self
+
+    def _coordinate_entry(self) -> None:
+        self._thread_entered.set()
+        self._coordinate()
+
+    def _cleanup_loop(self) -> None:
+        self._cleanup_entered.set()
+        while True:
+            self._cleanup_request.wait()
+            self._cleanup_request.clear()
+            with self._lock:
+                pools = tuple(pool for pool in (self._pool, self._revocation_pool) if pool is not None)
+            for pool in pools:
+                with self._lock:
+                    owner = self._shutdown_owners.setdefault(pool, {"attempted": False, "success": False,
+                                                                    "error": None, "finished": threading.Event()})
+                    attempted = owner["attempted"]
+                    if not attempted:
+                        # A cancellation callback may run arbitrary code before
+                        # shutdown raises. Never repeat an uncertain attempt.
+                        owner["attempted"] = True
+                if attempted:
+                    continue
+                try:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                except BaseException as error:
+                    with self._lock:
+                        owner["error"] = error
+                else:
+                    with self._lock:
+                        owner["success"] = True
+                        owner["error"] = None
+                finally:
+                    owner["finished"].set()
+            with self._lock:
+                complete = all(self._shutdown_confirmed(pool) for pool in pools)
+            if complete:
+                self._cleanup_done.set()
+            # Failed attempts remain retained and unknown; another request
+            # cannot safely repeat them, so this owner has no more work.
+            return
+
+    def _obs_stat_key(self) -> tuple[tuple[int, int] | None, tuple[int, int] | None] | None:
+        obs_path = getattr(getattr(self.store, "journal", None), "path", None)
+        if obs_path is None or str(obs_path) == ":memory:":
+            return None
+        base = str(obs_path)
+        entries: list[tuple[int, int] | None] = []
+        for target in (base, base + "-wal"):
+            try:
+                st = os.stat(target)
+                entries.append((st.st_mtime_ns, st.st_size))
+            except FileNotFoundError:
+                entries.append(None)
+            except OSError:
+                return None
+        return (entries[0], entries[1])
 
     def wake(self) -> None:
         self._wake.set()
 
     def _coordinate(self) -> None:
+        woken = True
         while not self._stop.is_set():
-            try:
-                self.tick()
-            except Exception as exc:
-                self._last_error = f"{type(exc).__name__}: {exc}"
-            self._wake.wait(self.poll_interval)
-            self._wake.clear()
+            skip_tick = False
+            if (
+                not woken
+                and self.poll_interval == .05
+                and self._last_tick_idle
+                and self._last_empty_obs_stamp is not None
+                and (time.monotonic() - self._last_empty_tick_mono) < 1.0
+            ):
+                cur_stamp = self._obs_stat_key()
+                if cur_stamp is not None and cur_stamp == self._last_empty_obs_stamp:
+                    skip_tick = True
+            if not skip_tick:
+                try:
+                    self.tick()
+                except Exception as exc:
+                    self._last_tick_idle = False
+                    self._last_empty_obs_stamp = None
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+            wait_seconds = (
+                .25
+                if self.poll_interval == .05
+                and self._last_tick_idle
+                and getattr(self.runtime, "_active_runs", 1) == 0
+                else self.poll_interval
+            )
+            if self._wake.is_set():
+                self._wake.clear()
+                woken = True
+            else:
+                woken = self._wake.wait(wait_seconds)
+                self._wake.clear()
 
     def tick(self) -> None:
+        with self._lock:
+            fast_idle_eligible = (
+                not self._futures
+                and not self._revocation_futures
+                and not self._uncertain_submissions
+                and self._pool is not None
+                and not self._stop.is_set()
+            )
+        if fast_idle_eligible:
+            obs_stamp = self._obs_stat_key()
+            with self.store.read() as connection:
+                has_open = connection.execute(
+                    "SELECT 1 FROM sdk_child_requests WHERE source_id=? "
+                    "AND state IN ('pending','running') LIMIT 1",
+                    (self.store.source_id,),
+                ).fetchone()
+            if has_open is None:
+                self._last_empty_obs_stamp = obs_stamp
+                self._last_empty_tick_mono = time.monotonic()
+                self._last_tick_idle = True
+                return
+        self._last_empty_obs_stamp = None
+        self._last_tick_idle = False
         self._observe_waits()
         with self._lock:
-            if self._pool is None or self._stop.is_set():
+            if self._pool is None or self._stop.is_set() or self._uncertain_submissions:
                 return
             for key, future in tuple(self._revocation_futures.items()):
                 if future.done():
@@ -1265,8 +1592,11 @@ class ChildService:
                 for key, (future, row) in self._futures.items():
                     if (not future.done() and key not in self._revocation_futures
                             and len(self._revocation_futures) < self.capacity):
-                        self._revocation_futures[key] = self._revocation_pool.submit(
-                            self._cancel_if_parent_revoked, row)
+                        token = object()
+                        self._uncertain_submissions.add(token)
+                        future = self._revocation_pool.submit(self._cancel_if_parent_revoked, row)
+                        self._revocation_futures[key] = future
+                        self._uncertain_submissions.remove(token)
             for key, (future, _) in tuple(self._futures.items()):
                 if future.done():
                     try:
@@ -1275,7 +1605,7 @@ class ChildService:
                         self._last_error = f"{type(exc).__name__}: {exc}"
                     del self._futures[key]
             free = self.capacity - len(self._futures)
-            renewal_due = (bool(self._futures) and time.monotonic() - self._last_renewal >= .5)
+            renewal_due = (bool(self._futures) and time.monotonic() - self._last_renewal >= .75)
             if free <= 0 and not renewal_due:
                 return
             # This is only a scheduling hint for the observation journal's
@@ -1290,7 +1620,8 @@ class ChildService:
             if candidate is None and not renewal_due:
                 return
             with self.store.transaction() as (connection, now):
-                if time.monotonic() - self._last_renewal >= .5:
+                renewed = False
+                if self._futures and time.monotonic() - self._last_renewal >= .75:
                     for future, active_row in self._futures.values():
                         if not future.done():
                             connection.execute(
@@ -1299,6 +1630,7 @@ class ChildService:
                                 (now + 2, self.store.source_id, self.owner,
                                  active_row["parent_execution_id"], active_row["request_id"]))
                     self._last_renewal = time.monotonic()
+                    renewed = True
                 rows = connection.execute(
                     "SELECT * FROM sdk_child_requests WHERE source_id=? AND state IN ('pending','running') "
                     "AND action IN ('run','adopt') "
@@ -1309,12 +1641,17 @@ class ChildService:
                         "UPDATE sdk_child_requests SET service_owner=?,owner_expires_at=?,updated_at=? "
                         "WHERE source_id=? AND parent_execution_id=? AND request_id=?",
                         (self.owner, now + 2, now, self.store.source_id, row["parent_execution_id"], row["request_id"]))
+                if rows and not renewed and not self._futures:
+                    self._last_renewal = time.monotonic()
             if self._stop.is_set():
                 return
             for row in rows:
                 record = dict(row)
+                token = object()
+                self._uncertain_submissions.add(token)
                 future = self._pool.submit(self._execute, record)
                 self._futures[record["wait_id"]] = (future, record)
+                self._uncertain_submissions.remove(token)
 
     def _cancel_if_parent_revoked(self, row: dict[str, Any]) -> None:
         lease = ExecutionLease.from_dict(json.loads(row["parent_lease_json"]))
@@ -1522,9 +1859,28 @@ class ChildService:
                         "AND parent_execution_id=? AND request_id=? AND state='pending'",
                         (now, self.store.source_id, row["parent_execution_id"], row["request_id"]))
             publish(mark_running)
+            ws = getattr(self.store, "_wait_state", None)
+            if ws is not None:
+                ws.notify((row["parent_execution_id"], row["request_id"]))
+            from .child_factual_read import uses_independent_reader
+            from .sqlite import SQLiteKernel
+            readonly_parent_verify = (
+                uses_independent_reader(self.runtime.kernel)
+                and not lease.execution_id.startswith("managed:")
+                and "verify" not in vars(self.runtime.kernel)
+                and "_verify_active_lease_readonly" not in vars(self.runtime.kernel)
+                and hasattr(SQLiteKernel, "_verify_active_lease_readonly")
+                and getattr(type(self.runtime.kernel), "verify", None) is SQLiteKernel.verify
+            )
             while not self._stop.is_set():
-                control(lambda: self.runtime.kernel.verify(lease))
-                window.remaining()
+                if readonly_parent_verify:
+                    control(lambda: self.runtime.kernel._verify_active_lease_readonly(lease))
+                else:
+                    control(lambda: self.runtime.kernel.verify(lease))
+                if hasattr(window, "_poll_remaining"):
+                    window._poll_remaining(check_clock=True)
+                else:
+                    window.remaining()
                 view = window.envelope.view(sample=window.envelope.checkpoint)
                 if view.clock_status != "trusted":
                     raise BudgetClockUnknownError(view.unknown_reason)
@@ -1608,10 +1964,13 @@ class ChildService:
                               if isinstance(error, ChildExecutionError) and error.code == "parent_revocation_unknown" else None),
                     "cleanup_error": f"{type(cleanup_error).__name__}: {cleanup_error}"[:2048]}),
                  now, self.store.source_id, row["parent_execution_id"], row["request_id"]))
+        ws = getattr(self.store, "_wait_state", None)
+        if ws is not None:
+            ws.notify((row["parent_execution_id"], row["request_id"]))
 
     def health(self) -> dict[str, Any]:
         with self._lock:
-            return {"state": "stopped" if self._stop.is_set() else "running" if self._thread else "not_started",
+            return {"state": "stopped" if self._stop.is_set() else "running" if self._startup_state == "running" else "unknown" if self._startup_state != "new" else "not_started",
                 "capacity": self.capacity, "max_depth": self.max_depth,
                 "active_workers": sum(not future.done() for future, _ in self._futures.values()),
                 "last_error": self._last_error,
@@ -1624,17 +1983,44 @@ class ChildService:
         if not self._lock.acquire(blocking=False):
             return True
         try:
-            return (any(not future.done() for future, _ in self._futures.values()) or
-                    any(not future.done() for future in self._revocation_futures.values()))
+            return ((self._thread is not None and self._thread.is_alive()) or
+                    (self._cleanup_thread is not None and
+                     (not self._cleanup_done.is_set() or self._cleanup_thread.is_alive())) or
+                    self._startup_state in ("starting", "unknown") or
+                    bool(self._uncertain_submissions) or
+                    any(not future.done() for future, _ in self._futures.values()) or
+                    any(not future.done() for future in self._revocation_futures.values()) or
+                    any(not self._shutdown_confirmed(pool) for pool in (self._pool, self._revocation_pool)
+                        if pool is not None))
         finally:
             self._lock.release()
+
+    def _shutdown_confirmed(self, pool: ThreadPoolExecutor) -> bool:
+        owner = self._shutdown_owners.get(pool)
+        return owner is not None and owner["success"]
 
     def close(self, *, timeout_seconds: float = 5.0) -> dict[str, Any]:
         deadline = time.monotonic() + _positive(timeout_seconds, "timeout_seconds")
         self._stop.set()
         self._wake.set()
-        thread = self._thread
-        if thread is not None:
+        ws = getattr(self.store, "_wait_state", None)
+        if ws is not None:
+            ws.notify()
+        self._cleanup_request.set()
+        inspected = self._lock.acquire(timeout=max(0, deadline - time.monotonic()))
+        if not inspected:
+            thread = self._thread
+            return {"state": "stopped", "capacity": self.capacity, "max_depth": self.max_depth,
+                "active_workers": None, "last_error": self._last_error, "actions": None,
+                "unfinished_workers": None, "dispatcher_alive": thread is not None and thread.is_alive(),
+                "inspection_pending": True, "startup_pending": True, "cleanup_pending": True}
+        try:
+            thread = self._thread
+            can_join = self._thread_start_returned or self._thread_entered.is_set()
+            startup_pending = self._startup_state in ("starting", "unknown")
+        finally:
+            self._lock.release()
+        if thread is not None and can_join and thread is not threading.current_thread():
             thread.join(max(0, deadline - time.monotonic()))
         inspected = self._lock.acquire(timeout=max(0, deadline - time.monotonic()))
         futures = ()
@@ -1651,22 +2037,30 @@ class ChildService:
                 revocations = tuple(self._revocation_futures.values())
             finally:
                 self._lock.release()
-        if futures or revocations:
-            wait((*futures, *revocations), timeout=max(0, deadline - time.monotonic()))
         # A coordinator may still hold the scheduling lock inside SQLite.
         # Its stop flag prevents new submissions after that operation returns;
         # a later close can finish pool shutdown after ownership is inspectable.
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
-        if revocation_pool is not None:
-            revocation_pool.shutdown(wait=False, cancel_futures=True)
+        helper = self._cleanup_thread
+        if helper is not None and (self._cleanup_start_returned or self._cleanup_entered.is_set()) and helper is not threading.current_thread():
+            helper.join(max(0, deadline - time.monotonic()))
         unfinished = (sum(not future.done() for future in (*futures, *revocations))
                       if inspected else None)
         actions = [row["action"] for future, row in workers if not future.done()] if inspected else None
+        if (startup_pending and inspected and thread is not None and can_join and not thread.is_alive()
+                and not unfinished):
+            if self._lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                try:
+                    if not self._uncertain_submissions and all(owned_pool is None or self._shutdown_confirmed(owned_pool)
+                           for owned_pool in (pool, revocation_pool)):
+                        self._startup_state = "stopped"
+                        startup_pending = False
+                finally:
+                    self._lock.release()
         return {"state": "stopped", "capacity": self.capacity, "max_depth": self.max_depth,
             "active_workers": unfinished, "last_error": self._last_error, "actions": actions,
             "unfinished_workers": unfinished, "dispatcher_alive": thread is not None and thread.is_alive(),
-            "inspection_pending": not inspected}
+            "inspection_pending": not inspected, "startup_pending": startup_pending,
+            "cleanup_pending": self._close_pending()}
 
     def __enter__(self) -> ChildService:
         return self.start()

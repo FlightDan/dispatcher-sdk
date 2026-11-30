@@ -18,6 +18,7 @@ from typing import Any
 
 from .._inspection import InspectionBudget, InspectionBudgetExceeded
 from ..content import ContentReadBudget, decode_value
+from .claim_limit import claim_control_value
 from .contracts import OrchestrationError, identifier
 from .notifications import NotificationsMixin
 from .results import ResultsMixin
@@ -479,12 +480,13 @@ def _managed_summary(
     row = _rows(
         connection,
         budget,
-        "SELECT control_state,control_epoch,generation,max_claims,deadline_at "
+        "SELECT run_id,control_state,control_epoch,generation,max_claims,deadline_at "
         f"FROM sdk_managed_runs INDEXED BY {managed_index} WHERE run_id=? LIMIT 1",
         (run_id,),
     )
     if not row:
         return {"status": "not_managed"}, True
+    control = claim_control_value(connection, row[0])
 
     budget_index = _index_for_columns(
         connection, "sdk_managed_budget_entries", ("run_id", "entry_id"))
@@ -531,14 +533,14 @@ def _managed_summary(
     cleanup = cleanup[:scan_limit]
     return {
         "status": "observed",
-        "control_state": row[0]["control_state"],
-        "control_epoch": row[0]["control_epoch"],
-        "generation": row[0]["generation"],
-        "max_claims": row[0]["max_claims"],
+        "control_state": control["control_state"],
+        "control_epoch": control["control_epoch"],
+        "generation": control["generation"],
+        "max_claims": control["max_claims"],
         "claims_used": None,
         "remaining_claims": None,
         "claims_source": "kernel_unavailable",
-        "deadline_at": row[0]["deadline_at"],
+        "deadline_at": control["deadline_at"],
         "budget_entry_count": None if has_more else len(entries),
         "budget_entry_count_lower_bound": len(entries),
         "budget_counts_by_kind": entry_counts,

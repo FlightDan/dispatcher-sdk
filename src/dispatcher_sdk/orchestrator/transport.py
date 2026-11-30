@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from ..execution_kernel import (CASConflictError, EffectRecoveryRequiredError,
                                 ExecutionCommandV2, ExecutionNotFoundError,
-                                ExecutionSnapshot, StaleFenceError)
+                                ExecutionSnapshot, SQLiteKernel, StaleFenceError)
 from .contracts import OrchestrationError, TERMINAL, canonical, integer
+
+
+_BASE_KERNEL_GET = SQLiteKernel.get
+_SYNC_OBSERVATIONS = ContextVar('orchestrator_sync_observations', default=None)
+_SYNC_REUSE = ContextVar('orchestrator_sync_reuse', default=None)
 
 
 class TransportMixin:
@@ -78,16 +85,13 @@ class TransportMixin:
         integer(limit, "limit")
         if limit < 1:
             raise OrchestrationError("limit must be positive")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             rows = connection.execute(
                 "SELECT p.sequence,p.generation,p.kernel_store_id,o.payload FROM sdk_dispatch_permits p "
                 "JOIN sdk_outbox o ON o.sequence=p.sequence "
                 "WHERE p.run_id=? AND p.state!='accepted' ORDER BY p.sequence LIMIT ?",
                 (run_id, limit),
             ).fetchall()
-        finally:
-            connection.close()
         accepted = 0
         for row in rows:
             intent = json.loads(row["payload"])
@@ -155,16 +159,13 @@ class TransportMixin:
         if pending_only:
             predicates.append("o.delivered=0")
         where = " WHERE " + " AND ".join(predicates) if predicates else ""
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             rows = connection.execute(
                 "SELECT o.*,m.run_id IS NOT NULL AS managed FROM sdk_outbox o "
                 "LEFT JOIN sdk_managed_runs m ON m.run_id=o.run_id"
                 + where + " ORDER BY o.sequence LIMIT ?",
                 (*parameters, limit),
             ).fetchall()
-        finally:
-            connection.close()
         records = []
         for row in rows:
             intent = json.loads(row["payload"])
@@ -202,7 +203,7 @@ class TransportMixin:
             if changed:
                 state = self._load(connection, row["run_id"])
                 state["revision"] += 1
-                self._save(connection, state, changes=set())
+                self._save(connection, state, changes=set(), _skip_unchanged_roots=True)
                 self._event(connection, state, "delivery.failed", {
                     "message_id": row["sequence"],
                     "intent": (self._managed_delivery_intent(json.loads(row["payload"]))
@@ -213,16 +214,13 @@ class TransportMixin:
         command = ExecutionCommandV2.from_dict(intent["command"])
         if command.execution_id != intent["execution_id"]:
             raise OrchestrationError("delivery command identity mismatch")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             if max_bytes is None:
                 row = connection.execute("SELECT command FROM sdk_executions WHERE execution_id=?",
                                          (command.execution_id,)).fetchone()
             else:
                 row = connection.execute("SELECT CASE WHEN length(CAST(command AS BLOB))<=? THEN command END AS command FROM sdk_executions WHERE execution_id=?",
                                          (max_bytes, command.execution_id)).fetchone()
-        finally:
-            connection.close()
         if row is None or row["command"] != canonical(command.to_dict()):
             raise OrchestrationError("delivery differs from accepted command")
         return command
@@ -245,15 +243,18 @@ class TransportMixin:
         integer(limit, "limit")
         if limit < 1:
             raise OrchestrationError("limit must be positive")
-        connection = self._connect()
-        try:
-            blocked_runs = {row[0] for row in connection.execute(
-                "SELECT run_id FROM sdk_recoveries WHERE status IN ('preparing','prepared','committed')"
-            )}
-            pending = connection.execute(
+        from .store import StoreMixin
+
+        def load_pending(connection):
+            pending_rows = connection.execute(
                 "SELECT sequence,run_id,payload FROM sdk_outbox WHERE delivered=0 "
                 "ORDER BY attempts,sequence").fetchall()
-            managed_controls = {
+            if not pending_rows:
+                return pending_rows, set(), {}
+            blocked = {row[0] for row in connection.execute(
+                "SELECT run_id FROM sdk_recoveries WHERE status IN ('preparing','prepared','committed')"
+            )}
+            controls = {
                 row["run_id"]: (
                     row["control_state"] if row["drain_execution_ids"] is not None else "unknown",
                     frozenset(json.loads(row["drain_execution_ids"]))
@@ -266,8 +267,21 @@ class TransportMixin:
                     "WHERE m.run_id IN (SELECT run_id FROM sdk_outbox WHERE delivered=0)"
                 )
             }
-        finally:
-            connection.close()
+            return pending_rows, blocked, controls
+
+        if (getattr(self, "_pool", None) is not None
+                and "_connect" not in getattr(self, "__dict__", {})
+                and getattr(type(self), "_connect", None) is StoreMixin._connect):
+            with self._readonly() as connection:
+                pending, blocked_runs, managed_controls = load_pending(connection)
+        else:
+            connection = self._connect()
+            try:
+                pending, blocked_runs, managed_controls = load_pending(connection)
+            finally:
+                connection.close()
+        if not pending:
+            return 0
         messages = [(row, json.loads(row["payload"])) for row in pending
                     if row["run_id"] not in blocked_runs]
         cancellations = {intent["execution_id"] for _, intent in messages
@@ -349,16 +363,36 @@ class TransportMixin:
             # This is deliberately outside the operational-error handler: a
             # crash after Kernel acceptance must leave the receipt uncommitted.
             self._failpoint("after_kernel_delivery")
-            try:
-                self.sync_execution(execution_id)
-            except Exception as error:
-                self._delivery_failed(row, error)
-                continue
-            with self._transaction() as connection:
-                completed = connection.execute(
-                    "UPDATE sdk_outbox SET delivered=1,attempts=attempts+1,last_error=NULL,last_attempt_at=? "
-                    "WHERE sequence=? AND delivered=0", (self.clock(), row["sequence"])).rowcount
-            count += completed
+            can_coalesce_outbox_ack = (
+                not getattr(self, "failpoints", None)
+                and "_failpoint" not in getattr(self, "__dict__", {})
+                and getattr(type(self), "_failpoint", None) is StoreMixin._failpoint
+                and "sync_execution" not in getattr(self, "__dict__", {})
+                and type(self).sync_execution is TransportMixin.sync_execution
+            )
+            if can_coalesce_outbox_ack:
+                try:
+                    snapshot, completed = TransportMixin._sync_execution_projection(
+                        self, execution_id, _ack_outbox_sequence=row["sequence"]
+                    )
+                except Exception as error:
+                    self._delivery_failed(row, error)
+                    continue
+                collector = _SYNC_OBSERVATIONS.get()
+                if collector is not None and collector[0] is self:
+                    collector[1].append(snapshot)
+                count += completed
+            else:
+                try:
+                    self.sync_execution(execution_id)
+                except Exception as error:
+                    self._delivery_failed(row, error)
+                    continue
+                with self._transaction() as connection:
+                    completed = connection.execute(
+                        "UPDATE sdk_outbox SET delivered=1,attempts=attempts+1,last_error=NULL,last_attempt_at=? "
+                        "WHERE sequence=? AND delivered=0", (self.clock(), row["sequence"])).rowcount
+                count += completed
         return count
 
     def _cancel_execution(self, execution_id, reason, command, *, managed_run_id=None, generation=0):
@@ -391,46 +425,89 @@ class TransportMixin:
 
     def sync_execution(self, execution_id: str) -> ExecutionSnapshot:
         """Persist only facts read from the bound Kernel, never caller-supplied results."""
+        snapshot = TransportMixin._sync_execution_projection(self, execution_id)
+        collector = _SYNC_OBSERVATIONS.get()
+        if collector is not None and collector[0] is self:
+            collector[1].append(snapshot)
+        return snapshot
+
+    def _sync_execution_projection(self, execution_id, *, _ack_outbox_sequence=None):
         snapshot = self.kernel.get(execution_id)
         if type(snapshot) is not ExecutionSnapshot or snapshot.execution_id != execution_id:
             raise OrchestrationError("Kernel returned a different execution")
-        with self._transaction() as connection:
+
+        sync_cache = getattr(self, "_sync_verified_cache", None)
+        if sync_cache is None:
+            sync_cache = {}
+            self._sync_verified_cache = sync_cache
+
+        def projection(connection):
             row = connection.execute(
                 "SELECT run_id,task_id,attempt,command FROM sdk_executions WHERE execution_id=?",
                 (execution_id,)).fetchone()
             if row is None:
                 raise OrchestrationError("execution was not registered through this SDK")
-            if canonical(snapshot.command.to_dict()) != row["command"]:
-                raise OrchestrationError("Kernel execution command does not match the accepted command")
             item_key = canonical([row["task_id"], row["attempt"]])
             stored = connection.execute(
                 "SELECT value FROM sdk_run_items WHERE run_id=? AND section='attempt' AND item_key=?",
                 (row["run_id"], item_key)).fetchone()
             if stored is None:
                 raise OrchestrationError("registered attempt projection is missing")
+            cached = sync_cache.get(execution_id)
+            if cached is not None and cached[0] == row["command"] and cached[1] == stored[0] and cached[2] == snapshot:
+                return row, item_key, None, True
+            if canonical(snapshot.command.to_dict()) != row["command"]:
+                raise OrchestrationError("Kernel execution command does not match the accepted command")
             current = json.loads(stored[0])
             if not current["dispatched"]:
                 raise OrchestrationError("execution was not explicitly dispatched")
             if snapshot.revision < current["kernel_revision"]:
                 # A concurrent synchronizer has already persisted a newer authoritative fact.
-                return snapshot
+                return row, item_key, current, True
             if snapshot.revision == current["kernel_revision"]:
                 if canonical(current["kernel_snapshot"]) != canonical(snapshot.to_dict()):
                     raise OrchestrationError("Kernel changed an immutable execution revision")
-                return snapshot
+                if len(sync_cache) >= 512:
+                    sync_cache.clear()
+                sync_cache[execution_id] = (row["command"], stored[0], snapshot)
+                return row, item_key, current, True
             if current["kernel_revision"] and current["state"] in TERMINAL:
                 raise OrchestrationError("terminal execution history cannot be rewritten")
-            current.update(state=snapshot.state, kernel_revision=snapshot.revision,
-                           result=snapshot.result.to_dict() if snapshot.result else None,
-                           kernel_snapshot=snapshot.to_dict())
-            state = self._load(connection, row["run_id"])
-            state["tasks"][row["task_id"]]["attempts"][row["attempt"]] = current
-            state["revision"] += 1
-            self._save(connection, state, changes={("attempt", item_key)})
-            self._event(connection, state, "execution.observed", {
-                "task_id": row["task_id"], "attempt": row["attempt"],
-                "execution_id": execution_id, "snapshot": snapshot.to_dict(),
-                "generation": int(current.get("generation", 0))})
+            return row, item_key, current, False
+
+        # Polling an unchanged fact must not compete with actual writes.
+        # Keep identity and immutable-revision checks in one read snapshot;
+        # recheck everything after writer admission when ingestion is needed.
+        if _ack_outbox_sequence is None:
+            deadline = self._caller_deadline()
+            with self._readonly() as connection:
+                _, _, _, unchanged = projection(connection)
+                if unchanged:
+                    self._failpoint("before_commit")
+                    self._check_caller_deadline(deadline)
+                    return snapshot
+        with self._transaction() as connection:
+            row, item_key, current, unchanged = projection(connection)
+            if not unchanged:
+                sync_cache.pop(execution_id, None)
+                current.update(state=snapshot.state, kernel_revision=snapshot.revision,
+                               result=snapshot.result.to_dict() if snapshot.result else None,
+                               kernel_snapshot=snapshot.to_dict())
+                state = self._load(connection, row["run_id"])
+                state["tasks"][row["task_id"]]["attempts"][row["attempt"]] = current
+                state["revision"] += 1
+                self._save(connection, state, changes={("attempt", item_key)}, _skip_unchanged_roots=True)
+                self._event(connection, state, "execution.observed", {
+                    "task_id": row["task_id"], "attempt": row["attempt"],
+                    "execution_id": execution_id, "snapshot": snapshot.to_dict(),
+                    "generation": int(current.get("generation", 0))})
+            if _ack_outbox_sequence is not None:
+                completed = connection.execute(
+                    "UPDATE sdk_outbox SET delivered=1,attempts=attempts+1,last_error=NULL,last_attempt_at=? "
+                    "WHERE sequence=? AND delivered=0",
+                    (self.clock(), _ack_outbox_sequence),
+                ).rowcount
+                return snapshot, completed
         return snapshot
 
     def get_execution(self, execution_id: str) -> ExecutionSnapshot:
@@ -442,12 +519,9 @@ class TransportMixin:
         Administrative inspection remains available when result ingestion needs
         repair. It does not bypass the accepted execution command's identity.
         """
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             row = connection.execute("SELECT command FROM sdk_executions WHERE execution_id=?",
                                      (execution_id,)).fetchone()
-        finally:
-            connection.close()
         if row is None:
             raise ExecutionNotFoundError("execution was not registered through this SDK")
         snapshot = self.kernel.get(execution_id)
@@ -458,19 +532,144 @@ class TransportMixin:
 
     def sync(self):
         """Poll known dispatched executions without making any application decision."""
-        connection = self._connect()
-        try:
-            rows = connection.execute("SELECT execution_id FROM sdk_executions WHERE active=1").fetchall()
-        finally:
-            connection.close()
-        count = 0
-        for row in rows:
+        from .store import StoreMixin
+
+        collect_sync = _SYNC_OBSERVATIONS.get()
+        collecting = collect_sync is not None and collect_sync[0] is self
+        can_reuse_sync = (
+            not getattr(self, "failpoints", None)
+            and "_failpoint" not in vars(self)
+            and getattr(type(self), "_failpoint", None) is StoreMixin._failpoint
+            and type(self).sync_execution is TransportMixin.sync_execution
+            and "sync_execution" not in vars(self)
+            and "_load" not in vars(self)
+            and "_readonly" not in vars(self)
+            and type(self.kernel) is SQLiteKernel
+            and "get" not in vars(self.kernel)
+            and SQLiteKernel.get is _BASE_KERNEL_GET
+            and getattr(self.kernel, "_connection", None) is not None
+            and not getattr(self.kernel, "_connection_closed", False)
+            and getattr(self, "_pool", None) is not None
+        )
+        kernel_stamp = None
+        if can_reuse_sync:
+            kernel_lock = getattr(self.kernel, "_lock", None)
             try:
-                self.sync_execution(row["execution_id"])
+                if kernel_lock is not None and kernel_lock.acquire(blocking=False):
+                    try:
+                        conn = getattr(self.kernel, "_connection", None)
+                        if (conn is not None
+                                and not getattr(self.kernel, "_connection_closed", False)
+                                and not conn.in_transaction):
+                            with self.kernel._internal_maintenance_access(conn):
+                                dv = conn.execute("PRAGMA data_version").fetchone()[0]
+                            kernel_stamp = (getattr(self.kernel, "_tx_seq", 0), dv)
+                    finally:
+                        kernel_lock.release()
+            except Exception:
+                kernel_stamp = None
+        pool = self._pool
+        epoch_fn = getattr(pool, "connection_epoch", None)
+        with self._readonly() as connection:
+            rows = connection.execute("SELECT execution_id FROM sdk_executions WHERE active=1").fetchall()
+            if (kernel_stamp is not None and callable(epoch_fn)
+                    and connection is not getattr(pool, "_writer_conn", None)):
+                orch_epoch = epoch_fn(connection)
+                orch_dv = connection.execute("PRAGMA data_version").fetchone()[0] if orch_epoch is not None else None
+            else:
+                orch_epoch = None
+                orch_dv = None
+        if not rows:
+            self._last_clean_sync = None
+            return 0
+        exec_ids = tuple(row["execution_id"] for row in rows)
+        if kernel_stamp is not None and orch_epoch is not None:
+            sync_key = (kernel_stamp, getattr(self, "_orch_tx_seq", 0), orch_epoch, orch_dv, exec_ids)
+            cached = getattr(self, "_last_clean_sync", None)
+            if cached is not None and cached[0] == sync_key:
+                if collecting:
+                    collect_sync[1].extend(cached[1])
+                return len(exec_ids)
+        count = 0
+        collected_snaps = []
+        for eid in exec_ids:
+            try:
+                snap = self.sync_execution(eid)
+                collected_snaps.append(snap)
                 count += 1
             except ExecutionNotFoundError:
                 continue
+        if kernel_stamp is not None and count == len(exec_ids):
+            try:
+                kernel_lock = getattr(self.kernel, "_lock", None)
+                k_after = None
+                if kernel_lock is not None and kernel_lock.acquire(blocking=False):
+                    try:
+                        conn = getattr(self.kernel, "_connection", None)
+                        if (conn is not None
+                                and not getattr(self.kernel, "_connection_closed", False)
+                                and not conn.in_transaction):
+                            with self.kernel._internal_maintenance_access(conn):
+                                dv_after = conn.execute("PRAGMA data_version").fetchone()[0]
+                            k_after = (getattr(self.kernel, "_tx_seq", 0), dv_after)
+                    finally:
+                        kernel_lock.release()
+                if k_after == kernel_stamp:
+                    with self._readonly() as connection:
+                        if callable(epoch_fn) and connection is not getattr(pool, "_writer_conn", None):
+                            orch_epoch_after = epoch_fn(connection)
+                            orch_dv_after = (
+                                connection.execute("PRAGMA data_version").fetchone()[0]
+                                if orch_epoch_after is not None else None
+                            )
+                        else:
+                            orch_epoch_after = None
+                            orch_dv_after = None
+                    if orch_epoch_after is not None:
+                        self._last_clean_sync = (
+                            (k_after, getattr(self, "_orch_tx_seq", 0), orch_epoch_after, orch_dv_after, exec_ids),
+                            tuple(collected_snaps),
+                        )
+                    else:
+                        self._last_clean_sync = None
+                else:
+                    self._last_clean_sync = None
+            except Exception:
+                self._last_clean_sync = None
+        else:
+            self._last_clean_sync = None
         return count
+
+    @contextmanager
+    def _collect_synchronized(self):
+        observations = []
+        token = _SYNC_OBSERVATIONS.set((self, observations))
+        try:
+            yield observations
+        finally:
+            _SYNC_OBSERVATIONS.reset(token)
+
+    @contextmanager
+    def _reuse_synchronized(self, snapshots):
+        token = _SYNC_REUSE.set((self, {item.execution_id: item for item in snapshots}))
+        try:
+            yield
+        finally:
+            _SYNC_REUSE.reset(token)
+
+    def _consume_synchronized_projection(self, execution_id, command, run_id, task_id):
+        reuse = _SYNC_REUSE.get()
+        if reuse is None or reuse[0] is not self:
+            return None
+        snapshot = reuse[1].pop(execution_id, None)
+        if snapshot is None or canonical(snapshot.command.to_dict()) != canonical(command):
+            return None
+        state = self.get_run(run_id)
+        attempts = state['tasks'].get(task_id, {}).get('attempts', [])
+        if (not attempts or not attempts[-1].get('dispatched')
+                or canonical(attempts[-1].get('kernel_snapshot')) != canonical(snapshot.to_dict())):
+            return None
+        return state
 
     def resolve_effect(self, effect_id, *, decision, response, expected_revision, recovery_id):
         """Forward an explicit uncertainty-resolution decision to the Kernel."""

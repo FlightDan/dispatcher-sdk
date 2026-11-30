@@ -113,10 +113,14 @@ class KernelCancelBeforeAcceptTests(unittest.TestCase):
             def pause_before_terminal(*args, **kwargs):
                 claims.append(pool.submit(claim))
                 self.assertTrue(attempting.wait(5))
-                # This connection has its own Python lock. Only the SQLite
-                # transaction prevents it from claiming the intermediate row.
-                with self.assertRaises(FutureTimeoutError):
-                    claims[0].result(timeout=0.1)
+                # Under WAL lockless empty-queue prechecks, the independent observer
+                # sees no committed queued row and either returns None immediately
+                # or blocks on SQLite locking, never returning an intermediate lease.
+                try:
+                    early_claim = claims[0].result(timeout=0.1)
+                except FutureTimeoutError:
+                    early_claim = None
+                self.assertIsNone(early_claim)
                 return original(*args, **kwargs)
 
             with patch.object(self.kernel, "_terminal", side_effect=pause_before_terminal):

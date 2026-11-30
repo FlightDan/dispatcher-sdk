@@ -78,6 +78,24 @@ class SDKResultDeliveryTests(unittest.TestCase):
         return self.sdk.acknowledge_result(claim["result"]["result_id"],
                                            lease_id=claim["lease_id"], fence=claim["fence"])
 
+    def test_scoped_result_delivery_leaves_other_executions_untouched(self):
+        selected = self.terminal("selected")
+        unrelated = self.terminal("unrelated")
+        scope = (selected.execution_id,)
+        self.assertEqual(self.sdk.pump_results(execution_ids=scope), 1)
+        self.assertEqual(self.kernel.load_result_outbox(unrelated.result_id)["state"], "pending")
+        self.assertEqual(self.sdk.pump_results(execution_ids=(unrelated.execution_id,)), 1)
+        unrelated_claim, = self.sdk.claim_results(
+            owner="unrelated", lease_seconds=1, limit=1, execution_ids=(unrelated.execution_id,))
+        self.clock.value += 2
+        claim, = self.sdk.claim_results(owner="selected", lease_seconds=5, limit=1, execution_ids=scope)
+        self.assertEqual(claim["result"], selected.to_dict())
+        self.assertEqual(self.ack(claim)["state"], "delivered")
+        unrelated_record = self.sdk.load_result_outbox(unrelated.result_id)
+        self.assertEqual(unrelated_record["state"], "delivering")
+        self.assertEqual(unrelated_record["lease_id"], unrelated_claim["lease_id"])
+        self.assertEqual(self.sdk.result_outbox_status(scope).pending, 0)
+
     def test_kernel_delivery_commits_before_ack_and_application_delivery_is_independent(self):
         result = self.terminal()
         original = self.kernel.ack_outbox

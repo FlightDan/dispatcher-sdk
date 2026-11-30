@@ -1,0 +1,274 @@
+"""Configuration and foreground-host commands for Agent control."""
+import argparse
+import json
+import math
+import os
+import stat
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+
+from .spec import ApplicationSpec, AgentConfigurationError
+
+
+def _inspect_dependency_receipts(db, delivery):
+    """Check delivery relationships without reporting identifiers or contents."""
+    if db.execute('''SELECT 1 FROM agent_dependency_receipts r
+                     LEFT JOIN agent_dependency_events e ON e.event_id=r.event_id
+                     WHERE e.event_id IS NULL LIMIT 1''').fetchone():
+        raise delivery.DependencyDeliveryError('invalid dependency receipt state')
+    for (event_id,) in db.execute('SELECT event_id FROM agent_dependency_events WHERE targets IS NOT NULL'):
+        delivery._sealed_targets(db, event_id)
+    rows = db.execute('''SELECT scope,generation,owner,lease_id,lease_until,consumed,outcome,
+                                acknowledged,ack_owner,ack_generation,ack_lease_id,ack_epoch
+                         FROM agent_dependency_receipts''')
+    for scope, generation, owner, lease_id, deadline, consumed, outcome, ack, ack_owner, ack_gen, ack_id, ack_epoch in rows:
+        valid_id = lambda value: type(value) is str and bool(value.strip())
+        if type(generation) is not int or generation < 0:
+            raise delivery.DependencyDeliveryError('invalid dependency receipt state')
+        lease = (owner, lease_id, deadline)
+        ack_fields = (ack_owner, ack_gen, ack_id, ack_epoch)
+        valid_lease = (all(value is None for value in lease) or
+                       (valid_id(owner) and valid_id(lease_id) and type(deadline) in (int, float)
+                        and math.isfinite(deadline) and deadline > 0 and generation > 0))
+        valid_ack = (all(value is None for value in ack_fields) if ack == 0 else
+                     (valid_id(ack_owner) and type(ack_gen) is int and ack_gen == generation
+                      and valid_id(ack_id) and valid_id(ack_epoch) and generation > 0
+                      and all(value is None for value in lease)))
+        try:
+            valid_outcome = (outcome is None if consumed == 0 else
+                             type(outcome) is str and delivery.encode(json.loads(outcome)) == outcome)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            valid_outcome = False
+        if (not valid_id(scope)
+                or type(consumed) is not int or consumed not in (0, 1)
+                or type(ack) is not int or ack not in (0, 1) or (ack and not consumed)
+                or not valid_lease or not valid_ack or not valid_outcome):
+            raise delivery.DependencyDeliveryError('invalid dependency receipt state')
+
+
+def _inspect_dependency_store(state_dir):
+    """Inspect one consistent read-only snapshot without acquiring a host lock."""
+    from . import dependency_delivery as delivery
+    directory = Path(state_dir).absolute()
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or (os.name != 'nt' and
+            (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+        raise PermissionError('inspection requires an existing private host state directory')
+    path = directory / 'control.sqlite3'
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or (os.name != 'nt' and info.st_uid != os.getuid()):
+        raise PermissionError('inspection requires a regular host-owned control store')
+    try:
+        db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
+        try:
+            db.execute('BEGIN')
+            objects = delivery._objects(db)
+            if not objects:
+                delivery._legacy_structure(db)
+                delivery._validate_legacy_plans(db)
+                return {'state': 'legacy', 'schema_initialized': False, 'dependency_schema_version': None,
+                        'plan_modes': None, 'unsealed_events': None, 'unacknowledged_receipts': None}
+            delivery._validate(db)
+            delivery.validate_plan_modes(db)
+            _inspect_dependency_receipts(db, delivery)
+            counts = {'legacy_scan': 0, 'event': 0}
+            for mode, count in db.execute('SELECT mode,COUNT(*) FROM agent_dependency_plan_modes GROUP BY mode'):
+                counts[mode] = count
+            unsealed = db.execute('SELECT COUNT(*) FROM agent_dependency_events WHERE targets IS NULL').fetchone()[0]
+            unacknowledged = db.execute('SELECT COUNT(*) FROM agent_dependency_receipts WHERE acknowledged=0').fetchone()[0]
+            return {'state': 'initialized', 'schema_initialized': True, 'dependency_schema_version': delivery._VERSION,
+                    'plan_modes': counts, 'unsealed_events': unsealed,
+                    'unacknowledged_receipts': unacknowledged}
+        finally:
+            db.close()
+    except sqlite3.DatabaseError as exc:
+        raise delivery.DependencyDeliveryError('invalid control store') from exc
+
+
+def _serve_with_signals(server_factory):
+    """Own setup and close through the server's ownership guard.
+
+    An asynchronous exception between a factory returning and assignment is
+    not made atomic by this helper; constructor-level ownership is required
+    to close that interpreter-level window.
+    """
+    from .host import HostTeardownError
+
+    previous = {}
+    server = None
+    original = None
+    cleanup_errors = []
+
+    def stop_signal(_signum, _frame):
+        server.request_stop(mode='drain', timeout=10)
+
+    try:
+        server = server_factory()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, stop_signal)
+        server.serve_forever()
+    except BaseException as exc:
+        original = exc
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except BaseException as exc:
+                cleanup_errors.append(('signal_restore', exc))
+        if server is not None:
+            try:
+                # close() refuses uncertain HTTP cleanup, without retrying a join.
+                server.close()
+            except BaseException as exc:
+                cleanup_errors.append(('server_close', exc))
+    errors = ([original] if original is not None else []) + [error for _, error in cleanup_errors]
+    if errors:
+        priority = next((error for error in errors if not isinstance(error, Exception)), errors[0])
+        if len(errors) > 1:
+            evidence = HostTeardownError(original, cleanup_errors)
+            evidence.previous_cause = priority.__cause__
+            raise priority.with_traceback(priority.__traceback__) from evidence
+        raise priority.with_traceback(priority.__traceback__)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='dispatcher-agents')
+    commands = parser.add_subparsers(dest='command', required=True)
+    validate = commands.add_parser('validate', help='Validate configuration without starting agents')
+    validate.add_argument('path')
+    config = commands.add_parser('config', help='Inspect configuration')
+    inspection = config.add_subparsers(dest='inspection', required=True)
+    show = inspection.add_parser('show')
+    show.add_argument('path')
+    show.add_argument('--effective', action='store_true', required=True, help='Expand application and SDK defaults')
+    upgrade = commands.add_parser('upgrade-service-store', help='Explicitly upgrade a stopped host service sidecar')
+    upgrade.add_argument('--state-dir', required=True)
+    upgrade.add_argument('--from-version', type=int, choices=(2, 3), required=True)
+    dependency_upgrade = commands.add_parser('upgrade-dependency-store', help='Explicitly upgrade a stopped host dependency sidecar')
+    dependency_upgrade.add_argument('--state-dir', required=True)
+    dependency_upgrade.add_argument('--from-version', type=int, choices=(1,), required=True)
+    dependency_inspect = commands.add_parser('inspect-dependency-store', help='Read dependency upgrade state without starting a host',
+        description='Inspect one read-only snapshot; schema initialization and selected consistency checks do not establish comprehensive health or prove the host is stopped.')
+    dependency_inspect.add_argument('--state-dir', required=True)
+    serve = commands.add_parser('serve', help='Run a foreground local Agent host')
+    serve.add_argument('path')
+    serve.add_argument('--state-dir', required=True)
+    serve.add_argument('--opencode', default='opencode')
+    serve.add_argument('--provider-config', help='Host-only provider JSON file')
+    serve.add_argument('--host-tools-revision', help='Immutable host revision for native grants and model variants')
+    serve.add_argument('--unavailable-model', action='append', default=[], help='Locally unavailable provider/model; repeat as needed')
+    serve.add_argument('--shared-root', action='append', default=[],
+                       help='Host-owned read-only input directory; repeat to admit more roots')
+    serve.add_argument('--workspace-root', action='append', default=[],
+                       help='Host-granted writable workspace root; repeat to admit more roots')
+    serve.add_argument('--workspace-registry',
+                       help='Existing protected 0700 ownership registry shared by all hosts of writable roots')
+    for name in ('status', 'stop', 'resume'):
+        command = commands.add_parser(name)
+        command.add_argument('--state-dir', required=True)
+        target = command.add_mutually_exclusive_group(required=name == 'resume')
+        target.add_argument('--agent')
+        target.add_argument('--triggers', action='store_true', help='Control automatic trigger admission')
+        if name == 'stop':
+            command.add_argument('--mode', choices=('drain', 'cancel'), default='drain')
+            command.add_argument('--timeout', type=float, default=10)
+    invocations = commands.add_parser('invocations', help='List invocation status in a foreground host')
+    invocations.add_argument('--state-dir', required=True)
+    invocations.add_argument('--agent')
+    invocations.add_argument('--run-id')
+    invocations.add_argument('--after')
+    invocations.add_argument('--limit', type=int, default=50)
+    for name in ('permissions-status', 'revoke-permissions', 'restore-permissions'):
+        command = commands.add_parser(name)
+        command.add_argument('--state-dir', required=True)
+        command.add_argument('--agent', required=True)
+        if name != 'permissions-status':
+            command.add_argument('--request-id', required=True)
+        if name == 'revoke-permissions':
+            command.add_argument('--reason')
+    args = parser.parse_args(argv)
+    try:
+        if args.command == 'upgrade-service-store':
+            from .services import upgrade_service_store
+            print(json.dumps(upgrade_service_store(args.state_dir, from_version=args.from_version)))
+            return 0
+        if args.command == 'upgrade-dependency-store':
+            from .dependency_delivery import upgrade_dependency_store
+            print(json.dumps(upgrade_dependency_store(args.state_dir, from_version=args.from_version)))
+            return 0
+        if args.command == 'inspect-dependency-store':
+            from .dependency_delivery import DependencyDeliveryError
+            try:
+                value = _inspect_dependency_store(args.state_dir)
+            except DependencyDeliveryError as exc:
+                print(f'DependencyDeliveryError: {exc}', file=sys.stderr)
+                return 2
+            print(json.dumps(value))
+            return 0
+        if args.command in ('validate', 'config', 'serve'):
+            spec = ApplicationSpec.from_yaml(args.path)
+            if args.command == 'validate':
+                value = spec.to_dict()
+                print(f"Valid schema {value['schema_version']}; {len(value['agents'])} agents. Runtime support is checked at invocation.")
+                return 0
+            if args.command == 'config':
+                print(json.dumps(spec.to_dict(), ensure_ascii=False, indent=2))
+                return 0
+            from .host import AgentServer
+            from .opencode import OpenCodeAdapter
+            provider_config = None
+            if args.provider_config:
+                fd = os.open(args.provider_config, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or (os.name != 'nt' and
+                            (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+                        raise PermissionError('provider configuration must be owner-only')
+                    provider_config = json.load(stream)
+                if type(provider_config) is not dict:
+                    raise ValueError('provider configuration must be a JSON object')
+            def create_server():
+                return AgentServer(spec, state_dir=args.state_dir,
+                    base_dir=Path(args.path).absolute().parent,
+                    shared_roots=args.shared_root,
+                    workspace_roots=args.workspace_root, workspace_registry=args.workspace_registry,
+                    adapter=OpenCodeAdapter(args.opencode, provider_config, host_tools_revision=args.host_tools_revision,
+                                            unavailable_models=args.unavailable_model))
+            _serve_with_signals(create_server)
+            return 0
+        from .host import AgentClient
+        client = AgentClient(args.state_dir)
+        if args.command == 'status':
+            value = client.triggers_status() if args.triggers else client.status(agent=args.agent)
+        elif args.command == 'invocations':
+            value = client.list_invocations(agent=args.agent, run_id=args.run_id, after=args.after, limit=args.limit)
+        elif args.command == 'stop':
+            value = (client.pause_triggers() if args.triggers else
+                     client.stop(agent=args.agent, mode=args.mode, timeout=args.timeout))
+        elif args.command == 'permissions-status':
+            value = client.permissions_status(args.agent)
+        elif args.command == 'revoke-permissions':
+            value = client.revoke_permissions(args.agent, request_id=args.request_id, reason=args.reason)
+        elif args.command == 'restore-permissions':
+            value = client.restore_permissions(args.agent, request_id=args.request_id)
+        else:
+            value = client.resume_triggers() if args.triggers else client.resume(args.agent)
+        print(json.dumps(value, ensure_ascii=False))
+        return 0
+    except AgentConfigurationError as exc:
+        if args.command in ('validate', 'config'):
+            print(str(exc), file=sys.stderr)
+        else:
+            print(type(exc).__name__, file=sys.stderr)
+        return 2
+    except (OSError, ValueError, RuntimeError) as exc:
+        # Never expose host configuration or provider credential values.
+        print(type(exc).__name__, file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

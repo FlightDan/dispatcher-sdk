@@ -41,3 +41,9 @@ expired or partial acceptance blocks publication. Do not replace a published
 version's assets; changed release content needs corresponding validation and a
 new release version. Manual publication must use the same original tested
 packages and preserve the original CI/evidence links.
+
+Give each development candidate distributed to a downstream consumer a new
+PEP 440 development version. Record the exact Git commit and build artifact ID
+with its installed version in the acceptance evidence and downstream startup
+diagnostics. For a local working-tree build, retain the source distribution and
+identify the base commit and dirty working tree in the build record.

@@ -374,6 +374,25 @@ except BaseException as error:
         self.assertEqual(captured, process["observed_at"])
         self.assertEqual(receipt["created_at"], process["persisted_at"])
 
+    def test_cleanup_note_updates_synthesized_worker_publication_time(self):
+        captured = time.time() - 20
+        entry = self.journal.note(lease(), "handler_entered",
+            {"worker_pid": os.getpid(), "observed_at": captured})
+        cleanup = self.journal.note(lease(), "process_cleanup",
+            {"state": "confirmed", "source": "runtime_supervisor_reaped",
+             "captured_at": captured + 5})
+        self.journal.note(lease(2, 2), "process_cleanup",
+            {"state": "confirmed", "captured_at": captured + 10})
+        report = {"identity": {"attempt": 1, "fence": 1}, "complete": True}
+        merge_diagnostic_notes(report, self.journal.inspect_notes("execution"), process_freshness=3)
+        worker = report["processes"][0]
+        self.assertEqual("exited", worker["state"])
+        self.assertEqual(captured + 5, worker["observed_at"])
+        self.assertEqual(cleanup["created_at"], worker["persisted_at"])
+        self.assertEqual(cleanup["note_id"], worker["evidence"]["diagnostic_note_id"])
+        self.assertEqual(os.getpid(), worker["registration"]["pid"])
+        self.assertEqual(entry["created_at"], report["phases"][0]["persisted_at"])
+
     def test_notes_read_only_missing_store_and_unshipped_version_one_are_not_repaired(self):
         self.journal.note(lease(), "phase", {"raw": "fact"})
         with closing(sqlite3.connect(self.path)) as connection, connection:

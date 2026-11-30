@@ -1,11 +1,10 @@
 # Development-tree integration and diagnosis
 
-This guide describes the current working tree, declared as `0.7.3`, and
-its ongoing improvements following 0.7.2. The released 0.7.2 artifact and this
-development tree are different deliverables: do not assume an interface or
-schema described here exists in an installed 0.7.2 package. The
-[implementation record](SDK_0_7_2_IMPLEMENTATION_STATUS.md) describes local
-progress and outstanding validation; it is not a release or deployment record.
+This guide describes the `0.8.0` storage and split-store interfaces, building on
+the 0.7.2/0.7.3 series. The released 0.7.2 artifact and `0.8.0` are different
+deliverables: do not assume an interface or schema described here exists in an
+installed 0.7.2 package. The [implementation record](SDK_0_7_2_IMPLEMENTATION_STATUS.md)
+describes earlier local progress and baseline validation.
 
 ## Start with bounded inspection
 
@@ -69,7 +68,7 @@ the SDK cannot infer those facts from a retired marker, absent PID or copy
 receipt. Reconcile each store and original operation after an interruption.
 Unknown committed outcomes remain unknown until supported by evidence.
 
-Current development storage targets Kernel schema 12, Orchestrator schema 6,
+Current storage targets Kernel schema 19, Orchestrator schema 6,
 and Settlement Journal schema 4.
 Ordinary opening does not upgrade an older store. Explicit copy upgrade does not
 activate a Run, fence the source, or move independent journals. A schema 2
@@ -88,7 +87,7 @@ the absence of an `on_started` callback alone is not cleanup proof.
 
 ## Development lifecycle delivery
 
-Kernel schema 12 stores lifecycle producer reservations and pending events. A
+Kernel schema 19 stores lifecycle producer reservations and pending events (and schema 19 WAL/admission extensions). A
 claim and its worker reservation commit together; cancellation attempts a
 bounded reservation before revoking authority, but cancellation and cleanup
 continue even if the reservation fails. Only events actually committed to the

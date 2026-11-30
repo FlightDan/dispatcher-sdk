@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 import math
 import sqlite3
@@ -10,12 +11,19 @@ from typing import Optional
 from .errors import StorageIsolationError
 
 
-KERNEL_STORAGE_SCHEMA_VERSION = 12
+KERNEL_STORAGE_SCHEMA_VERSION = 19
 
 
 KERNEL_TABLES = frozenset(
     {
         "kernel_schema_meta",
+        "kernel_budget_sample_receipts",
+        "kernel_copied_legacy_witness",
+        "kernel_completion_return_witness",
+        "kernel_completion_delivery_authority",
+        "kernel_completion_admissions",
+        "kernel_completion_authority",
+        "kernel_completion_intents",
         "kernel_clock",
         "kernel_lifecycle_retired",
         "kernel_lifecycle_metadata",
@@ -593,6 +601,137 @@ CREATE TABLE IF NOT EXISTS kernel_lifecycle_retired (
 COMMIT;""", 1))
 
 
+KERNEL_SCHEMA_V12 = SCHEMA_SQL
+SCHEMA_SQL = (KERNEL_SCHEMA_V12
+    .replace("schema_version = 12", "schema_version = 13", 1)
+    .replace("VALUES ('execution_kernel', 12)", "VALUES ('execution_kernel', 13)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_completion_authority (
+    execution_id TEXT NOT NULL CHECK (length(trim(execution_id)) > 0),
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
+    fence INTEGER NOT NULL CHECK (typeof(fence) = 'integer' AND fence >= 1),
+    lease_json TEXT NOT NULL,
+    fact_json TEXT NOT NULL,
+    decision_json TEXT,
+    budget_json TEXT NOT NULL,
+    clock_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('unknown','authorized')),
+    created_at REAL NOT NULL CHECK (typeof(created_at) IN ('integer','real') AND created_at >= 0 AND created_at <= 1.7976931348623157e308),
+    PRIMARY KEY (execution_id, attempt, fence),
+    CHECK ((state = 'unknown' AND decision_json IS NULL) OR (state = 'authorized' AND decision_json IS NOT NULL)),
+    FOREIGN KEY (execution_id) REFERENCES kernel_executions(execution_id)
+);
+COMMIT;""", 1))
+
+
+KERNEL_SCHEMA_V13 = SCHEMA_SQL
+SCHEMA_SQL = (KERNEL_SCHEMA_V13
+    .replace("schema_version = 13", "schema_version = 14", 1)
+    .replace("VALUES ('execution_kernel', 13)", "VALUES ('execution_kernel', 14)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_completion_intents (
+    intent_id TEXT NOT NULL PRIMARY KEY,
+    execution_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
+    fence INTEGER NOT NULL CHECK (typeof(fence) = 'integer' AND fence >= 1),
+    lease_json TEXT NOT NULL,
+    kernel_store_id TEXT NOT NULL,
+    runtime_source_id TEXT NOT NULL,
+    journal_path TEXT NOT NULL,
+    journal_incarnation_id TEXT NOT NULL,
+    UNIQUE (execution_id, attempt, fence)
+);
+COMMIT;""", 1))
+
+
+KERNEL_SCHEMA_V14 = SCHEMA_SQL
+ADMISSION_TRIGGERS = {
+    'kernel_events_no_replace': """CREATE TRIGGER kernel_events_no_replace BEFORE INSERT ON kernel_events WHEN EXISTS (SELECT 1 FROM kernel_events WHERE sequence=NEW.sequence OR event_id=NEW.event_id OR (execution_id=NEW.execution_id AND revision=NEW.revision)) BEGIN SELECT RAISE(ABORT,'kernel event is immutable'); END""",
+    'kernel_completion_admissions_no_replace': """CREATE TRIGGER kernel_completion_admissions_no_replace BEFORE INSERT ON kernel_completion_admissions WHEN EXISTS (SELECT 1 FROM kernel_completion_admissions WHERE execution_id=NEW.execution_id AND attempt=NEW.attempt AND fence=NEW.fence) BEGIN SELECT RAISE(ABORT,'completion admission is immutable'); END""",
+    'kernel_completion_intents_no_replace': """CREATE TRIGGER kernel_completion_intents_no_replace BEFORE INSERT ON kernel_completion_intents WHEN EXISTS (SELECT 1 FROM kernel_completion_intents WHERE intent_id=NEW.intent_id OR (execution_id=NEW.execution_id AND attempt=NEW.attempt AND fence=NEW.fence)) BEGIN SELECT RAISE(ABORT,'completion intent is immutable'); END""",
+}
+SCHEMA_SQL = (KERNEL_SCHEMA_V14
+    .replace("schema_version = 14", "schema_version = 15", 1)
+    .replace("VALUES ('execution_kernel', 14)", "VALUES ('execution_kernel', 15)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_completion_admissions (
+    execution_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
+    fence INTEGER NOT NULL CHECK (typeof(fence) = 'integer' AND fence >= 1),
+    protocol_version INTEGER NOT NULL CHECK (typeof(protocol_version) = 'integer' AND protocol_version = 1),
+    lease_json TEXT NOT NULL,
+    PRIMARY KEY (execution_id, attempt, fence)
+);
+COMMIT;""", 1))
+SCHEMA_SQL = SCHEMA_SQL.replace('COMMIT;', ';\n'.join(ADMISSION_TRIGGERS.values()) + ';\nCOMMIT;', 1)
+KERNEL_SCHEMA_V15 = SCHEMA_SQL
+DELIVERY_AUTHORITY_TRIGGER = """CREATE TRIGGER kernel_completion_delivery_authority_no_replace BEFORE INSERT ON kernel_completion_delivery_authority WHEN EXISTS (SELECT 1 FROM kernel_completion_delivery_authority WHERE intent_id=NEW.intent_id OR (execution_id=NEW.execution_id AND attempt=NEW.attempt AND fence=NEW.fence)) BEGIN SELECT RAISE(ABORT,'completion delivery authority is immutable'); END"""
+SCHEMA_SQL = (KERNEL_SCHEMA_V15
+    .replace("schema_version = 15", "schema_version = 16", 1)
+    .replace("VALUES ('execution_kernel', 15)", "VALUES ('execution_kernel', 16)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_completion_delivery_authority (
+    intent_id TEXT NOT NULL PRIMARY KEY,
+    execution_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
+    fence INTEGER NOT NULL CHECK (typeof(fence) = 'integer' AND fence >= 1),
+    protocol_version INTEGER NOT NULL CHECK (typeof(protocol_version) = 'integer' AND protocol_version = 1),
+    registration_json TEXT NOT NULL,
+    return_json TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    decision_budget_json TEXT NOT NULL,
+    decision_clock_json TEXT NOT NULL,
+    UNIQUE(execution_id, attempt, fence)
+);
+""" + DELIVERY_AUTHORITY_TRIGGER + ";\nCOMMIT;", 1))
+KERNEL_SCHEMA_V16 = SCHEMA_SQL
+RETURN_WITNESS_TRIGGER = """CREATE TRIGGER kernel_completion_return_witness_no_replace BEFORE INSERT ON kernel_completion_return_witness WHEN EXISTS (SELECT 1 FROM kernel_completion_return_witness WHERE intent_id=NEW.intent_id OR (execution_id=NEW.execution_id AND attempt=NEW.attempt AND fence=NEW.fence)) BEGIN SELECT RAISE(ABORT,'completion return witness is immutable'); END"""
+SCHEMA_SQL = (KERNEL_SCHEMA_V16
+    .replace("schema_version = 16", "schema_version = 17", 1)
+    .replace("VALUES ('execution_kernel', 16)", "VALUES ('execution_kernel', 17)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_completion_return_witness (
+    intent_id TEXT NOT NULL PRIMARY KEY,
+    execution_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
+    fence INTEGER NOT NULL CHECK (typeof(fence) = 'integer' AND fence >= 1),
+    protocol_version INTEGER NOT NULL CHECK (typeof(protocol_version) = 'integer' AND protocol_version = 1),
+    lease_json TEXT NOT NULL,
+    return_json TEXT NOT NULL,
+    UNIQUE(execution_id, attempt, fence)
+);
+""" + RETURN_WITNESS_TRIGGER + ";\nCOMMIT;", 1))
+
+KERNEL_SCHEMA_V17 = SCHEMA_SQL
+COPIED_LEGACY_TRIGGER = """CREATE TRIGGER kernel_copied_legacy_witness_no_replace BEFORE INSERT ON kernel_copied_legacy_witness WHEN EXISTS (SELECT 1 FROM kernel_copied_legacy_witness WHERE execution_id=NEW.execution_id AND attempt=NEW.attempt AND fence=NEW.fence) BEGIN SELECT RAISE(ABORT,'copied legacy witness is immutable'); END"""
+SCHEMA_SQL = (KERNEL_SCHEMA_V17
+    .replace("schema_version = 17", "schema_version = 18", 1)
+    .replace("VALUES ('execution_kernel', 17)", "VALUES ('execution_kernel', 18)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_copied_legacy_witness (
+    execution_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
+    fence INTEGER NOT NULL CHECK (typeof(fence) = 'integer' AND fence >= 1),
+    protocol_version INTEGER NOT NULL CHECK (typeof(protocol_version) = 'integer' AND protocol_version = 1),
+    store_id TEXT NOT NULL,
+    lease_json TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    budget_json TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    PRIMARY KEY(execution_id, attempt, fence)
+);
+""" + COPIED_LEGACY_TRIGGER + ";\nCOMMIT;", 1))
+
+KERNEL_SCHEMA_V18 = SCHEMA_SQL
+BUDGET_SAMPLE_RECEIPT_TRIGGER = """CREATE TRIGGER kernel_budget_sample_receipts_no_replace BEFORE INSERT ON kernel_budget_sample_receipts WHEN EXISTS (SELECT 1 FROM kernel_budget_sample_receipts WHERE token=NEW.token) BEGIN SELECT RAISE(ABORT,'budget sample receipt is immutable'); END"""
+SCHEMA_SQL = (KERNEL_SCHEMA_V18
+    .replace("schema_version = 18", "schema_version = 19", 1)
+    .replace("VALUES ('execution_kernel', 18)", "VALUES ('execution_kernel', 19)", 1)
+    .replace("COMMIT;", """CREATE TABLE IF NOT EXISTS kernel_budget_sample_receipts (
+    token TEXT NOT NULL PRIMARY KEY CHECK (length(trim(token)) > 0),
+    execution_id TEXT NOT NULL,
+    kernel_store_id TEXT NOT NULL CHECK (length(trim(kernel_store_id)) > 0),
+    input_json TEXT NOT NULL CHECK (typeof(input_json) = 'text' AND length(CAST(input_json AS BLOB)) <= 262144),
+    output_json TEXT NOT NULL CHECK (typeof(output_json) = 'text' AND length(CAST(output_json AS BLOB)) <= 262144),
+    FOREIGN KEY (execution_id) REFERENCES kernel_executions(execution_id)
+);
+""" + BUDGET_SAMPLE_RECEIPT_TRIGGER + ";\nCOMMIT;", 1))
+
+
 def _schema_v2_from_v3() -> str:
     """Build the exact supported v2 layout from the unchanged v2 objects.
 
@@ -634,6 +773,13 @@ KERNEL_SCHEMA_V2 = _schema_v2_from_v3()
 
 
 EXPECTED_COLUMNS = {
+    "kernel_budget_sample_receipts": (("token", "TEXT", 1, 1), ("execution_id", "TEXT", 1, 0), ("kernel_store_id", "TEXT", 1, 0), ("input_json", "TEXT", 1, 0), ("output_json", "TEXT", 1, 0)),
+    "kernel_copied_legacy_witness": (("execution_id", "TEXT", 1, 1), ("attempt", "INTEGER", 1, 2), ("fence", "INTEGER", 1, 3), ("protocol_version", "INTEGER", 1, 0), ("store_id", "TEXT", 1, 0), ("lease_json", "TEXT", 1, 0), ("result_json", "TEXT", 1, 0), ("budget_json", "TEXT", 1, 0), ("decision_json", "TEXT", 1, 0)),
+    "kernel_completion_return_witness": (("intent_id", "TEXT", 1, 1), ("execution_id", "TEXT", 1, 0), ("attempt", "INTEGER", 1, 0), ("fence", "INTEGER", 1, 0), ("protocol_version", "INTEGER", 1, 0), ("lease_json", "TEXT", 1, 0), ("return_json", "TEXT", 1, 0)),
+    "kernel_completion_delivery_authority": (("intent_id", "TEXT", 1, 1), ("execution_id", "TEXT", 1, 0), ("attempt", "INTEGER", 1, 0), ("fence", "INTEGER", 1, 0), ("protocol_version", "INTEGER", 1, 0), ("registration_json", "TEXT", 1, 0), ("return_json", "TEXT", 1, 0), ("decision_json", "TEXT", 1, 0), ("decision_budget_json", "TEXT", 1, 0), ("decision_clock_json", "TEXT", 1, 0)),
+    "kernel_completion_admissions": (("execution_id", "TEXT", 1, 1), ("attempt", "INTEGER", 1, 2), ("fence", "INTEGER", 1, 3), ("protocol_version", "INTEGER", 1, 0), ("lease_json", "TEXT", 1, 0)),
+    "kernel_completion_intents": (("intent_id", "TEXT", 1, 1), ("execution_id", "TEXT", 1, 0), ("attempt", "INTEGER", 1, 0), ("fence", "INTEGER", 1, 0), ("lease_json", "TEXT", 1, 0), ("kernel_store_id", "TEXT", 1, 0), ("runtime_source_id", "TEXT", 1, 0), ("journal_path", "TEXT", 1, 0), ("journal_incarnation_id", "TEXT", 1, 0)),
+    "kernel_completion_authority": (("execution_id", "TEXT", 1, 1), ("attempt", "INTEGER", 1, 2), ("fence", "INTEGER", 1, 3), ("lease_json", "TEXT", 1, 0), ("fact_json", "TEXT", 1, 0), ("decision_json", "TEXT", 0, 0), ("budget_json", "TEXT", 1, 0), ("clock_json", "TEXT", 1, 0), ("state", "TEXT", 1, 0), ("created_at", "REAL", 1, 0)),
     "kernel_lifecycle_metadata": (("singleton", "INTEGER", 1, 1), ("legacy_max_sequence", "INTEGER", 1, 0)),
     "kernel_lifecycle_retired": (("execution_id", "TEXT", 1, 1), ("attempt", "INTEGER", 1, 0), ("fence", "INTEGER", 1, 0)),
     "kernel_lifecycle_producers": (("token", "TEXT", 1, 1), ("execution_id", "TEXT", 1, 0), ("attempt", "INTEGER", 1, 0), ("fence", "INTEGER", 1, 0), ("slots", "INTEGER", 1, 0), ("state", "TEXT", 1, 0)),
@@ -756,7 +902,7 @@ EXPECTED_COLUMNS = {
 SQL_REQUIREMENTS = {
     "kernel_schema_meta": (
         "check(component='execution_kernel')",
-        "typeof(schema_version)='integer'andschema_version=12",
+        "typeof(schema_version)='integer'andschema_version=19",
     ),
     "kernel_clock": (
         "check(singleton=1)",
@@ -852,6 +998,7 @@ EXPECTED_INDEX_SQL = {
 }
 
 
+@lru_cache(maxsize=512)
 def _normalize_sql(value: str) -> str:
     # Normalize syntax only. Quoted values (including spaces and letter case)
     # participate in CHECK semantics and must survive schema comparison.
@@ -877,6 +1024,13 @@ def validate_kernel_schema_v2(connection: sqlite3.Connection) -> None:
     """Require the exact Kernel v2 schema before an explicit copy upgrade."""
 
     v2_tables = KERNEL_TABLES - {
+        "kernel_budget_sample_receipts",
+        "kernel_copied_legacy_witness",
+        "kernel_completion_return_witness",
+        "kernel_completion_delivery_authority",
+        "kernel_completion_admissions",
+        "kernel_completion_intents",
+        "kernel_completion_authority",
         "kernel_lifecycle_metadata",
         "kernel_lifecycle_retired",
         "kernel_lifecycle_producers", "kernel_lifecycle_outbox",
@@ -1013,37 +1167,42 @@ def upgrade_kernel_schema_v2_to_v3(connection: sqlite3.Connection) -> None:
         connection.row_factory = previous_row_factory
 
 
-def validate_kernel_schema_v3(connection: sqlite3.Connection) -> None:
-    """Validate the former exact layout without authorizing a writer."""
+@lru_cache(maxsize=1)
+def _expected_kernel_v3_objects() -> dict[str, tuple[str, str]]:
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(KERNEL_SCHEMA_V3)
         query = "SELECT name,type,sql FROM sqlite_master WHERE name LIKE 'kernel_%'"
-        expected = {row[0]: (row[1], _normalize_sql(row[2] or ""))
-                    for row in reference.execute(query)}
-        actual = {row[0]: (row[1], _normalize_sql(row[2] or ""))
-                  for row in connection.execute(query)}
-        if actual != expected:
-            raise StorageIsolationError("Kernel v3 schema differs from its exact layout")
-        marker = connection.execute(
-            "SELECT component,schema_version,typeof(schema_version) FROM kernel_schema_meta"
-        ).fetchall()
-        if len(marker) != 1 or tuple(marker[0]) != ("execution_kernel", 3, "integer"):
-            raise StorageIsolationError("invalid Kernel v3 schema marker")
-        clock = connection.execute(
-            "SELECT singleton,watermark,event_sequence FROM kernel_clock"
-        ).fetchall()
-        if (len(clock) != 1 or clock[0][0] != 1
-                or type(clock[0][2]) is not int or clock[0][2] < 0
-                or not math.isfinite(float(clock[0][1])) or clock[0][1] < 0):
-            raise StorageIsolationError("invalid Kernel v3 clock")
-        maximum = connection.execute(
-            "SELECT COALESCE(MAX(sequence),0) FROM kernel_events"
-        ).fetchone()[0]
-        if maximum != clock[0][2]:
-            raise StorageIsolationError("inconsistent Kernel v3 event sequence")
+        return {row[0]: (row[1], _normalize_sql(row[2] or ""))
+                for row in reference.execute(query)}
     finally:
         reference.close()
+
+
+def validate_kernel_schema_v3(connection: sqlite3.Connection) -> None:
+    """Validate the former exact layout without authorizing a writer."""
+    query = "SELECT name,type,sql FROM sqlite_master WHERE name LIKE 'kernel_%'"
+    actual = {row[0]: (row[1], _normalize_sql(row[2] or ""))
+              for row in connection.execute(query)}
+    if actual != _expected_kernel_v3_objects():
+        raise StorageIsolationError("Kernel v3 schema differs from its exact layout")
+    marker = connection.execute(
+        "SELECT component,schema_version,typeof(schema_version) FROM kernel_schema_meta"
+    ).fetchall()
+    if len(marker) != 1 or tuple(marker[0]) != ("execution_kernel", 3, "integer"):
+        raise StorageIsolationError("invalid Kernel v3 schema marker")
+    clock = connection.execute(
+        "SELECT singleton,watermark,event_sequence FROM kernel_clock"
+    ).fetchall()
+    if (len(clock) != 1 or clock[0][0] != 1
+            or type(clock[0][2]) is not int or clock[0][2] < 0
+            or not math.isfinite(float(clock[0][1])) or clock[0][1] < 0):
+        raise StorageIsolationError("invalid Kernel v3 clock")
+    maximum = connection.execute(
+        "SELECT COALESCE(MAX(sequence),0) FROM kernel_events"
+    ).fetchone()[0]
+    if maximum != clock[0][2]:
+        raise StorageIsolationError("inconsistent Kernel v3 event sequence")
 
 
 def upgrade_kernel_schema_v3_to_v4(connection: sqlite3.Connection) -> None:
@@ -1073,32 +1232,37 @@ def upgrade_kernel_schema_v3_to_v4(connection: sqlite3.Connection) -> None:
         connection.row_factory = previous_row_factory
 
 
-def validate_kernel_schema_v4(connection: sqlite3.Connection) -> None:
-    """Accept the former exact layout only for an explicit private-copy upgrade."""
+@lru_cache(maxsize=1)
+def _expected_kernel_v4_objects() -> dict[str, tuple[str, str]]:
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(KERNEL_SCHEMA_V4)
         query = "SELECT name,type,sql FROM sqlite_master WHERE name LIKE 'kernel_%'"
-        expected = {row[0]: (row[1], _normalize_sql(row[2] or "")) for row in reference.execute(query)}
-        actual = {row[0]: (row[1], _normalize_sql(row[2] or "")) for row in connection.execute(query)}
-        if actual != expected:
-            raise StorageIsolationError("Kernel v4 schema differs from its exact layout")
-        marker = connection.execute(
-            "SELECT component,schema_version,typeof(schema_version) FROM kernel_schema_meta").fetchall()
-        if len(marker) != 1 or tuple(marker[0]) != ("execution_kernel", 4, "integer"):
-            raise StorageIsolationError("invalid Kernel v4 schema marker")
-        clock = connection.execute(
-            "SELECT singleton,watermark,event_sequence FROM kernel_clock").fetchall()
-        if (len(clock) != 1 or clock[0][0] != 1
-                or type(clock[0][2]) is not int or clock[0][2] < 0
-                or not math.isfinite(float(clock[0][1])) or clock[0][1] < 0):
-            raise StorageIsolationError("invalid Kernel v4 clock")
-        maximum = connection.execute(
-            "SELECT COALESCE(MAX(sequence),0) FROM kernel_events").fetchone()[0]
-        if maximum != clock[0][2]:
-            raise StorageIsolationError("inconsistent Kernel v4 event sequence")
+        return {row[0]: (row[1], _normalize_sql(row[2] or "")) for row in reference.execute(query)}
     finally:
         reference.close()
+
+
+def validate_kernel_schema_v4(connection: sqlite3.Connection) -> None:
+    """Accept the former exact layout only for an explicit private-copy upgrade."""
+    query = "SELECT name,type,sql FROM sqlite_master WHERE name LIKE 'kernel_%'"
+    actual = {row[0]: (row[1], _normalize_sql(row[2] or "")) for row in connection.execute(query)}
+    if actual != _expected_kernel_v4_objects():
+        raise StorageIsolationError("Kernel v4 schema differs from its exact layout")
+    marker = connection.execute(
+        "SELECT component,schema_version,typeof(schema_version) FROM kernel_schema_meta").fetchall()
+    if len(marker) != 1 or tuple(marker[0]) != ("execution_kernel", 4, "integer"):
+        raise StorageIsolationError("invalid Kernel v4 schema marker")
+    clock = connection.execute(
+        "SELECT singleton,watermark,event_sequence FROM kernel_clock").fetchall()
+    if (len(clock) != 1 or clock[0][0] != 1
+            or type(clock[0][2]) is not int or clock[0][2] < 0
+            or not math.isfinite(float(clock[0][1])) or clock[0][1] < 0):
+        raise StorageIsolationError("invalid Kernel v4 clock")
+    maximum = connection.execute(
+        "SELECT COALESCE(MAX(sequence),0) FROM kernel_events").fetchone()[0]
+    if maximum != clock[0][2]:
+        raise StorageIsolationError("inconsistent Kernel v4 event sequence")
 
 
 def upgrade_kernel_schema_v4_to_v5(connection: sqlite3.Connection) -> None:
@@ -1135,9 +1299,10 @@ def upgrade_kernel_schema_v4_to_v5(connection: sqlite3.Connection) -> None:
         connection.row_factory = previous_row_factory
 
 
-def _expected_object_sql(schema_sql: str = SCHEMA_SQL, *, tables=KERNEL_TABLES, indexes=KERNEL_INDEXES) -> dict[str, str]:
-    """Extract canonical DDL from the bootstrap script without SQL parsing."""
+_DEFAULT_EXPECTED_OBJECT_SQL: dict[str, str] | None = None
 
+
+def _compute_expected_object_sql(schema_sql: str, *, tables, indexes) -> dict[str, str]:
     expected: dict[str, str] = {}
     names = tables | indexes
     for statement in schema_sql.split(";"):
@@ -1155,6 +1320,18 @@ def _expected_object_sql(schema_sql: str = SCHEMA_SQL, *, tables=KERNEL_TABLES, 
     return expected
 
 
+def _expected_object_sql(schema_sql: str = SCHEMA_SQL, *, tables=KERNEL_TABLES, indexes=KERNEL_INDEXES) -> dict[str, str]:
+    """Extract canonical DDL from the bootstrap script without SQL parsing."""
+    global _DEFAULT_EXPECTED_OBJECT_SQL
+    if schema_sql is SCHEMA_SQL and tables is KERNEL_TABLES and indexes is KERNEL_INDEXES:
+        if _DEFAULT_EXPECTED_OBJECT_SQL is None:
+            _DEFAULT_EXPECTED_OBJECT_SQL = _compute_expected_object_sql(
+                SCHEMA_SQL, tables=KERNEL_TABLES, indexes=KERNEL_INDEXES
+            )
+        return dict(_DEFAULT_EXPECTED_OBJECT_SQL)
+    return _compute_expected_object_sql(schema_sql, tables=tables, indexes=indexes)
+
+
 def existing_table_names(connection: sqlite3.Connection) -> set[str]:
     rows = connection.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'"
@@ -1164,12 +1341,66 @@ def existing_table_names(connection: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
-def initialize_schema(connection: sqlite3.Connection) -> None:
-    connection.executescript(SCHEMA_SQL)
+_DEFAULT_SCHEMA_SQL = SCHEMA_SQL
+_SCHEMA_STATEMENTS: tuple[str, ...] | None = None
+
+
+def _schema_statements() -> tuple[str, ...]:
+    global _SCHEMA_STATEMENTS
+    schema_sql = SCHEMA_SQL
+    if schema_sql is _DEFAULT_SCHEMA_SQL and _SCHEMA_STATEMENTS is not None:
+        return _SCHEMA_STATEMENTS
+    statements: list[str] = []
+    statement = ""
+    for character in schema_sql:
+        statement += character
+        if character != ";" or not sqlite3.complete_statement(statement):
+            continue
+        if statement.strip().upper() not in {"BEGIN IMMEDIATE;", "COMMIT;"}:
+            statements.append(statement)
+        statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete Kernel schema statement")
+    result = tuple(statements)
+    if schema_sql is _DEFAULT_SCHEMA_SQL:
+        _SCHEMA_STATEMENTS = result
+    return result
+
+
+def initialize_schema(connection: sqlite3.Connection, *, _after_tables=None) -> bool:
+    # executescript commits an existing transaction before running its input.
+    # Execute complete statements individually so the empty-store recheck and
+    # installation share the same writer admission, including trigger bodies.
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        kernel_names = {
+            name for name in existing_table_names(connection)
+            if name.startswith("kernel_")
+        }
+        if kernel_names:
+            connection.rollback()
+            validate_schema(connection, kernel_names)
+            return False
+        for stmt in _schema_statements():
+            connection.execute(stmt)
+        if _after_tables is not None:
+            _after_tables(connection)
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 def _table_columns(connection: sqlite3.Connection, table: str) -> tuple[tuple, ...]:
     statements = {
+        "kernel_budget_sample_receipts": "PRAGMA table_info(kernel_budget_sample_receipts)",
+        "kernel_copied_legacy_witness": "PRAGMA table_info(kernel_copied_legacy_witness)",
+        "kernel_completion_return_witness": "PRAGMA table_info(kernel_completion_return_witness)",
+        "kernel_completion_delivery_authority": "PRAGMA table_info(kernel_completion_delivery_authority)",
+        "kernel_completion_admissions": "PRAGMA table_info(kernel_completion_admissions)",
+        "kernel_completion_intents": "PRAGMA table_info(kernel_completion_intents)",
+        "kernel_completion_authority": "PRAGMA table_info(kernel_completion_authority)",
         "kernel_lifecycle_metadata": "PRAGMA table_info(kernel_lifecycle_metadata)",
         "kernel_lifecycle_retired": "PRAGMA table_info(kernel_lifecycle_retired)",
         "kernel_lifecycle_producers": "PRAGMA table_info(kernel_lifecycle_producers)",
@@ -1219,6 +1450,20 @@ def validate_schema(
     _requirements: dict = SQL_REQUIREMENTS,
 ) -> None:
     tables = KERNEL_TABLES if _version >= 8 else KERNEL_TABLES - {"kernel_control_pause_pages", "kernel_run_authorities", "kernel_revision_installs", "kernel_legacy_imports", "kernel_legacy_import_pages", "kernel_legacy_pending_commands", "kernel_revision_content_pages", "kernel_resume_receipts", "kernel_activation_receipts", "kernel_initial_admission_bindings", "kernel_budget_policies", "kernel_budget_dependencies"}
+    if _version < 19:
+        tables = tables - {"kernel_budget_sample_receipts"}
+    if _version < 18:
+        tables = tables - {"kernel_copied_legacy_witness"}
+    if _version < 17:
+        tables = tables - {"kernel_completion_return_witness"}
+    if _version < 16:
+        tables = tables - {"kernel_completion_delivery_authority"}
+    if _version < 15:
+        tables = tables - {"kernel_completion_admissions"}
+    if _version < 14:
+        tables = tables - {"kernel_completion_intents"}
+    if _version < 13:
+        tables = tables - {"kernel_completion_authority"}
     if _version < 12:
         tables = tables - {"kernel_lifecycle_retired", "kernel_lifecycle_metadata"}
     if _version < 11:
@@ -1243,7 +1488,16 @@ def validate_schema(
         """SELECT name, type, sql FROM sqlite_master
            WHERE name LIKE 'kernel_%' ORDER BY name"""
     ).fetchall()
-    expected_objects = tables | indexes
+    triggers = set(ADMISSION_TRIGGERS) if _version >= 15 else set()
+    if _version >= 16:
+        triggers.add('kernel_completion_delivery_authority_no_replace')
+    if _version >= 17:
+        triggers.add('kernel_completion_return_witness_no_replace')
+    if _version >= 18:
+        triggers.add('kernel_copied_legacy_witness_no_replace')
+    if _version >= 19:
+        triggers.add('kernel_budget_sample_receipts_no_replace')
+    expected_objects = tables | indexes | triggers
     if {row["name"] for row in objects} != expected_objects:
         raise StorageIsolationError("incompatible execution-kernel schema object set")
     for table, expected in EXPECTED_COLUMNS.items():
@@ -1253,6 +1507,15 @@ def validate_schema(
             raise StorageIsolationError(f"incompatible column schema: {table}")
     sql_by_name = {row["name"]: _normalize_sql(row["sql"] or "") for row in objects}
     expected_sql = _expected_object_sql(_schema_sql, tables=tables, indexes=indexes)
+    expected_sql.update({name: _normalize_sql(sql) for name, sql in ADMISSION_TRIGGERS.items() if name in triggers})
+    if _version >= 16:
+        expected_sql['kernel_completion_delivery_authority_no_replace'] = _normalize_sql(DELIVERY_AUTHORITY_TRIGGER)
+    if _version >= 17:
+        expected_sql['kernel_completion_return_witness_no_replace'] = _normalize_sql(RETURN_WITNESS_TRIGGER)
+    if _version >= 18:
+        expected_sql['kernel_copied_legacy_witness_no_replace'] = _normalize_sql(COPIED_LEGACY_TRIGGER)
+    if _version >= 19:
+        expected_sql['kernel_budget_sample_receipts_no_replace'] = _normalize_sql(BUDGET_SAMPLE_RECEIPT_TRIGGER)
     for name, expected in expected_sql.items():
         if sql_by_name.get(name) != expected:
             raise StorageIsolationError(f"incompatible exact schema definition: {name}")
@@ -1575,12 +1838,263 @@ def upgrade_kernel_schema_v11_to_v12(connection):
         connection.execute("BEGIN IMMEDIATE")
         try:
             validate_kernel_schema_v11(connection)
-            connection.execute(_schema_statement_for("kernel_lifecycle_metadata"))
+            connection.execute(_schema_statement_for("kernel_lifecycle_metadata", KERNEL_SCHEMA_V12))
             connection.execute("INSERT INTO kernel_lifecycle_metadata SELECT 1, COALESCE(MAX(sequence),0) FROM kernel_lifecycle_outbox")
-            connection.execute(_schema_statement_for("kernel_lifecycle_retired"))
+            connection.execute(_schema_statement_for("kernel_lifecycle_retired", KERNEL_SCHEMA_V12))
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V12))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',12)")
+            validate_kernel_schema_v12(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v12(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=12")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V12, _version=12, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v12_to_v13(connection):
+    """Upgrade an explicitly selected private copy without modifying its history."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v12(connection)
+            connection.execute(_schema_statement_for("kernel_completion_authority", KERNEL_SCHEMA_V13))
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V13))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',13)")
+            validate_kernel_schema_v13(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v13(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=13")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V13, _version=13, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v13_to_v14(connection):
+    """Upgrade an explicitly selected private copy without inventing intents."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v13(connection)
+            connection.execute(_schema_statement_for("kernel_completion_intents", KERNEL_SCHEMA_V14))
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V14))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',14)")
+            validate_kernel_schema_v14(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v14(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=14")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V14, _version=14, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v14_to_v15(connection):
+    """Upgrade an explicit copy without inferring admissions for old claims."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v14(connection)
+            connection.execute(_schema_statement_for("kernel_completion_admissions", KERNEL_SCHEMA_V15))
+            for statement in ADMISSION_TRIGGERS.values():
+                connection.execute(statement)
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V15))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',15)")
+            validate_kernel_schema_v15(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v15(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=15")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V15, _version=15, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v15_to_v16(connection):
+    """Upgrade an explicit copy without inventing return observations."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v15(connection)
+            connection.execute(_schema_statement_for("kernel_completion_delivery_authority", KERNEL_SCHEMA_V16))
+            connection.execute(DELIVERY_AUTHORITY_TRIGGER)
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V16))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',16)")
+            validate_kernel_schema_v16(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v16(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=16")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V16, _version=16, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v16_to_v17(connection):
+    """Copy upgrade; previous single-record returns do not gain a witness."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v16(connection)
+            connection.execute(_schema_statement_for("kernel_completion_return_witness", KERNEL_SCHEMA_V17))
+            connection.execute(RETURN_WITNESS_TRIGGER)
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V17))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',17)")
+            validate_kernel_schema_v17(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v17(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=17")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V17, _version=17, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v17_to_v18(connection):
+    """Explicit copy migration; old completions acquire no witness."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v17(connection)
+            connection.execute(_schema_statement_for("kernel_copied_legacy_witness", KERNEL_SCHEMA_V18))
+            connection.execute(COPIED_LEGACY_TRIGGER)
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V18))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',18)")
+            validate_kernel_schema_v18(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v18(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=18")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V18, _version=18, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v18_to_v19(connection):
+    """Explicit copy upgrade; earlier ACKs acquire no fabricated receipt."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v18(connection)
+            connection.execute(_schema_statement_for("kernel_budget_sample_receipts"))
+            connection.execute(BUDGET_SAMPLE_RECEIPT_TRIGGER)
             connection.execute("DROP TABLE kernel_schema_meta")
             connection.execute(_schema_statement_for("kernel_schema_meta"))
-            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',12)")
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',19)")
             validate_schema(connection, KERNEL_TABLES)
             connection.commit()
         except BaseException:
@@ -1593,6 +2107,13 @@ def upgrade_kernel_schema_v11_to_v12(connection):
 def install_authorizer(connection: sqlite3.Connection):
     read_tables = KERNEL_TABLES | {"sqlite_master", "sqlite_schema"}
     insert_tables = {
+        "kernel_budget_sample_receipts",
+        "kernel_copied_legacy_witness",
+        "kernel_completion_return_witness",
+        "kernel_completion_delivery_authority",
+        "kernel_completion_admissions",
+        "kernel_completion_intents",
+        "kernel_completion_authority",
         "kernel_lifecycle_retired",
         "kernel_lifecycle_producers", "kernel_lifecycle_outbox",
         "kernel_control_takeovers",
@@ -1626,6 +2147,7 @@ def install_authorizer(connection: sqlite3.Connection):
         "kernel_progress_keys",
     }
     update_columns = {
+        "kernel_completion_authority": {"state", "decision_json"},
         "kernel_lifecycle_retired": {"attempt", "fence"},
         "kernel_lifecycle_producers": {"state", "slots"},
         "kernel_lifecycle_outbox": {"delivered", "payload_json"},
@@ -1701,10 +2223,17 @@ def install_authorizer(connection: sqlite3.Connection):
             sqlite3.SQLITE_UPDATE,
             sqlite3.SQLITE_DELETE,
         }:
-            # Kernel schema has no views or triggers.  Refuse indirect access
-            # so a pre-existing cross-layer trigger cannot borrow these
-            # otherwise valid table/column permissions.
-            if database != "main" or _source is not None:
+            trigger_reads = {
+                'kernel_budget_sample_receipts_no_replace': 'kernel_budget_sample_receipts',
+                'kernel_copied_legacy_witness_no_replace': 'kernel_copied_legacy_witness',
+                'kernel_completion_return_witness_no_replace': 'kernel_completion_return_witness',
+                'kernel_completion_delivery_authority_no_replace': 'kernel_completion_delivery_authority',
+                'kernel_events_no_replace': 'kernel_events',
+                'kernel_completion_admissions_no_replace': 'kernel_completion_admissions',
+                'kernel_completion_intents_no_replace': 'kernel_completion_intents',
+            }
+            if (database != "main" or (_source is not None and not
+                    (action == sqlite3.SQLITE_READ and trigger_reads.get(_source) == first))):
                 return sqlite3.SQLITE_DENY
             if action == sqlite3.SQLITE_READ:
                 allowed = first in read_tables

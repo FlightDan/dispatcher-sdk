@@ -4,6 +4,7 @@ from pathlib import Path
 import multiprocessing
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -14,6 +15,18 @@ from dispatcher_sdk.execution_kernel import Kernel, SQLiteKernel
 from dispatcher_sdk.execution_kernel.settlement import SettlementJournal
 from dispatcher_sdk.execution_kernel.runtime import _UnpersistedDiagnosticsError, _UnpersistedSettlementsError
 from dispatcher_sdk.execution_kernel.host import RuntimeHost
+
+
+_RETAINED_CANCEL_FIXTURES = []
+
+
+class _CancelFixtureCleanupError(RuntimeError):
+    def __init__(self, primary, errors):
+        super().__init__('cancel child cleanup is unconfirmed')
+        self.primary = primary
+        self.errors = tuple(errors)
+        self.primary_cause = None if primary is None else primary.__cause__
+        self.primary_context = None if primary is None else primary.__context__
 
 
 def lifecycle_handler(payload, context):
@@ -58,10 +71,38 @@ def crash_after_cancel_commit(path):
 class LifecycleJournalHandoffTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
+        self.addCleanup(self._cleanup_directory)
         self.path = Path(self.directory.name) / "kernel.sqlite3"
         self.runtime = Kernel.open_sqlite(self.path, {"work": lifecycle_handler}, isolation_mode="process")
-        self.addCleanup(self.runtime.close)
+        self.addCleanup(self._cleanup_runtime)
+        self.assertIsNotNone(self.runtime._settlement_journal,
+                             {"settlement_initialization_error": self.runtime._settlement_error,
+                              "settlement_storage": self.runtime._settlement_storage})
+
+    def _cleanup_directory(self):
+        fixture = getattr(self, '_cancel_child_fixture', None)
+        if fixture is None:
+            self.directory.cleanup()
+        elif fixture['exit_confirmed'] and fixture['runtime_closed']:
+            try:
+                self.directory.cleanup()
+            except BaseException as error:
+                fixture['errors'].append(error)
+                raise
+            if not fixture['errors']:
+                _RETAINED_CANCEL_FIXTURES.remove(fixture)
+
+    def _cleanup_runtime(self):
+        fixture = getattr(self, '_cancel_child_fixture', None)
+        if fixture is None:
+            self.runtime.close()
+        elif fixture['exit_confirmed']:
+            try:
+                self.runtime.close()
+            except BaseException as error:
+                fixture['errors'].append(error)
+                raise
+            fixture['runtime_closed'] = True
 
     def submit(self, name):
         self.runtime.submit(self.runtime.command("work", execution_id=name, idempotency_key=name,
@@ -78,6 +119,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.submit("host-close-retry")
         journal = self.runtime._settlement_journal
         original_note = journal.lifecycle_note
+        original_batch = journal.lifecycle_note_batch
         original_close = self.runtime.close
         unavailable = [True]
         failed_closes = []
@@ -86,6 +128,11 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
             if phase == "worker_invocation_escaped" and unavailable[0]:
                 raise OSError("journal unavailable")
             return original_note(identity, phase, evidence, **kwargs)
+
+        def batch(events, **kwargs):
+            if unavailable[0] and any(event["phase"] == "worker_invocation_escaped" for event in events):
+                raise OSError("journal unavailable")
+            return original_batch(events, **kwargs)
 
         def close():
             try:
@@ -96,6 +143,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
                 raise
 
         with patch.object(journal, "lifecycle_note", side_effect=note), \
+             patch.object(journal, "lifecycle_note_batch", side_effect=batch), \
              patch.object(self.runtime, "_invoke_process", side_effect=RuntimeError("escaped")), \
              patch.object(self.runtime, "close", side_effect=close):
             with self.assertRaisesRegex(RuntimeError, "escaped"):
@@ -130,6 +178,10 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.submit("real-worker")
         result = self.runtime.run_once(execution_id="real-worker")
         self.assertEqual(result.state, "succeeded")
+        # handler_outcome uses non-blocking diagnostic delivery. Wait for
+        # the existing bounded delivery barrier before testing durability.
+        self.runtime._retry_diagnostic_notes(time.monotonic() + 1, wait_for_writer=True)
+        self.assertFalse(self.runtime._diagnostics_block_admission("real-worker"))
         notes = self.reopen_notes("real-worker")
         phases = [note["phase"] for note in notes]
         for phase in ("supervisor_registered", "worker_ready", "handler_entered", "process_cleanup", "handler_outcome"):
@@ -205,14 +257,86 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
             return original_note(identity, phase, evidence, **kwargs)
         with patch.object(journal, "lifecycle_note", side_effect=unavailable), \
              patch.object(self.runtime, "_invoke_process") as invoke:
-            with self.assertRaisesRegex(_UnpersistedDiagnosticsError, "not confirmed durable"):
+            with self.assertRaisesRegex(_UnpersistedDiagnosticsError, "not confirmed durable") as caught:
                 self.runtime.run_once(execution_id="claim-receipt")
             invoke.assert_not_called()
             self.assertTrue(self.runtime._diagnostics_block_admission())
-        self.runtime._retry_diagnostic_notes(time.monotonic() + 2)
+        snapshot = self.runtime.kernel.get("claim-receipt")
+        self.assertEqual(snapshot.state, "failed")
+        self.assertEqual((snapshot.attempt, snapshot.fence), (1, 1))
+        self.assertEqual(caught.exception.execution_context["phase"], "claimed_setup")
+        self.assertEqual(snapshot.result.error.code, "claim_diagnostic_unavailable")
+        self.assertEqual(snapshot.result.error.details["handler_invocation"], "not_invoked")
+        self.assertEqual(snapshot.result.effect_ids, [])
+        self.assertEqual(self.runtime.kernel.inspect_supervisor_obligations("claim-receipt")["obligations"], [])
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 2)
         phases = [note["phase"] for note in self.reopen_notes("claim-receipt")]
         self.assertLess(phases.index("execution_claimed"), phases.index("worker_invocation_escaped"))
+        self.assertNotIn("supervisor_spawn_intent", phases)
         self.assertFalse(self.runtime._diagnostics_block_admission())
+        self.runtime.recover_completions(timeout_seconds=2)
+        self.assertEqual(self.runtime.kernel.get("claim-receipt").result, snapshot.result)
+
+    def test_claim_failure_remains_replayable_after_kernel_contention(self):
+        self.submit("claim-settlement")
+        journal = self.runtime._settlement_journal
+        original_note = journal.lifecycle_note
+
+        def lost_ack(identity, phase, evidence, **kwargs):
+            note = original_note(identity, phase, evidence, **kwargs)
+            if phase == "execution_claimed":
+                raise TimeoutError("claim receipt acknowledgement lost")
+            return note
+
+        with patch.object(self.runtime, "_handler_start_timeout", return_value=.15), \
+             patch.object(journal, "lifecycle_note", side_effect=lost_ack), \
+             patch.object(self.runtime.kernel, "_complete_sdk_result", side_effect=TimeoutError("Kernel busy")), \
+             patch.object(self.runtime, "_invoke_process") as invoke:
+            with self.assertRaises(_UnpersistedDiagnosticsError):
+                self.runtime.run_once(execution_id="claim-settlement")
+            invoke.assert_not_called()
+            self.assertEqual(self.runtime.kernel.get("claim-settlement").state, "running")
+            pending, = journal.pending(limit=1)
+        receipt = self.wait_for_claim_settlement("claim-settlement")
+        self.assertEqual(receipt["state"], "recorded")
+        self.assertEqual(self.runtime.kernel.get("claim-settlement").result.to_dict(), pending["result"])
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 2)
+        phases = [note["phase"] for note in self.reopen_notes("claim-settlement")]
+        self.assertEqual(phases.count("execution_claimed"), 1)
+        self.assertEqual(phases.count("worker_invocation_escaped"), 1)
+
+    def test_cancelled_claim_is_not_replaced_by_diagnostic_failure(self):
+        self.submit("cancelled-claim")
+        original_note = self.runtime._diagnostic_note
+
+        def cancel_before_claim_ack(identity, phase, evidence, **kwargs):
+            if phase == "execution_claimed":
+                original_note(identity, phase, evidence, **kwargs)
+                current = self.runtime.kernel.get("cancelled-claim")
+                self.runtime.kernel.cancel("cancelled-claim", expected_revision=current.revision)
+                return False
+            return original_note(identity, phase, evidence, **kwargs)
+
+        with patch.object(self.runtime, "_diagnostic_note", side_effect=cancel_before_claim_ack), \
+             patch.object(self.runtime, "_invoke_process") as invoke:
+            with self.assertRaises(_UnpersistedDiagnosticsError):
+                self.runtime.run_once(execution_id="cancelled-claim")
+            invoke.assert_not_called()
+        cancelled = self.runtime.kernel.get("cancelled-claim").result
+        self.assertEqual(cancelled.status, "cancelled")
+        receipt = self.wait_for_claim_settlement("cancelled-claim")
+        self.assertEqual(receipt["state"], "superseded")
+        self.assertEqual(self.runtime.kernel.get("cancelled-claim").result, cancelled)
+
+    def wait_for_claim_settlement(self, execution_id):
+        deadline = time.monotonic() + 2
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.runtime.recover_completions(timeout_seconds=remaining)
+            receipt, = self.runtime._settlement_journal.inspect(execution_id, timeout_seconds=1)
+            if receipt["state"] != "pending":
+                return receipt
+            time.sleep(.005)
+        self.fail(f"claim settlement did not finish for {execution_id}")
 
     def test_unretained_claim_fact_keeps_durable_producer_open(self):
         self.submit('unretained-claim')
@@ -357,11 +481,19 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.submit("close-retry")
         journal = self.runtime._settlement_journal
         original_note = journal.lifecycle_note
+        original_batch = journal.lifecycle_note_batch
         def fail_escape(identity, phase, evidence, **kwargs):
             if phase == "worker_invocation_escaped":
                 raise OSError("journal unavailable")
             return original_note(identity, phase, evidence, **kwargs)
+
+        def fail_escape_batch(events, **kwargs):
+            if any(event["phase"] == "worker_invocation_escaped" for event in events):
+                raise OSError("journal unavailable")
+            return original_batch(events, **kwargs)
+
         with patch.object(journal, "lifecycle_note", side_effect=fail_escape), \
+             patch.object(journal, "lifecycle_note_batch", side_effect=fail_escape_batch), \
              patch.object(self.runtime, "_invoke_process", side_effect=RuntimeError("escaped")):
             with self.assertRaisesRegex(RuntimeError, "escaped"):
                 self.runtime.run_once(execution_id="close-retry")
@@ -567,14 +699,52 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
     def test_cancel_reserves_before_control_mutation(self):
         self.submit("cancel-crash")
         process = multiprocessing.get_context("fork").Process(target=crash_after_cancel_commit, args=(self.path,))
-        process.start()
-        process.join(10)
-        self.assertEqual(process.exitcode, 27)
-        with contextlib.closing(sqlite3.connect(self.path)) as connection, connection:
-            rows = connection.execute("SELECT attempt,fence,state FROM kernel_lifecycle_producers WHERE execution_id=?",
-                                      ("cancel-crash",)).fetchall()
-        self.assertEqual(rows, [(0, 0, "open")])
-        self.assertEqual(self.runtime.kernel.get("cancel-crash").state, "cancelled")
+        fixture = {'process': process, 'runtime': self.runtime, 'directory': self.directory,
+                   'exit_confirmed': False, 'runtime_closed': False, 'started': False,
+                   'errors': [], 'primary': None}
+        self._cancel_child_fixture = fixture
+        _RETAINED_CANCEL_FIXTURES.append(fixture)
+        try:
+            # A retained TemporaryDirectory otherwise still deletes its files
+            # through its interpreter-exit finalizer. Cleanup below owns it.
+            self.directory._finalizer.detach()
+            process.start()
+            fixture['started'] = True
+            process.join(10)
+            self.assertEqual(process.exitcode, 27)
+            with contextlib.closing(sqlite3.connect(self.path)) as connection, connection:
+                rows = connection.execute("SELECT attempt,fence,state FROM kernel_lifecycle_producers WHERE execution_id=?",
+                                          ("cancel-crash",)).fetchall()
+            self.assertEqual(rows, [(0, 0, "open")])
+            self.assertEqual(self.runtime.kernel.get("cancel-crash").state, "cancelled")
+        finally:
+            primary = fixture['primary'] = sys.exc_info()[1]
+            errors = fixture['errors']
+            try:
+                # Process.start may have published its exact Popen owner and
+                # then raised. Only a published child handle with a valid PID
+                # gives this fixture authority to inspect and contain it.
+                child = process._popen
+                child_pid = None if child is None else child.pid
+                owned = (child is not None and type(child_pid) is int and child_pid > 0
+                         and process.pid == child_pid and process._parent_pid == os.getpid())
+                if owned:
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(3)
+                    fixture['exit_confirmed'] = process.exitcode is not None
+                if not fixture['exit_confirmed']:
+                    errors.append(RuntimeError('cancel child exit is unconfirmed'))
+            except BaseException as error:
+                errors.append(error)
+            interrupt = next((error for error in errors if not isinstance(error, Exception)), None)
+            if interrupt is not None and (primary is None or isinstance(primary, Exception)):
+                raise interrupt from _CancelFixtureCleanupError(primary, errors)
+            if errors:
+                evidence = _CancelFixtureCleanupError(primary, errors)
+                if primary is not None:
+                    raise primary.with_traceback(primary.__traceback__) from evidence
+                raise evidence
 
     def test_uncertain_cancel_commit_keeps_producer_open(self):
         self.submit("cancel-uncertain")

@@ -124,9 +124,20 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(reopened.flush(), 0)
         with closing(sqlite3.connect(self.path)) as connection, connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM kernel_executions").fetchone()[0], 1)
-        self.runtime.run_once()
+        returned = self.runtime.run_once()
         reopened.sync()
-        self.assertEqual(reopened.get_run("run")["tasks"]["a"]["attempts"][0]["state"], "succeeded")
+        attempt = reopened.get_run("run")["tasks"]["a"]["attempts"][0]
+        if attempt['state'] != 'succeeded':
+            import json
+            from tests._acceptance_evidence import retained_directory
+            evidence = retained_directory('sdk-orchestrator-acceptance-replay-') / 'failure.json'
+            evidence.write_text(json.dumps({
+                'attempt': attempt,
+                'kernel_execution': self.runtime.kernel.get('a').to_dict(),
+                'returned': None if returned is None else returned.to_dict(),
+            }, indent=2))
+            print('orchestrator_replay_failure=' + str(evidence), flush=True)
+        self.assertEqual(attempt['state'], "succeeded")
 
     def test_concurrent_application_decisions_only_one_commits(self):
         def decide(index):

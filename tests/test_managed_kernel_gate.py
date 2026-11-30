@@ -253,7 +253,9 @@ class ManagedKernelGateTests(unittest.TestCase):
         )
         self.assertEqual(self.sdk.flush(), 1)
         self.assertIsNone(self.kernel.claim("worker"))
-        self.assertEqual(self.kernel.get_run_control("zero")["claims_used"], 0)
+        control = self.kernel.get_run_control("zero")
+        self.assertEqual((control["max_claims"], control["claims_used"]), (0, 0))
+        self.assertEqual(self.sdk.get_managed_control("zero")["max_claims"], 0)
 
         self.sdk.register_managed_run(
             "expired", request_id="create:expired", definition={},

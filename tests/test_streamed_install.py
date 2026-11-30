@@ -42,6 +42,7 @@ class StreamedInstallTests(unittest.TestCase):
         with contextlib.closing(self.connect()) as db, db:
             db.executescript('''
               CREATE TABLE sdk_control_operations(operation_id TEXT,run_id TEXT,kernel_store_id TEXT,orchestrator_store_id TEXT,orchestrator_incarnation TEXT,kernel_receipt TEXT,max_claims INTEGER,deadline_at REAL);
+              CREATE TABLE sdk_legacy_adoptions(run_id TEXT PRIMARY KEY,immutable_evidence TEXT NOT NULL);
               CREATE TABLE sdk_revision_decisions(operation_id TEXT,run_id TEXT,source_revision INTEGER,source_epoch INTEGER,source_generation INTEGER,target_generation INTEGER,deployment TEXT,migration_version TEXT,application_projection_version TEXT,source_application_state TEXT,target_application_state TEXT,decision TEXT,kernel_install_receipt TEXT,orchestrator_install_receipt TEXT);
               CREATE TABLE sdk_control_authority_clock(singleton INTEGER PRIMARY KEY,observed_at REAL);
               CREATE TABLE sdk_storage_identity(singleton INTEGER,store_id TEXT,incarnation TEXT);
@@ -153,11 +154,19 @@ class StreamedInstallTests(unittest.TestCase):
         self.assertEqual(actual.get_run('run')['application_state'], state['application_state'])
 
     def test_install_with_actual_kernel_streamed_receipt(self):
+        self._install_with_actual_kernel_streamed_receipt(max_claims=5)
+
+    def test_install_with_unlimited_legacy_adoption(self):
+        self._install_with_actual_kernel_streamed_receipt(max_claims=None)
+
+    def _install_with_actual_kernel_streamed_receipt(self, max_claims):
         from dispatcher_sdk.execution_kernel import SQLiteKernel
-        page, envelope = {}, {}
+        page, envelope, adoption = {}, {}, {}
         def verifier(credential):
             if credential == 'manager':
                 return {'principal':'manager','expires_at':90,'permissions': [('run','kernel:manage_authority'),('run','kernel:pause')]}
+            if credential == 'adopt':
+                return {'principal':'manager','expires_at':90,'permissions':[('run','kernel:import_legacy')],'adoption':dict(adoption)}
             if credential == 'page':
                 return {'principal':'manager','expires_at':90,'permissions':[('run','kernel:stage_revision')],'revision_page':dict(page)}
             if credential == 'decision':
@@ -166,18 +175,27 @@ class StreamedInstallTests(unittest.TestCase):
                     'control_epoch':0 if credential == 'old' else 3,'permissions':[('run','kernel:worker')]}
         kernel = SQLiteKernel(self.path.parent / 'kernel.db', now=lambda:10, authority_verifier=verifier, worker_credential='manager')
         self.addCleanup(kernel.close)
-        kernel.register_run_control('run', max_claims=5, deadline_at=100)
-        kernel.protect_run_authority('run', generation=0, expected_epoch=0, worker_credential='old')
-        with kernel._transaction() as (db, _):
-            db.execute("UPDATE kernel_run_controls SET state='active' WHERE run_id='run'")
-        barrier = kernel.prepare_control_pause('op','run',expected_epoch=0,generation=0)
+        kid = kernel.kernel_store_identity()
+        if max_claims is None:
+            adoption.update(operation_id='op',run_id='run',kernel_store_id=kid,orchestrator_store_id='orch',
+                            orchestrator_incarnation='inc',generation=0,membership=[],membership_source='fixture',
+                            membership_complete=True,page_seq=0,claims_used=2,claims_source='fixture',
+                            max_claims=None,deadline_at=100,isolation_lease_id='lease',
+                            isolation_expires_at=90,isolation_held=True)
+            kernel.import_legacy_run('adopt', worker_credential='old', expected_adoption=dict(adoption))
+        else:
+            kernel.register_run_control('run', max_claims=max_claims, deadline_at=100)
+            kernel.protect_run_authority('run', generation=0, expected_epoch=0, worker_credential='old')
+            with kernel._transaction() as (db, _):
+                db.execute("UPDATE kernel_run_controls SET state='active' WHERE run_id='run'")
+        barrier = kernel.prepare_control_pause('op','run',expected_epoch=0,generation=0,
+                                               adoption_credential='adopt' if adoption else None)
         kernel.complete_control_pause('complete','op','run',expected_epoch=1,generation=0)
         page_number = 0
         while True:
             capture = kernel.capture_control_pause_page('op', expected_page=page_number)
             if capture['capture_complete']: break
             page_number += 1
-        kid = kernel.kernel_store_identity()
         mappings = {}
         for kind, text in (('source_application_state','{"a":1}'),('target_application_state','{"a":2}')):
             page.clear()
@@ -197,12 +215,18 @@ class StreamedInstallTests(unittest.TestCase):
         receipt = kernel.install_revision_decision('decision',worker_credential='next',expected_decision=dict(envelope))
         self.host.kernel = kernel
         with contextlib.closing(self.connect()) as db, db:
-            db.execute('UPDATE sdk_control_operations SET kernel_store_id=?,kernel_receipt=?', (kid,canonical(barrier)))
+            db.execute('UPDATE sdk_control_operations SET kernel_store_id=?,kernel_receipt=?,max_claims=?',
+                       (kid,canonical(barrier),0 if max_claims is None else max_claims))
+            if adoption:
+                evidence = {key: value for key, value in adoption.items()
+                            if key not in {'membership', 'membership_complete', 'page_seq', 'isolation_expires_at'}}
+                db.execute('INSERT INTO sdk_legacy_adoptions VALUES(?,?)', ('run',canonical(evidence)))
             db.execute('UPDATE sdk_revision_decisions SET source_generation=0,target_generation=1,decision=?,kernel_install_receipt=?', (canonical(self.declaration),canonical(receipt)))
             db.execute('UPDATE sdk_managed_runs SET generation=0')
         result = self.install()
         self.assertEqual(json.loads(result['orchestrator_install_receipt'])['generation'], 1)
         self.assertEqual(self.install()['orchestrator_install_receipt'], result['orchestrator_install_receipt'])
+        self.assertEqual(receipt['max_claims'], max_claims)
 
     def test_missing_target_is_atomic(self):
         with contextlib.closing(sqlite3.connect(self.storage.path)) as db, db:

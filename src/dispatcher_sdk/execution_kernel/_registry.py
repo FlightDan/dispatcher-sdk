@@ -315,3 +315,43 @@ def handler_revision(
     if key not in normalized:
         raise KeyError(f"unknown handler binding {key!r}")
     return "handler-v1:" + registry_revision({key: normalized[key]})
+
+
+def sdk_handler(
+    func: Handler | None = None,
+    *,
+    isolation: str | None = None,
+    revision: str | None = None,
+) -> Any:
+    """Attach optional execution-kernel handler isolation or revision metadata."""
+    if isolation is not None and isolation not in {"thread", "process"}:
+        raise ValueError("isolation must be 'thread', 'process', or None")
+    if revision is not None and (type(revision) is not str or not revision.strip()):
+        raise ValueError("revision must be a non-empty string or None")
+
+    def decorator(target: Handler) -> Handler:
+        if isolation is not None:
+            setattr(target, "__execution_kernel_isolation__", isolation)
+        if revision is not None:
+            setattr(target, "__execution_kernel_revision__", revision)
+        return target
+
+    if func is not None:
+        return decorator(func)
+    return decorator
+
+
+def handler_isolation(handler: Any, default_mode: str) -> str:
+    """Resolve effective isolation mode for one handler given the Runtime default."""
+    if default_mode not in {"thread", "process"}:
+        raise ValueError("default isolation mode must be 'thread' or 'process'")
+    explicit = getattr(handler, "__execution_kernel_isolation__", None)
+    if explicit is not None:
+        if explicit not in {"thread", "process"}:
+            raise ValueError(f"unsupported handler isolation mode {explicit!r}")
+        if explicit == "thread" and getattr(handler, "requires_process_isolation", False):
+            raise ValueError("registered handler requires process isolation")
+        return explicit
+    if getattr(handler, "requires_process_isolation", False):
+        return "process"
+    return default_mode

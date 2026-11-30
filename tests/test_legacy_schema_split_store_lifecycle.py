@@ -14,12 +14,12 @@ import unittest
 from pathlib import Path
 
 from dispatcher_sdk.execution_kernel import ExecutionCommandV2, RetryPolicy, SQLiteKernel
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V5
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V5, KERNEL_STORAGE_SCHEMA_VERSION
 from dispatcher_sdk.maintenance import maintenance_lease
 from dispatcher_sdk.orchestrator import Orchestrator
 from dispatcher_sdk.orchestrator.notifications import NotificationsMixin
 from dispatcher_sdk.orchestrator.results import ResultsMixin
-from dispatcher_sdk.orchestrator.store import SCHEMA_V4, execute_schema, initialize_storage_tracking
+from dispatcher_sdk.orchestrator.store import SCHEMA_V4, ORCHESTRATOR_SCHEMA_VERSION, execute_schema, initialize_storage_tracking
 from dispatcher_sdk.storage_migration import upgrade_storage
 from tests.test_split_store_process_adoption import _adopt_in_process, _revise_in_process, _WorkerVerifier, _handler
 
@@ -177,8 +177,8 @@ class LegacySchemaSplitStoreLifecycleTests(unittest.TestCase):
             old_kernel, old_orchestrator = root / "kernel-v5.sqlite", root / "orchestrator-v4.sqlite"
             kernel_path, orchestrator_path = root / "kernel.sqlite", root / "orchestrator.sqlite"
             _seed_legacy(old_kernel, old_orchestrator)
-            for source, target, versions in ((old_kernel, kernel_path, (5, 12)),
-                                             (old_orchestrator, orchestrator_path, (4, 6))):
+            for source, target, versions in ((old_kernel, kernel_path, (5, KERNEL_STORAGE_SCHEMA_VERSION)),
+                                             (old_orchestrator, orchestrator_path, (4, ORCHESTRATOR_SCHEMA_VERSION))):
                 with maintenance_lease(source, "fixture", "upgrade") as lease:
                     report = upgrade_storage(source, target, lease=lease)
                 self.assertEqual((report["source_version"], report["target_version"]), versions)

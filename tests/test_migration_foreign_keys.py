@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V5
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V5, KERNEL_STORAGE_SCHEMA_VERSION
 from dispatcher_sdk.maintenance import maintenance_lease
 from dispatcher_sdk.storage_migration import StorageMigrationError, upgrade_storage
 
@@ -56,7 +56,8 @@ class MigrationForeignKeyTests(unittest.TestCase):
             with closing(sqlite3.connect(destination)) as db:
                 self.assertEqual(db.execute("SELECT * FROM kernel_managed_executions").fetchall(),
                                  [("sdk-managed:valid", "run", 3, 1)])
-                self.assertEqual(db.execute("SELECT schema_version FROM kernel_schema_meta").fetchone(), (12,))
+                self.assertEqual(db.execute("SELECT schema_version FROM kernel_schema_meta").fetchone(),
+                                 (KERNEL_STORAGE_SCHEMA_VERSION,))
 
 
 if __name__ == "__main__":

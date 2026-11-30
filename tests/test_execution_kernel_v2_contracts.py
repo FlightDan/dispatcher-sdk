@@ -157,6 +157,7 @@ class StrictContractTests(unittest.TestCase):
                 "handler_contract_version",
                 "retry_policy",
                 "timeout_seconds",
+                "deadline_at",
                 "payload",
                 "schema_version",
             },

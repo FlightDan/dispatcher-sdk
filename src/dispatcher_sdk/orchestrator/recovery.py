@@ -122,6 +122,11 @@ class RecoveryMixin:
             "ORDER BY created_at LIMIT 1", (run_id,)).fetchone()
 
     def _recovery_waiters(self, connection, recovery_id, now):
+        if connection.execute("PRAGMA query_only").fetchone()[0]:
+            return connection.execute(
+                "SELECT COUNT(*) FROM sdk_recovery_waiters WHERE recovery_id=? AND lease_until>?",
+                (recovery_id, now),
+            ).fetchone()[0]
         connection.execute("DELETE FROM sdk_recovery_waiters WHERE recovery_id=? AND lease_until<=?",
                            (recovery_id, now))
         return connection.execute("SELECT COUNT(*) FROM sdk_recovery_waiters WHERE recovery_id=?",
@@ -135,12 +140,9 @@ class RecoveryMixin:
 
     def get_recovery(self, recovery_id: str) -> dict:
         identifier(recovery_id, "recovery_id")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             row = self._recovery_row(connection, recovery_id)
             return _record(connection, row, waiters=self._recovery_waiters(connection, recovery_id, _now(self)))
-        finally:
-            connection.close()
 
     def _reopen_facts(self, connection, state, *, include_external=True):
         """Return conservative blockers from the authoritative local views."""
@@ -265,9 +267,7 @@ class RecoveryMixin:
             if not isinstance(cancellation_authorization, dict):
                 raise OrchestrationError("cancellation authorization must be an object")
             cancellation_authorization = clone(cancellation_authorization)
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
+        with self._readonly() as connection:
             state = self._load(connection, run_id)
             generation = int(state.get("generation", 0))
             blockers = self._reopen_facts(connection, state)
@@ -290,9 +290,6 @@ class RecoveryMixin:
                     "observed_at": _now(self),
                     "continuation_run_id": following,
                     "continuation_chain_end_id": chain_end}
-        finally:
-            connection.rollback()
-            connection.close()
 
     def _validate_decision(self, decision):
         if not isinstance(decision, dict):
@@ -457,10 +454,6 @@ class RecoveryMixin:
                 seen.add(code)
                 result.append(advice.get(code, f"resolve blocker: {code}"))
         return result
-
-    def _lease_owner(self, owner_id):
-        identifier(owner_id, "owner_id")
-        return owner_id
 
     def reopen_run(self, run_id: str, *, command_id: str, expected_revision: int,
                    expected_generation: int | None = None, actor: str | None = None,
@@ -688,7 +681,8 @@ class RecoveryMixin:
                 connection.execute("INSERT INTO sdk_outbox(run_id,command_id,ordinal,payload) VALUES(?,?,?,?)",
                                    (row["run_id"], row["command_id"], ordinal, canonical(intent)))
             state["revision"] += 1
-            self._save(connection, state, changes=changes)
+            changes.update({("root", "application_state"), ("root", "generation")})
+            self._save(connection, state, changes=changes, _skip_unchanged_roots=True)
             self._event(connection, state, "run.reopened", {
                 "recovery_id": recovery_id, "source_generation": row["source_generation"],
                 "target_generation": target_generation, "decision": decode_value(connection, row["decision"]),
@@ -805,13 +799,10 @@ class RecoveryMixin:
         if type(limit) is not int or limit < 1:
             raise OrchestrationError("limit must be positive")
         identifier(owner_id, "owner_id")
-        connection = self._connect()
-        try:
+        with self._readonly() as connection:
             ids = [row[0] for row in connection.execute(
                 "SELECT recovery_id FROM sdk_recoveries WHERE status IN ('preparing','prepared','committed') "
                 "ORDER BY created_at LIMIT ?", (limit,)).fetchall()]
-        finally:
-            connection.close()
         advanced = 0
         for recovery_id in ids:
             try:
@@ -823,9 +814,6 @@ class RecoveryMixin:
             if record["status"] in {"committed", "activated"}:
                 advanced += 1
         return advanced
-
-    def _has_active_recovery(self, connection, run_id):
-        return self._active_recovery(connection, run_id) is not None
 
     def inspect_recoveries(self: _RecoveryReader, run_id: str) -> list[RecoveryDetails]:
         """Read current recovery pointers for this Run without syncing or reaping.

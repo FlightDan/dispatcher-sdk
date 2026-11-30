@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 import multiprocessing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import CASConflictError, ExecutionCommandV2, RetryPolicy, SQLiteKernel
 from dispatcher_sdk.execution_kernel.budget import ClockCheckpoint, sample_clock
@@ -120,6 +123,40 @@ class StallSupervisionTests(unittest.TestCase):
         for _ in range(3):
             self.advance()
         return self.service.outbox()[0]
+
+    def test_policy_selection_recovers_sidecar_rollback_under_live_lease(self):
+        transaction = self.journal._transaction
+
+        @contextmanager
+        def interrupt_promotion(**kwargs):
+            with transaction(**kwargs) as entry:
+                yield entry
+                if kwargs.get("operation") == "stall._select_policies":
+                    raise TimeoutError("lost observation commit after Kernel selection")
+
+        with patch.object(self.kernel, "set_stall_policy", wraps=self.kernel.set_stall_policy) as select:
+            with patch.object(self.journal, "_transaction", interrupt_promotion):
+                self.assertEqual(self.watch()["state"], "registering_policy")
+            self.assertEqual(self.kernel.supervision_status("execution")["policy_version"], "policy:1")
+            self.assertEqual(self.service.tick()["state"], "evaluated")
+            self.assertEqual(self.policy_row()["fence"], self.lease.fence)
+            select.assert_called_once()
+
+    def test_expired_lease_cannot_promote_previously_selected_policy(self):
+        self.kernel.set_stall_policy("execution", attempt=self.lease.attempt, fence=self.lease.fence,
+                                     policy_version="policy:1")
+        self.clock.advance(1001)
+        self.assertEqual(self.watch()["state"], "registering_policy")
+        result = self.service.tick()
+        self.assertEqual(result["state"], "degraded")
+        self.assertIn("StaleFenceError", result["error"])
+        self.assertEqual(self.service._watch_state("execution"), "registering_policy")
+
+    def test_idle_bridge_does_not_need_observation_writer_admission(self):
+        self.service = self.open_service(lambda notice: self.fail(f"unexpected delivery: {notice}"))
+        with closing(sqlite3.connect(self.journal.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.service.deliver_pending(), {"state": "idle"})
 
     def test_real_process_evaluators_and_crash_after_enqueue_replay_one_identity(self):
         from dispatcher_sdk.orchestrator import Orchestrator

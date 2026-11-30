@@ -35,8 +35,55 @@ class HistoryExpired(OrchestrationError):
     """An explicitly configured retention policy removed this revision."""
 
 
+class CommandReceiptExpired(OrchestrationError):
+    """An explicitly configured retention policy expired this command receipt."""
+
+    def __init__(self, run_id: str, command_id: str):
+        self.run_id = run_id
+        self.command_id = command_id
+        super().__init__(
+            f"command receipt {command_id!r} for {run_id} expired under retention policy"
+        )
+
+
 class RunDisposed(OrchestrationError):
     """The Run identity has been permanently retired and cannot be reused."""
+
+
+MAX_APPLICATION_STATE_BYTES = 65_536
+
+
+def _top_state_keys(value: Any, *, limit: int = 3) -> tuple[tuple[str, int], ...]:
+    if not isinstance(value, dict):
+        return ()
+    sizes: list[tuple[str, int]] = []
+    for key, child in value.items():
+        if type(key) is str:
+            sizes.append((key, len(canonical(child).encode("utf-8"))))
+    sizes.sort(key=lambda item: (-item[1], item[0]))
+    return tuple(sizes[:limit])
+
+
+class ApplicationStateTooLargeError(OrchestrationError):
+    """application_state exceeded the lightweight-cursor byte budget."""
+
+    def __init__(
+        self,
+        actual_bytes: int,
+        max_bytes: int = MAX_APPLICATION_STATE_BYTES,
+        top_keys: tuple[tuple[str, int], ...] = (),
+    ):
+        self.actual_bytes = int(actual_bytes)
+        self.max_bytes = int(max_bytes)
+        self.top_keys = tuple(top_keys)
+        largest = ", ".join(f"{key}={size}B" for key, size in self.top_keys)
+        detail = f" Top keys: {largest}." if largest else ""
+        super().__init__(
+            f"application_state is {self.actual_bytes} bytes, exceeding limit of "
+            f"{self.max_bytes} bytes (64 KiB).{detail} Keep application_state for "
+            "lightweight cursors/flags and store large payloads in Task payloads/"
+            "results, ArtifactRef/external artifacts, or Wait/Signal primitives."
+        )
 
 
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "dead"})

@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import (
     Runtime, SandboxHandler, SandboxObservation, SandboxOutcomeUnknown,
-    SandboxSpec, EffectRecoveryRequiredError, RetryPolicy, SandboxJournal,
+    SandboxSpec, EffectRecoveryRequiredError, RetryPolicy, SandboxJournal, BudgetEnvelope,
 )
 import dispatcher_sdk
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
@@ -100,6 +100,8 @@ class SandboxRuntimeTests(unittest.TestCase):
         self.addCleanup(self.storage_evidence.stop)
         self.trace = deque(maxlen=256)
         self.trace_lock = threading.Lock()
+        self.empty_retry_captured = False
+        self.first_empty_retry_evidence = None
         original_initialize = Runtime.__init__
 
         def initialize(instance, *args, **kwargs):
@@ -165,6 +167,43 @@ class SandboxRuntimeTests(unittest.TestCase):
         with self.trace_lock:
             self.trace.append(event)
 
+    def capture_empty_retry(self, runtime):
+        """Capture claim fences before context cleanup can drain them."""
+        report = {"captured_at": time.monotonic(), "execution_id": "x"}
+        try:
+            blocked, exclusions = runtime._diagnostic_claim_exclusions("x")
+            report["diagnostic_claim_exclusions"] = {
+                "blocked": blocked, "excluded_execution_ids": exclusions}
+        except Exception as error:
+            report["diagnostic_claim_exclusions_error"] = self.raw_error(error)
+        queries = {
+            "execution": "SELECT * FROM kernel_executions WHERE execution_id=? LIMIT 65",
+            "limits": "SELECT * FROM kernel_execution_limits WHERE execution_id=? LIMIT 65",
+            "supervisor_obligations": "SELECT * FROM kernel_supervisor_obligations WHERE execution_id=? LIMIT 65",
+            "lifecycle_producers": "SELECT * FROM kernel_lifecycle_producers WHERE execution_id=? LIMIT 65",
+            "lifecycle_outbox": "SELECT o.* FROM kernel_lifecycle_outbox o JOIN kernel_lifecycle_producers p ON p.token=o.token WHERE p.execution_id=? ORDER BY o.sequence LIMIT 65",
+            "budget_samples": "SELECT * FROM kernel_budget_samples WHERE execution_id=? LIMIT 65",
+        }
+        report["storage"] = {}
+        try:
+            deadline = time.monotonic() + .2
+            uri = Path(runtime.kernel.db_path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                connection.execute("BEGIN")
+                for name, sql in queries.items():
+                    try:
+                        rows = connection.execute(sql, ("x",)).fetchall()
+                        report["storage"][name] = {"rows": [dict(row) for row in rows[:64]],
+                            "truncated": len(rows) > 64}
+                    except sqlite3.Error as error:
+                        report["storage"][name] = {"read_error": self.raw_error(error)}
+        except Exception as error:
+            report["storage_error"] = self.raw_error(error)
+        report["finished_at"] = time.monotonic()
+        return report
+
     def observe_call(self, label, original, *, runtime=None):
         def observed(*args, **kwargs):
             event = {"operation": label, "began": time.monotonic(), "thread": threading.current_thread().name,
@@ -178,13 +217,29 @@ class SandboxRuntimeTests(unittest.TestCase):
                     event["error"] = failure
                 raise
             else:
+                returned_at = time.monotonic()
                 returned = self.evidence_value(result)
                 facts = None if runtime is None else {"settlement_error": runtime._settlement_error,
                     "observation_error": runtime._observation_error,
                     "original_pending": [{"identity": entry.identity, "payload": entry.payload,
                         "evidence": entry.evidence} for entry in runtime._pending_settlements.entries()]}
+                if (runtime is not None and result is None and self.id().endswith((
+                        ".test_applied_unknown_outcome_cannot_be_published_as_success",
+                        ".test_disposal_not_applied_recovery_does_not_reexecute_script",
+                        ".test_explicit_not_applied_creates_new_generation_only_after_old_cleanup"))):
+                    with self.trace_lock:
+                        capture_first = not self.empty_retry_captured
+                        self.empty_retry_captured = True
+                    if capture_first:
+                        evidence = {
+                            "timing": "after_first_none_return",
+                            "snapshot": self.capture_empty_retry(runtime)}
+                        with self.trace_lock:
+                            self.first_empty_retry_evidence = evidence
+                        facts["empty_retry_claim_evidence"] = evidence
                 with self.trace_lock:
                     event["returned"] = returned
+                    event["returned_at"] = returned_at
                     if facts is not None:
                         event["runtime_at_return"] = facts
                 return result
@@ -196,8 +251,10 @@ class SandboxRuntimeTests(unittest.TestCase):
     def save_evidence(self, *, phase="cleanup"):
         with self.trace_lock:
             events = deepcopy(list(self.trace))
+            first_empty_retry = deepcopy(self.first_empty_retry_evidence)
         report = {"test": self.id(), "interpreter": sys.executable, "sdk_import": dispatcher_sdk.__file__,
-            "runtime_import": runtime_module.__file__, "phase": phase, "events": events, "markers": {}, "storage": {}}
+            "runtime_import": runtime_module.__file__, "phase": phase, "events": events,
+            "first_empty_retry_evidence": first_empty_retry, "markers": {}, "storage": {}}
         for name in ("created", "alive", "started", "collected", "terminated", "reject_cleanup", "allow_start", "business-calls.jsonl"):
             path = self.root / name
             try:
@@ -234,8 +291,8 @@ class SandboxRuntimeTests(unittest.TestCase):
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print("sandbox_runtime_evidence=" + str(path), flush=True)
 
-    def runtime(self, mode="success", timeout=10):
-        handler = SandboxHandler(FileBackend(str(self.root), mode), str(self.root / "sandbox.db"),
+    def runtime(self, mode="success", timeout=10, backend_type=FileBackend):
+        handler = SandboxHandler(backend_type(str(self.root), mode), str(self.root / "sandbox.db"),
                                  poll_interval=0.01, operation_timeout=0.2)
         runtime = Runtime(str(self.root / "kernel.db"), {handler.handler_id: handler})
         command = runtime.command(handler.handler_id, execution_id="x", idempotency_key="x",
@@ -400,7 +457,24 @@ class SandboxRuntimeTests(unittest.TestCase):
             runtime.kernel.resolve_effect(effect.effect_id, expected_revision=effect.revision,
                 decision="not_applied", response=None, recovery_id="retry-confirmed-safe")
             (self.root / "allow_start").touch()
-            self.assertEqual(runtime.run_once().state, "succeeded")
+            deadline = float("inf")
+            while True:
+                limits = runtime.kernel.get_execution_limits("x")
+                self.assertIsNotNone(limits, "original execution budget is missing")
+                sampled_at = time.monotonic()
+                view = BudgetEnvelope.from_dict(limits["envelope"]).view()
+                self.assertEqual(limits["clock_status"], "trusted", limits)
+                self.assertEqual(view.clock_status, "trusted", view)
+                self.assertIsNotNone(view.remaining_work_seconds, view)
+                deadline = min(deadline, sampled_at + view.remaining_work_seconds)
+                if min(view.remaining_work_seconds, deadline - time.monotonic()) <= 0:
+                    self.fail("original execution work budget expired while waiting for generation retry; "
+                              "first empty retry evidence=" + repr(self.first_empty_retry_evidence))
+                result = runtime.run_once()
+                if result is not None:
+                    break
+                time.sleep(min(.01, max(0.0, deadline - time.monotonic())))
+            self.assertEqual(result.state, "succeeded")
             latest = handler.journal().get("x")
             self.assertNotEqual(old["operation_key"], latest["operation_key"])
             archived = handler.journal().history("x")
@@ -410,10 +484,12 @@ class SandboxRuntimeTests(unittest.TestCase):
 
     def test_disposal_not_applied_recovery_does_not_reexecute_script(self):
         (self.root / "reject_cleanup").touch()
-        runtime, handler = self.runtime()
+        runtime, handler = self.runtime(backend_type=CountingFileBackend)
         with runtime:
             snapshot = runtime.run_once()
             self.assertEqual(snapshot.state, "recovery_required")
+            calls = (self.root / "business-calls.jsonl").read_text(encoding="utf-8")
+            self.assertEqual([json.loads(line)["phase"] for line in calls.splitlines()], ["start", "collect"])
             self.authorize_recovery_retry(runtime)
             record = handler.journal().get("x")
             self.assertEqual(runtime.kernel.get_effect(handler.effect_id("x")).state, "committed")
@@ -423,14 +499,35 @@ class SandboxRuntimeTests(unittest.TestCase):
             runtime.kernel.resolve_effect(effect_id, expected_revision=effect.revision,
                 decision="not_applied", response=None, recovery_id="retry-disposal")
             (self.root / "reject_cleanup").unlink()
-            self.assertEqual(runtime.run_once().state, "succeeded")
+            deadline = float("inf")
+            while True:
+                limits = runtime.kernel.get_execution_limits("x")
+                self.assertIsNotNone(limits, "original execution budget is missing")
+                sampled_at = time.monotonic()
+                view = BudgetEnvelope.from_dict(limits["envelope"]).view()
+                self.assertEqual(limits["clock_status"], "trusted", limits)
+                self.assertEqual(view.clock_status, "trusted", view)
+                self.assertIsNotNone(view.remaining_work_seconds, view)
+                deadline = min(deadline, sampled_at + view.remaining_work_seconds)
+                remaining = min(view.remaining_work_seconds, deadline - time.monotonic())
+                if remaining <= 0:
+                    self.fail("original execution work budget expired while waiting for disposal retry; "
+                              "first empty retry evidence=" + repr(self.first_empty_retry_evidence))
+                result = runtime.run_once()
+                if result is not None:
+                    break
+                time.sleep(min(.01, max(0.0, deadline - time.monotonic())))
+            self.assertEqual(result.state, "succeeded")
             self.assertEqual(handler.journal().get("x")["operation_key"], record["operation_key"])
             self.assertEqual(handler.journal().history("x"), ())
+            self.assertEqual((self.root / "business-calls.jsonl").read_text(encoding="utf-8"), calls)
 
     def test_applied_execution_recovery_collects_no_second_command(self):
-        runtime, handler = self.runtime("lost_start")
+        runtime, handler = self.runtime("lost_start", backend_type=CountingFileBackend)
         with runtime:
             self.assertEqual(runtime.run_once().state, "recovery_required")
+            calls = (self.root / "business-calls.jsonl").read_text(encoding="utf-8")
+            self.assertEqual([json.loads(line)["phase"] for line in calls.splitlines()], ["start"])
             self.authorize_recovery_retry(runtime)
             record = handler.journal().get("x")
             effect = runtime.kernel.get_effect(handler.effect_id("x"))
@@ -438,9 +535,34 @@ class SandboxRuntimeTests(unittest.TestCase):
                         "sandbox_id": "sandbox-1", "command_id": "observed-command"}
             runtime.kernel.resolve_effect(effect.effect_id, expected_revision=effect.revision,
                 decision="applied", response=observed, recovery_id="provider-evidence")
-            self.assertEqual(runtime.run_once().result.value, observed)
+            deadline = float("inf")
+            while True:
+                limits = runtime.kernel.get_execution_limits("x")
+                self.assertIsNotNone(limits, "original execution budget is missing")
+                sampled_at = time.monotonic()
+                view = BudgetEnvelope.from_dict(limits["envelope"]).view()
+                self.assertEqual(limits["clock_status"], "trusted", limits)
+                self.assertEqual(view.clock_status, "trusted", view)
+                self.assertIsNotNone(view.remaining_work_seconds, view)
+                deadline = min(deadline, sampled_at + view.remaining_work_seconds)
+                remaining = min(view.remaining_work_seconds, deadline - time.monotonic())
+                if remaining <= 0:
+                    self.fail("original execution work budget expired while waiting for applied recovery; "
+                              "first empty retry evidence=" + repr(self.first_empty_retry_evidence))
+                result = runtime.run_once()
+                if result is not None:
+                    break
+                if self.first_empty_retry_evidence is None:
+                    evidence = {"timing": "after_first_none_return",
+                                "snapshot": self.capture_empty_retry(runtime)}
+                    with self.trace_lock:
+                        self.first_empty_retry_evidence = evidence
+                    self.record({"operation": "first_empty_applied_retry", "evidence": evidence})
+                time.sleep(min(.01, max(0.0, deadline - time.monotonic())))
+            self.assertEqual(result.result.value, observed)
             self.assertEqual(handler.journal().get("x")["operation_key"], record["operation_key"])
             self.assertEqual(handler.journal().history("x"), ())
+            self.assertEqual((self.root / "business-calls.jsonl").read_text(encoding="utf-8"), calls)
 
     def test_applied_unknown_outcome_cannot_be_published_as_success(self):
         runtime, handler = self.runtime("lost_start")
@@ -452,7 +574,32 @@ class SandboxRuntimeTests(unittest.TestCase):
                 decision="applied", recovery_id="invalid-observation", response={
                     "state": "unknown", "exit_code": None, "output": {},
                     "sandbox_id": "sandbox-1", "command_id": None})
-            result = runtime.run_once()
+            deadline = float("inf")
+            while True:
+                limits = runtime.kernel.get_execution_limits("x")
+                self.assertIsNotNone(limits, "original execution budget is missing")
+                sampled_at = time.monotonic()
+                view = BudgetEnvelope.from_dict(limits["envelope"]).view()
+                self.assertEqual(limits["clock_status"], "trusted", limits)
+                self.assertEqual(view.clock_status, "trusted", view)
+                self.assertIsNotNone(view.remaining_work_seconds, view)
+                deadline = min(deadline, sampled_at + view.remaining_work_seconds)
+                remaining = min(view.remaining_work_seconds, deadline - time.monotonic())
+                if remaining <= 0:
+                    expiry_evidence = {"timing": "after_original_budget_expired",
+                        "snapshot": self.capture_empty_retry(runtime)}
+                    self.record({"operation": "empty_retry_budget_expired",
+                        "evidence": expiry_evidence})
+                    with self.trace_lock:
+                        calls = deepcopy(list(self.trace))
+                    self.fail("original execution work budget expired while waiting to retry; "
+                        "run_once evidence=" + repr([event for event in calls
+                            if event["operation"] == "run_once"]) +
+                        "; expiry evidence=" + repr(expiry_evidence))
+                result = runtime.run_once()
+                if result is not None:
+                    break
+                time.sleep(min(.01, max(0.0, deadline - time.monotonic())))
             self.assertEqual(result.state, "failed")
             self.assertEqual(result.result.error.code, "invalid_sandbox_recovery")
 

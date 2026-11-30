@@ -39,7 +39,7 @@ class RetentionTests(unittest.TestCase):
 
     def _build(self, *, states=None, second_run=False):
         states = states or [{"counter": number} for number in range(1, 4)]
-        with Orchestrator.open_sqlite(self.path, {}) as orchestrator:
+        with Orchestrator.open_sqlite(self.path, {}, max_application_state_bytes=None) as orchestrator:
             orchestrator.create_run("run", command_id="create")
             revision = 0
             for number, state in enumerate(states, 1):

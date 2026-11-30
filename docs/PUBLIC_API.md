@@ -11,7 +11,7 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 
 | Entry point | Use |
 | --- | --- |
-| `Dispatcher`, `Task` (package root) | Managed lifecycle, replay-safe submission, built-in inbox, result consumption and task activity reads |
+| `Dispatcher`, `Task`, `Durability` (package root) | Managed lifecycle (with `durability="full" \| "normal" \| "tiered"`), replay-safe submission, built-in inbox, result consumption, task activity reads, and `Dispatcher.mount_agents` |
 | `ExecutionActivity`, `ObservationOptions`, `StallPolicy`, `ManagedStallOptions` (package root or observability package) | Activity reporting, bounded observation storage and optional stall notifications or managed supervisor handling |
 | `BudgetEnvelope`, `ExecutionBudget`, `DeadlineConstraint` (package root or execution package) | Inherited deadline constraints and budget views |
 | `ApplicationBudget`, `BudgetError` (package root or `application_budget` module) | Durable application-owned reservation, settlement and reconciliation ledger; the host enforces receipts and provides authoritative metering |
@@ -24,13 +24,14 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `Kernel.open_sqlite` | Open SQLite persistence and a handler runtime |
 | `Runtime`, `InProcessRuntime`, `SQLiteKernel`, `ExecutionKernel` | Runtime and persistence interfaces for integrations |
 | `ExecutionCommandV2`, `ExecutionResultV2`, `ExecutionSnapshot`, `ExecutionLease`, `ExecutionError`, `RetryPolicy`, `EffectRecord`, `Event`, `ResultOutboxStatusV2` | Validated execution, effect, event and delivery records |
-| `Handler`, `HandlerContext`, `HandlerEffects`, `registry_revision`, `handler_revision` | Implement and identify handlers and tracked effects |
+| `Handler`, `HandlerContext`, `HandlerEffects`, `registry_revision`, `handler_revision`, `sdk_handler`, `handler_isolation` | Implement and identify handlers, zero-write `budget` property (`checkpoint_budget()` for explicit persistence), lock-free `cancelled()`, per-handler isolation metadata (`"thread"` / `"process"`), and tracked effects |
+| `AgentApp`, `ApplicationSpec`, `AgentSpec`, `AgentHost`, `AgentClient` (agents package) | Experimental declarative multi-agent control runtime, additive `AgentApp.update_config`, sessions, tasks, dependencies, groups and HTTP IPC client/host |
 | `RuntimeHost`, `RuntimeHostHealth`, `RuntimeHostError` | Run workers and transport with a background host and inspect its health |
 | `StopPhase`, `StopReport`, `host.stop_report` | Live, serializable shutdown stages and uncertainty; exported from execution and orchestration packages |
 | `OrchestratorHostTimeoutError` | Compatible `TimeoutError` subclass carrying a shutdown report |
 | `ScriptSpec`, `script_handler`, `script_handlers` | Freeze inline scripts and register the process-only script handler |
-| `Orchestrator` | Explicit Run/task operations, atomic `submit_task`, paged reads, historical revisions, linked continuation, receipts and delivery |
-| `Orchestrator.reopen_run`, `inspect_reopen`, `get_recovery`, `advance_recovery`, `abort_recovery`, `renew_recovery`, `resume_recoveries`, `Orchestrator.upgrade_schema` | Same-Run terminal recovery with generation fencing, durable decision/activation progress, idempotent replay and explicit schema upgrade |
+| `Orchestrator` | Explicit Run/task operations, atomic `submit_task`, paged reads, historical revisions, linked continuation, receipts, delivery, `Orchestrator.mount_agents`, and `Runtime.register_handlers` |
+| `Orchestrator.reopen_run`, `inspect_reopen`, `get_recovery`, `advance_recovery`, `abort_recovery`, `renew_recovery`, `resume_recoveries`, `Orchestrator.upgrade_schema`, `Orchestrator.upgrade_run` | Same-Run terminal recovery with generation fencing, durable decision/activation progress, idempotent replay, schema upgrade, and controlled live run upgrade (`upgrade_run`) |
 | `Orchestrator.apply_managed_operations` | Controlled, atomic task operations, application state and optional subscription cursor update for an active resumed split-store Run; requires host authority and an exclusive lease. See [adoption guide](SPLIT_STORE_ADOPTION.md) |
 | `NotificationInbox`, `InboxLease`, `InboxRecord`, `InboxState` | Durable application acceptance and fenced transactional processing |
 | `RequestResultInbox`, `RequestResultIdentity`, `RequestResultObservation` | Stable request/result correlation with independent transport and explicit caller receipts |
@@ -41,10 +42,10 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `inspect_storage`, `backup_database`, `export_database`, `inspect_storage_usage` (storage module) | Read-only deployment preflight, SQLite backup, SQL export and bounded capacity analysis |
 | `maintenance_lease`, `inspect_maintenance` (storage module) | Exclusive maintenance and coordination status |
 | `upgrade_storage`, `compact_database` (storage_migration module) | Explicit non-overwriting copy conversion and compaction |
-| `RetentionPolicy`, `plan_retention`, `apply_retention` (retention module) | Bounded plans and validated single-store history/event pruning with internal content GC |
+| `RetentionPolicy`, `RetentionPolicy.sliding_window`, `plan_retention`, `apply_retention`, `prune_internal_transport_ledgers`, `prune_storage_lifecycle`, `prune_settled_sidecars` (retention module) | Bounded plans, streaming single-store history/event pruning with internal content GC, Tier-1 idle ledger pruning, and Tier-2 sliding-window lifecycle compaction |
 | `StoreGroupDescriptor`, `snapshot_store_group`, `verify_snapshot`, `restore_snapshot` (storage_snapshots module) | Authenticated declared-component snapshots and read-only restore |
 | `ProvenanceRegistry`, `plan_disposal`, `dispose_run` (provenance module) | Authenticated registry and conservative permanent disposal |
-| `HistoryExpired`, `EventCursorExpired`, `RunDisposed` (orchestrator package) | Distinguish intentional retention/disposal from unknown identities |
+| `HistoryExpired`, `EventCursorExpired`, `RunDisposed`, `CommandReceiptExpired`, `ApplicationStateTooLargeError`, `MAX_APPLICATION_STATE_BYTES` (package root / orchestrator package) | Distinguish intentional retention/disposal/receipt expiry from unknown identities, and enforce the 64 KiB `application_state` budget guardrail |
 | `ContentReadBudget`, `ContentSizeLimitError` (content module) | Shared encoded-byte allowance for composed decoding; size limits remain compatible with `ContentIntegrityError` |
 | `OrchestratorHost`, `OrchestratorHostHealth` | Drive execution, synchronization and notification callbacks in background threads |
 | `canonical_json` | Compare strict JSON content without conflating boolean, integer and float values |
@@ -59,11 +60,18 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `inspect_work_availability`, `WorkAvailabilityReport` | Read-only Run-scoped scheduling reasons; also available as an Orchestrator method |
 | `inspect_cancellation`, `CancellationRecoveryReport`, `ExecutionCancellationReport`, `CancellationFact` | Read-only phase and generation evidence; also available as an Orchestrator method |
 | `CancellationJournal`, `inspect_cancellation_journal`, `CancellationReceipt` (execution package) | Explicit, separate durable cancellation evidence component and its read-only reader |
+| `MountedAgents`, `SUPPORTED_METRICS`, `SUPPORTED_ACTIONS` (package root / agents package) | Shared-engine agent mounting (`Orchestrator.mount_agents` / `Dispatcher.mount_agents`) and programmable supervision metrics and actions |
 
-This table describes the current `0.7.3` candidate tree; it is not an API
-inventory of the released 0.7.2 artifact. See
+This table describes the `0.8.0` release interfaces; it is not an API
+inventory of an earlier released artifact. See
 [development-tree integration](SDK_DEVELOPMENT_INTEGRATION.md) before relying
 on newer interfaces or schema versions.
+
+`Runtime` / `Kernel.open_sqlite` accept `managed_delivery=False` by default.
+Setting it to `True` requires file-backed thread isolation and excludes an
+explicit `delivery_activation`. AgentApp enables SDK-owned delivery; preserve
+the companion `.delivery.sqlite3` journal across restarts. Missing journals
+with existing Kernel executions are rejected rather than recreated or migrated.
 
 `ApplicationBudget` is separate from Kernel claim budgets. For an existing Run,
 `import_legacy()` requires the host's authoritative settled usage, the complete
@@ -81,6 +89,20 @@ archive settled records in bounded batches while preserving request replay.
 The host must also maintain a trustworthy deadline
 clock, including across downtime; the stored clock watermark cannot detect a
 rollback that occurs before a later observation.
+
+`reserve_group()` atomically reserves the same bound in the explicitly supplied
+scopes, up to 64 distinct owners. The host supplies the complete scope set;
+the ledger does not discover ancestors or verify provider limits. The first
+successful commit returns `spend_authorized=True`; a replay never authorizes
+another operation. `settle_group()` records an actual amount no greater than
+the reservation, or `None` for an unknown outcome. `reconcile_group()` resolves
+an unknown only when the host has authoritative usage. Use these group methods
+for grouped reservations: individual settlement and archival do not process
+them. Group entries remain in each scope's unarchived history and therefore
+count toward its 10,000-record limit. Grouped reservations use budget schema 4;
+earlier schemas are upgraded on open, and earlier SDK versions cannot open the
+upgraded ledger. This facility is not connected to Agent token limits and does
+not itself enforce a provider-side limit.
 
 See [execution activity and supervision](EXECUTION_OBSERVABILITY.md) for task
 reads, handler activity, child calls and managed stall handlers. These are
@@ -122,7 +144,7 @@ are separate identities:
 
 - Execution command/result contracts use `SCHEMA_VERSION = 2`. Unknown fields,
   invalid JSON values and conflicting identities are rejected.
-- Kernel SQLite storage uses schema 12 with its `kernel_schema_meta` marker.
+- Kernel SQLite storage uses schema 19 with its `kernel_schema_meta` marker.
   The current development tree uses Orchestrator schema 6 and `sdk_*` tables;
   supported earlier schema 2/3 stores require an explicit copy upgrade.
   Older unversioned Orchestrator databases are incompatible and are not migrated
@@ -225,3 +247,27 @@ for history growth and full-snapshot costs.
 
 Storage lifecycle APIs are development capabilities with explicit scope limits; see
 [storage retention and maintenance](STORAGE_RETENTION.md) before using destructive operations.
+
+### Recovering an orphaned budget sampling guard
+
+`SQLiteKernel.recover_orphan_budget_sample(credential, disposition=...)` accepts
+an exact host-attested disposition containing `run_id`, `kernel_store_id`,
+`token`, `execution_id`, `attempt`, `fence`, `terminal_state`,
+`sampled_wall_upper_bound`, `cleanup_evidence`, and `clock_evidence`. The
+configured authority verifier must authenticate a non-null credential, return
+that exact object as `sampling_recovery`, and grant
+`(run_id, "kernel:recover_sample")`. For an execution without a managed
+membership, `run_id` is its immutable command's `correlation_id` namespace;
+it need not be an SDK segment identifier.
+
+The host must establish that the exact sampler has stopped and provide a
+finite conservative upper bound covering any wall time that sampler could have
+observed, with evidence of clock continuity. Terminal state or the current wall
+clock alone does not establish this bound. A host reboot may prove process
+cleanup but does not itself prove the clock bound. Unknown cleanup or clock
+continuity must remain unresolved.
+
+Recovery atomically records a `budget_sample_recovered` execution event,
+advances the shared clock floor, and removes only the exact guard. The event is
+recovery evidence, not a sample ACK; a later ACK for that token is rejected.
+An exact replay is idempotent, while a different disposition is refused.

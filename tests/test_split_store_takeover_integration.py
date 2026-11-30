@@ -56,7 +56,7 @@ def exercise_takeover(orchestrator_path, kernel_path, manifest):
         decision = dict(db.execute("SELECT * FROM sdk_revision_decisions WHERE operation_id='adopt'").fetchone())
     envelope.update(decision_id="adopt", operation_id="adopt", barrier_operation_id="adopt", run_id="legacy",
         orchestrator_store_id=operation["orchestrator_store_id"], orchestrator_incarnation=operation["orchestrator_incarnation"],
-        kernel_store_id=operation["kernel_store_id"], source_revision=0, source_generation=0, source_control_epoch=2,
+        kernel_store_id=operation["kernel_store_id"], source_revision=decision["source_revision"], source_generation=0, source_control_epoch=2,
         target_generation=1, deployment={"handler": "v2"}, revision={"v": 2},
         source_application_state=json.loads(decision["source_application_state"]),
         target_application_state=json.loads(decision["target_application_state"]), content_pages={},
@@ -166,12 +166,10 @@ class SplitStoreTakeoverIntegrationTests(unittest.TestCase):
                 registry_revision='host-supplied', correlation_id='legacy', causation_id=None, handler_id='handler',
                 handler_contract_version=1, retry_policy=RetryPolicy(), timeout_seconds=1, payload={})
             kernel.submit(command)
+            sdk.create_run('legacy', command_id='create', definition={})
+            sdk.apply_operations('legacy', command_id='waiting', expected_revision=0,
+                operations=[], application_state={'wait': 'pending'})
             with sdk._transaction() as db:
-                db.execute("INSERT INTO sdk_runs VALUES('legacy',0,'running')")
-                state = {'run_id': 'legacy', 'revision': 0, 'state': 'running', 'generation': 0,
-                         'input': None, 'definition': {}, 'application_state': {'wait': 'pending'},
-                         'tasks': {}, 'waits': {}, 'signals': {}}
-                sdk._save(db, state)
                 identity = db.execute('SELECT store_id,incarnation FROM sdk_storage_identity').fetchone()
             manifest = {'operation_id': 'adopt', 'run_id': 'legacy', 'kernel_store_id': kernel.kernel_store_identity(),
                 'orchestrator_store_id': identity[0], 'orchestrator_incarnation': identity[1], 'generation': 0,
@@ -180,6 +178,6 @@ class SplitStoreTakeoverIntegrationTests(unittest.TestCase):
                 'claims_source': 'fixture', 'max_claims': 7, 'deadline_at': deadline,
                 'isolation_lease_id': 'fixture-lease', 'isolation_expires_at': deadline, 'isolation_held': True}
             kernel.close()
-            _adopt_in_process(opath, kpath, manifest, False, Sink())
-            _revise_in_process(opath, kpath, manifest, 'commit', Sink())
+            _adopt_in_process(opath, kpath, manifest, False, Sink(), source_revision=1)
+            _revise_in_process(opath, kpath, manifest, 'commit', Sink(), source_revision=1)
             exercise_takeover(opath, kpath, manifest)
