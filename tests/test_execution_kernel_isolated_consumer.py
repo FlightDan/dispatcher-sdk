@@ -25,7 +25,7 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
     """Prove the Kernel can be packaged and consumed without Dispatcher code."""
 
     def assert_wheel_metadata(self, wheel: Path) -> set[str]:
-        self.assertTrue(wheel.name.startswith("dispatcher_sdk-0.8.0-"))
+        self.assertTrue(wheel.name.startswith("dispatcher_sdk-0.8.1-"))
         with zipfile.ZipFile(wheel) as archive:
             self.assertIn("dispatcher_sdk/py.typed", archive.namelist())
             packaged_python = {name for name in archive.namelist() if name.endswith(".py")}
@@ -33,7 +33,7 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                                  if name.endswith(".dist-info/METADATA"))
             metadata = email.message_from_bytes(archive.read(metadata_name))
             self.assertEqual(metadata["Name"], "dispatcher-sdk")
-            self.assertEqual(metadata["Version"], "0.8.0")
+            self.assertEqual(metadata["Version"], "0.8.1")
             requirements = metadata.get_all("Requires-Dist", [])
             self.assertEqual(len(requirements), 2)
             self.assertEqual(set(metadata.get_all("Provides-Extra")), {"agents", "opensandbox"})
@@ -362,7 +362,7 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                     import importlib.util
                     import dispatcher_sdk
                     from importlib.metadata import version
-                    assert version("dispatcher-sdk") == "0.8.0"
+                    assert version("dispatcher-sdk") == "0.8.1"
                     assert importlib.util.find_spec("agent_dispatcher") is None
                     assert importlib.util.find_spec("agent_dispatcher_sdk") is None
                     assert not any(name.startswith("dispatcher_sdk.")

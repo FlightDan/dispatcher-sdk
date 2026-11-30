@@ -44,7 +44,7 @@ Dispatcher 在 Python 应用中运行函数和脚本，控制超时与取消，�
 - SDK 不能撤销已经发生的写入或 API 调用。结果不确定时必须先核对再恢复；不能保证任意操作只发生一次。
 - `Dispatcher` 内置收件箱负责通知的持久化接收和去重。业务回调仍为至少一次调用；外部请求需要幂等键。本地业务 SQL 可用 `consume_results` 与消费标记一起提交。
 
-当前工作区版本为 `0.8.0`，要求 Python 3.10+。是否正式发布请查看
+当前工作区版本为 `0.8.1`，要求 Python 3.10+。是否正式发布请查看
 [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)。真实 ModPort 旧 Run
 接入和宿主验收与 SDK 发布分别核对；请使用与实际安装版本对应的文档。
 Kernel 存储使用 schema 19，Orchestrator 存储使用 schema 6，新建 Settlement Journal 使用 schema 4。旧数据库需要显式升级，

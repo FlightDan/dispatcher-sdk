@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1
+
+- Make the process admission cutoff regression advance a controlled timer so
+  its assertions hold under runner scheduling delays.
+
 ## 0.8.0
 
 - Recover interrupted SQLite settlement writes when reopening a managed Run,
