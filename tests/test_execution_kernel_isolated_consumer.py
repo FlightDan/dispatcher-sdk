@@ -247,31 +247,45 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
             runner = installed_suite / "run_installed_tests.py"
             runner.write_text(textwrap.dedent("""
                 import faulthandler
+                import json
                 import os
+                from pathlib import Path
                 import sys
                 import time
                 import traceback
                 import unittest
 
                 class RetainedResult(unittest.TextTestResult):
+                    def __init__(self, *args, progress=None, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        self.progress = progress
+
                     def startTest(self, test):
                         super().startTest(test)
                         self.started = time.perf_counter()
                         self.stream.writeln("Test began: " + test.id() +
                                             " monotonic=" + str(self.started))
                         self.stream.flush()
+                        self.progress("test_started", test=test.id(),
+                                      monotonic=self.started, wall_time=time.time())
                         # Keep the original test and suite deadlines intact,
                         # but retain all Python stacks if this test stalls.
                         faulthandler.dump_traceback_later(120, repeat=True)
 
                     def stopTest(self, test):
                         faulthandler.cancel_dump_traceback_later()
+                        elapsed = time.perf_counter() - self.started
                         self.stream.writeln("Test elapsed: " + test.id() +
-                                            " seconds=" + str(time.perf_counter() - self.started))
+                                            " seconds=" + str(elapsed))
                         self.stream.flush()
+                        self.progress("test_finished", test=test.id(),
+                                      elapsed_seconds=elapsed, wall_time=time.time())
                         super().stopTest(test)
 
                     def report(self, test, error):
+                        rendered = "".join(traceback.format_exception(*error))
+                        self.progress("test_failure", test=test.id(),
+                                      traceback=rendered, wall_time=time.time())
                         self.stream.writeln("Immediate traceback: " + test.id())
                         traceback.print_exception(*error, file=self.stream)
                         self.stream.flush()
@@ -290,19 +304,36 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                             self.report(subtest, error)
 
                 if __name__ == "__main__":
+                    progress_path = Path(sys.argv[1])
+                    progress_path.parent.mkdir(parents=True, exist_ok=True)
+                    progress_stream = open(progress_path, "a", encoding="utf-8", buffering=1)
+                    def progress(event, **fields):
+                        progress_stream.write(json.dumps(
+                            {"event": event, **fields}, sort_keys=True) + "\\n")
+                        progress_stream.flush()
                     sys.stderr.write("Installed suite PID: " + str(os.getpid()) + "\\n")
+                    sys.stderr.write("Installed suite progress: " + str(progress_path) + "\\n")
                     sys.stderr.flush()
                     suite = unittest.defaultTestLoader.discover("tests")
                     if suite.countTestCases() == 0:
                         raise RuntimeError("installed test discovery returned no tests")
-                    result = unittest.TextTestRunner(verbosity=2, resultclass=RetainedResult).run(suite)
+                    progress("suite_started", pid=os.getpid(),
+                             test_count=suite.countTestCases(), wall_time=time.time())
+                    result = unittest.TextTestRunner(verbosity=2,
+                        resultclass=lambda *args, **kwargs: RetainedResult(
+                            *args, progress=progress, **kwargs)).run(suite)
                     # Preserve stacks if non-daemon threads prevent interpreter
                     # shutdown after the unittest summary. This watchdog does
                     # not change the original suite or outer timeout.
                     faulthandler.dump_traceback_later(30, repeat=True)
+                    progress("suite_finished", successful=result.wasSuccessful(),
+                             tests_run=result.testsRun, wall_time=time.time())
+                    progress_stream.close()
                     sys.exit(0 if result.wasSuccessful() else 1)
                 """), encoding="utf-8")
-            self._run([str(interpreter), "-X", "faulthandler", str(runner)],
+            installed_suite_progress = evidence / "installed-suite" / "progress.jsonl"
+            self._run([str(interpreter), "-X", "faulthandler", str(runner),
+                       str(installed_suite_progress)],
                       # This runs the complete installed suite, including SQLite
                       # FULL durability fixtures; it needs its own suite budget.
                       cwd=installed_suite, timeout=2700,

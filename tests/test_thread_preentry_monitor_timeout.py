@@ -33,7 +33,16 @@ class ThreadPreentryMonitorTimeoutTests(unittest.TestCase):
             ExecutionError('execution_deadline_exhausted', 'expired', True, {}))
 
     def expire(self):
-        time.sleep(max(0, self.budget.deadline_monotonic() - time.monotonic()) + .01)
+        cutoff = self.budget.constraints[0].work_deadline_at
+        wait_until = time.monotonic() + 2
+        while True:
+            view = self.budget.view()
+            self.assertEqual('trusted', view.clock_status, view)
+            self.assertIsNotNone(view.observed_at)
+            if view.observed_at >= cutoff:
+                return
+            self.assertLess(time.monotonic(), wait_until, (cutoff, view))
+            time.sleep(min(.02, cutoff - view.observed_at))
 
     def decide(self, *, authority=lambda: None, lease=None, budget=None):
         return self.kernel._complete_monitor_timeout(lease or self.lease, self.result,

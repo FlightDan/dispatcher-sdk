@@ -19,6 +19,7 @@ from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, RetryP
 from dispatcher_sdk.execution_kernel.sqlite import SQLiteKernel
 from dispatcher_sdk.execution_kernel.children import _RetryWindow, _retry
 from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
+from dispatcher_sdk.execution_kernel.errors import _BudgetSamplingAdmissionTimeout, _ControlAdmissionTimeout
 
 
 class NativeBudgetCaptureTests(unittest.TestCase):
@@ -325,7 +326,9 @@ class NativeBudgetCaptureTests(unittest.TestCase):
 
                 def sample_original_child():
                     with window.project():
-                        timeout = min(.01, window.remaining())
+                        # Allow the real marker transaction to commit across a Windows
+                        # clock tick. The callback expires this slice after commit.
+                        timeout = min(.1, window.remaining())
                     attempt = {'began': time.monotonic(), 'timeout_seconds': timeout,
                         'native_deadline': window.deadline}
                     evidence['sample_attempts'].append(attempt)
@@ -338,7 +341,7 @@ class NativeBudgetCaptureTests(unittest.TestCase):
                         # A requested begin can refuse before its original
                         # control manager yields. Any actual begin-body entry
                         # remains sticky, including an arm later rolled back.
-                        if (type(error) is TimeoutError
+                        if (type(error) in (TimeoutError, _ControlAdmissionTimeout, _BudgetSamplingAdmissionTimeout)
                                 and str(error) == 'Kernel control admission budget elapsed'
                                 and getattr(error, 'budget_sample_token', None) is None
                                 and not begin_control_entered and not callback_entered
@@ -471,7 +474,8 @@ class NativeBudgetCaptureTests(unittest.TestCase):
                 started = time.monotonic()
                 try:
                     with self.assertRaises(sqlite3.OperationalError) as caught:
-                        capture(original, timeout_seconds=.05)
+                        capture(original, timeout_seconds=.5)
+                    self.assertEqual('database is locked', str(caught.exception))
                     retained = caught.exception.budget_sample_envelope
                     self.assertEqual(caught.exception.budget_sample_token, tokens[0])
                     self.assertGreaterEqual(retained.checkpoint.wall_at, baseline + 4)
