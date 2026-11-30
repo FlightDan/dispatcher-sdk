@@ -60,6 +60,31 @@ class FreshProvenanceJournalTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(legacy)) as db, db:
             self.assertEqual(db.execute('SELECT version FROM settlement_meta').fetchone(), (4,))
 
+    def test_reopen_recovers_hot_rollback_journal(self):
+        original = self.create()
+        code = r'''
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute('PRAGMA synchronous=FULL')
+db.execute('PRAGMA cache_size=1')
+db.execute('BEGIN IMMEDIATE')
+db.execute("UPDATE settlement_intent_binding SET runtime_source_id='uncommitted'")
+db.execute('CREATE TABLE crash_spill(data BLOB)')
+for _ in range(32):
+    db.execute('INSERT INTO crash_spill VALUES (zeroblob(16384))')
+os._exit(0)
+'''
+        child = subprocess.run([sys.executable, '-c', code, str(self.path)],
+                               timeout=10, capture_output=True, text=True)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        # Cache spilling writes SQLite's rollback header before the abrupt exit.
+        # Prove the journal needs recovery without altering the crash state.
+        with contextlib.closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly database'):
+                db.execute('SELECT name FROM sqlite_master').fetchall()
+        self.assertEqual(self.create(), original)
+        self.assertFalse(Path(str(self.path) + '-journal').exists())
+
     def test_new_journal_requires_empty_kernel_history(self):
         self.kernel._connection.execute(
             "INSERT INTO kernel_executions(execution_id,idempotency_key,registry_revision,command_json,"

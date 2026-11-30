@@ -989,13 +989,17 @@ class SettlementJournal:
                 info = os.lstat(journal.path)
                 if not stat.S_ISREG(info.st_mode) or not info.st_ino:
                     raise SettlementBindingError('settlement journal physical identity is unavailable')
-                connection = _open_intent_connection(journal.path, 'ro', deadline,
+                # SQLite may need to roll back an interrupted write before its
+                # first read. Keep the validation SQL query-only.
+                connection = _open_intent_connection(journal.path, 'rw', deadline,
                     expected_identity=(info.st_dev, info.st_ino))
                 try:
                     connection.row_factory = sqlite3.Row
                     connection.execute('PRAGMA query_only=ON')
                     connection.execute('BEGIN')
-                    if journal._validate(connection) != 8:
+                    version = retry_sqlite_admission(lambda: journal._validate(connection),
+                        deadline=deadline, expired=SettlementBusyError('settlement creation budget elapsed'))
+                    if version != 8:
                         raise SettlementBindingError('settlement journal requires v8')
                     rows = connection.execute(
                         "SELECT CASE WHEN typeof(kernel_store_id)='text' AND length(CAST(kernel_store_id AS BLOB))<=4096 THEN kernel_store_id END,"
