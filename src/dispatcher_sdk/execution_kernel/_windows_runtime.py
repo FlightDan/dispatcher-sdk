@@ -949,7 +949,11 @@ def invoke_windows_handler(
                     if budget_envelope is None:
                         deadline = watchdog.business_deadline(command.timeout_seconds)
                 if entry is None and (root / "entered.json").exists():
-                    entry = json.loads((root / "entered.json").read_text(encoding="utf-8"))
+                    entered = read_publication(root / "entered.json")
+                    if entered is unavailable:
+                        time.sleep(_POLL_SECONDS)
+                        continue
+                    entry = entered
                     handle.preserve_worker(entry["worker_pid"])
                     actual = BudgetEnvelope.from_dict(entry["budget_envelope"])
                     if budget_envelope is not None:

@@ -68,7 +68,7 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                 self.assertEqual('supervisor_completion' in evidence, expected)
 
     def test_windows_mocked_job_only_accepts_timed_return_after_close(self):
-        for mode in ('timely', 'missing_return', 'close_failure', 'watchdog_timeout',
+        for mode in ('timely', 'entry_sharing_retry', 'missing_return', 'close_failure', 'watchdog_timeout',
                      'watchdog_clock_unknown', 'watchdog_startup_expired', 'watchdog_startup_returned',
                      'watchdog_delayed_return', 'watchdog_unreadable', 'timestamp_missing', 'timestamp_invalid', 'timestamp_nan'):
             with self.subTest(mode=mode):
@@ -149,6 +149,10 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                     def close(self): pass
                 read_text = Path.read_text
                 def read_publication(path, *args, **kwargs):
+                    if (mode == 'entry_sharing_retry' and path.name == 'entered.json'
+                            and 'entry_read_denied' not in events):
+                        events.append('entry_read_denied')
+                        raise PermissionError(13, 'entry publication open denied', str(path))
                     if path.name == 'returned.json' and 'close' in events:
                         events.append('return_observed_after_close')
                     if mode == 'watchdog_unreadable' and path.name == 'returned.json':
@@ -161,6 +165,7 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                      patch.object(_windows_runtime, '_Watchdog', Watchdog):
                     kwargs = dict(db_path='/unused/db', handler=windows_test_handler, command=command,
                         lease=lease, now=None, start_timeout=5,
+                        on_entered=lambda packet: events.append(('entered', packet['worker_pid'])),
                         on_cleanup_confirmed=lambda: events.append('cleanup'),
                         on_phase=lambda phase, details: events.append(phase))
                     if mode == 'close_failure':
@@ -249,11 +254,16 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                     self.assertEqual(retained.payload['kind'], 'completion_time_unknown')
                                     self.assertEqual(retained.payload['outcome']['supervisor_return_observation'],
                                                      result['supervisor_return_observation'])
-                if mode in ('timely', 'watchdog_timeout'):
+                if mode in ('timely', 'entry_sharing_retry', 'watchdog_timeout'):
                     self.assertLess(events.index('close'), events.index('supervisor_result_accepted'))
                     self.assertLess(events.index('cleanup'), events.index('supervisor_result_accepted'))
                 else:
                     self.assertNotIn('supervisor_result_accepted', events)
+                if mode == 'entry_sharing_retry':
+                    self.assertLess(events.index('entry_read_denied'), events.index('worker_publication_read_deferred'))
+                    self.assertEqual(events.count(('entered', 7)), 1)
+                    self.assertLess(events.index('worker_publication_read_deferred'), events.index(('entered', 7)))
+                    self.assertLess(events.index(('entered', 7)), events.index('cleanup'))
                 if mode in ('watchdog_delayed_return', 'watchdog_unreadable'):
                     self.assertLess(events.index('delayed_return'), events.index('terminate'))
                     self.assertLess(events.index('terminate'), events.index('close'))

@@ -2,6 +2,10 @@
 
 ## 0.8.0
 
+- Recover interrupted SQLite settlement writes when reopening a managed Run,
+  preserving the original invocation and its committed result.
+- Retry temporary Windows worker entry-file read refusals within the existing
+  watchdog deadline before accepting a handler result.
 - Add declarative Agent Control (`dispatcher_sdk.agents`, `AgentApp`,
   `ApplicationSpec`, `AgentHost`, `AgentClient`, `dispatcher-agents` CLI):
   task and service invocations, automatic dependency graphs, dynamic groups,
