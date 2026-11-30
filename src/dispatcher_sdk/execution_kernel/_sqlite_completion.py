@@ -2449,8 +2449,10 @@ class ExecutionCompletionMixin:
             ).fetchone()
             if deadline is not None:
                 managed_deadline_elapsed = deadline is not None and deadline[0] <= timestamp
+            # A validated monitor timeout can prove a later time from elapsed
+            # clock continuity even when the transaction wall clock lags.
             if (_monitor_authority_check is not None and command.deadline_at is not None
-                    and command.deadline_at <= timestamp):
+                    and command.deadline_at <= max(timestamp, result.completed_at)):
                 managed_deadline_elapsed = True
             # No callable was admitted and the original execution cutoff is
             # exhausted. A retry cannot obtain a new entry budget here.

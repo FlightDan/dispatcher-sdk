@@ -1,5 +1,6 @@
 """Live monitor timeout authority must fence effects and budget samples."""
 import contextlib
+from dataclasses import replace
 import sqlite3
 import tempfile
 import threading
@@ -8,9 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from dispatcher_sdk.execution_kernel import SQLiteKernel
 from dispatcher_sdk.execution_kernel.budget_capture import _KernelBudgetCapture
 from dispatcher_sdk.execution_kernel.context import HandlerContext
-from dispatcher_sdk.execution_kernel.contracts import RetryPolicy
+from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, ExecutionError, ExecutionResultV2, RetryPolicy
 from tests import test_runtime_delivery_v8_integration as fixture
 
 
@@ -244,6 +246,31 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
             finally:
                 runtime.close()
                 activation.close(deadline_at=time.monotonic() + 2)
+
+    def test_monitor_timeout_uses_proven_completion_time_for_command_deadline(self):
+        wall = time.time()
+        deadline = wall + 2
+        with tempfile.TemporaryDirectory() as directory, \
+                SQLiteKernel(Path(directory) / 'kernel', now=lambda: wall) as kernel:
+            kernel.submit(ExecutionCommandV2('job', 'job', 'registry', 'corr', None, 'work', 1,
+                RetryPolicy(max_attempts=2, retry_timeouts=True), 5, {}, deadline_at=deadline))
+            lease = kernel.claim_and_start('owner', execution_id='job', lease_seconds=20)
+            pending = kernel.prepare_execution_budget(lease)
+            budget = kernel.confirm_handler_entry(lease, pending.enter_handler(
+                5, origin_id='execution:job', sample=pending.checkpoint))
+            sample = replace(budget.checkpoint, elapsed_at=budget.checkpoint.elapsed_at + 2.5, wall_at=wall)
+            expired = budget.view(sample=sample)
+            self.assertEqual(expired.remaining_work_seconds, 0)
+            self.assertLess(kernel.current_time(), deadline)
+            result = ExecutionResultV2('timeout-result', 'job', 'timed_out', lease.attempt, lease.fence,
+                [], kernel.get('job').started_at, expired.observed_at, 'corr', None, None,
+                ExecutionError('execution_deadline_exhausted', 'expired', True, {}))
+            with patch('dispatcher_sdk.execution_kernel._sqlite_completion.sample_clock', return_value=sample):
+                current = kernel._complete_monitor_timeout(lease, result, budget_envelope=budget,
+                    authority_check=lambda: None, strict_deadline=time.monotonic() + .1)
+            self.assertEqual(current.state, 'timed_out')
+            self.assertEqual(current.result, result)
+            self.assertIsNone(kernel.claim_and_start('other', execution_id='job'))
 
     def test_unresolved_foreign_budget_sample_blocks_timeout_decision(self):
         state = {}

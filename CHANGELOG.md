@@ -6,6 +6,8 @@
   preserving the original invocation and its committed result.
 - Retry temporary Windows worker entry-file read refusals within the existing
   watchdog deadline before accepting a handler result.
+- Prevent a monitor timeout from retrying a command whose deadline has passed
+  according to its validated elapsed clock.
 - Add declarative Agent Control (`dispatcher_sdk.agents`, `AgentApp`,
   `ApplicationSpec`, `AgentHost`, `AgentClient`, `dispatcher-agents` CLI):
   task and service invocations, automatic dependency graphs, dynamic groups,
