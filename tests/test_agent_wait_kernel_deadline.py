@@ -1,4 +1,5 @@
 """Wait admission must not get stuck behind a real Kernel state reader."""
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -76,7 +77,7 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
             def hold_kernel():
                 if lock_kind in {'sqlite', 'orchestrator'}:
                     path = app.store.path if lock_kind == 'sqlite' else app.orchestrator.db_path
-                    with sqlite3.connect(path, timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(path, timeout=1)) as db, db:
                         try:
                             db.execute('BEGIN IMMEDIATE')
                             record('writer_held')

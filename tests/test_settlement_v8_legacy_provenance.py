@@ -1,4 +1,5 @@
 """Explicit v4 copy provenance is immutable and never inferred for v7."""
+import contextlib
 import sqlite3
 import tempfile
 import time
@@ -25,7 +26,7 @@ class LegacyProvenanceTests(unittest.TestCase):
             activation = SettlementIntentActivation.open_provenance_delivery(target, **binding, deadline_at=time.monotonic()+2)
             try:
                 # Later diagnostics are never the source of recovery authority.
-                with sqlite3.connect(target) as db:
+                with contextlib.closing(sqlite3.connect(target)) as db, db:
                     db.execute("UPDATE settlement_records SET evidence_json=? WHERE execution_id='a'", ('{"authority":"changed"}',))
                 first = activation.next_copied_legacy(deadline_at=time.monotonic()+2)
                 self.assertEqual(first['original'], originals[0])
@@ -40,7 +41,7 @@ class LegacyProvenanceTests(unittest.TestCase):
                 self.assertEqual(settled['revision'], 2)
                 with self.assertRaises(SettlementConflictError):
                     activation.settle_copied_legacy(first['original'], 'recorded', {}, expected_revision=1, deadline_at=time.monotonic()+2)
-                with sqlite3.connect(target) as db:
+                with contextlib.closing(sqlite3.connect(target)) as db, db:
                     db.execute("UPDATE settlement_records SET payload_json='{}' WHERE execution_id='b'")
                 self.assertEqual(activation.next_copied_legacy(after_rowid=first['cursor'], deadline_at=time.monotonic()+2)['error'], 'invalid_or_oversized')
                 with self.assertRaises(SettlementConflictError):
@@ -66,7 +67,7 @@ class LegacyProvenanceTests(unittest.TestCase):
                 credential=None, verify_host=lambda *_: True, timeout_seconds=5)
             activation = SettlementIntentActivation.open_provenance_delivery(target, **binding, deadline_at=time.monotonic()+2)
             try:
-                with sqlite3.connect(target) as db:
+                with contextlib.closing(sqlite3.connect(target)) as db, db:
                     db.execute("DELETE FROM settlement_records WHERE execution_id='missing'")
                     db.execute("UPDATE settlement_records SET state='recorded' WHERE execution_id='terminal'")
                     db.execute("UPDATE settlement_records SET state='recovery_required' WHERE execution_id='current-recovery'")
@@ -109,7 +110,7 @@ class LegacyProvenanceTests(unittest.TestCase):
                 provenance = activation.inspect_legacy_provenance(lease,deadline_at=time.monotonic()+2)
                 self.assertEqual(provenance['original'],original)
                 self.assertEqual(provenance['current'],original)
-                with sqlite3.connect(target) as db:
+                with contextlib.closing(sqlite3.connect(target)) as db, db:
                     for sql in ('DELETE FROM settlement_legacy_provenance',
                                 "UPDATE settlement_legacy_provenance SET evidence_json='{}'",
                                 'INSERT INTO settlement_legacy_provenance SELECT * FROM settlement_legacy_provenance'):

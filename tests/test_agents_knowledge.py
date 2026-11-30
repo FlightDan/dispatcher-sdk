@@ -1,3 +1,4 @@
+import contextlib
 import math
 from pathlib import Path
 import sqlite3
@@ -151,11 +152,11 @@ class KnowledgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported knowledge schema"):
                 self.store.read("rules")
         self.assertEqual(observed, [[(1,)], [(1,)]])
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("SELECT version FROM knowledge_schema").fetchall(), [(1,)])
         self.assertEqual(KnowledgeStore(self.path).path, self.store.path)
         foreign = Path(self.temp.name) / "foreign.sqlite"
-        with sqlite3.connect(foreign) as db:
+        with contextlib.closing(sqlite3.connect(foreign)) as db, db:
             db.execute("CREATE TABLE unrelated (value TEXT)")
         with self.assertRaises(ValueError):
             KnowledgeStore(foreign)

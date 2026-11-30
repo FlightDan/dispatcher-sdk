@@ -1,4 +1,5 @@
 """A transient completion admission must not strand an on-time result."""
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -320,7 +321,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                 ready = threading.Event()
                 def hold():
                     try:
-                        with sqlite3.connect(runtime.kernel.db_path) as connection:
+                        with contextlib.closing(sqlite3.connect(runtime.kernel.db_path)) as connection, connection:
                             connection.execute('BEGIN IMMEDIATE')
                             ready.set()
                             if mode == 'stop':
@@ -363,7 +364,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                 self.assertIsNone(runtime.kernel.get('job').result)
                 if mode == 'unknown':
                     self.assertEqual(len(candidates), 1)
-                    with sqlite3.connect((root / 'kernel.settlements.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
+                    with contextlib.closing(sqlite3.connect((root / 'kernel.settlements.sqlite3').as_uri() + '?mode=ro', uri=True)) as db, db:
                         payload = json.loads(db.execute(
                             'SELECT payload_json FROM settlement_records WHERE execution_id=?', ('job',)).fetchone()[0])
                     self.assertEqual(payload['outcome']['_sdk_completion_decision_error'], {

@@ -3,6 +3,7 @@
 Ownership-specific fixtures explicitly enable delivery; legacy close is covered
 by test_runtime_observation_cleanup without this opt-in.
 """
+import contextlib
 
 import json
 import gc
@@ -56,7 +57,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                         runtime.kernel.close()
                     self.assertIs(sqlite_base._UNKNOWN_KERNEL_TRANSACTIONS[id(runtime.kernel)], runtime.kernel)
                     attested = False
-                    with sqlite3.connect(path) as independent:
+                    with contextlib.closing(sqlite3.connect(path)) as independent, independent:
                         outside = independent.execute(
                             'SELECT execution_id FROM kernel_completion_authority').fetchall()
                     observations.append((visible_on_owner, attested, outside))
@@ -138,7 +139,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                     with self.assertRaises(OSError) as caught:
                         kernel.get_run_control('run')
                     self.assertIs(caught.exception, failure)
-                    with sqlite3.connect(path) as independent:
+                    with contextlib.closing(sqlite3.connect(path)) as independent, independent:
                         independent.execute("UPDATE kernel_run_controls SET max_claims=3 WHERE run_id='run'")
                     self.assertEqual(connection.execute("SELECT max_claims FROM kernel_run_controls WHERE run_id='run'").fetchone()[0], 2)
                     with self.assertRaises(StorageIsolationError):
@@ -458,7 +459,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(errors, [])
                 self.assertNotEqual(runtime.kernel.get('x').state, 'succeeded')
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     self.assertEqual(db.execute('SELECT execution_id FROM kernel_completion_authority').fetchall(), [])
         finally:
             release.set()
@@ -477,7 +478,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                 runtime.submit(command)
                 result = runtime.run_once(execution_id='x')
                 self.assertEqual(result.state, 'succeeded')
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     row = db.execute('SELECT lease_json,fact_json,decision_json,budget_json,clock_json,state '
                         'FROM kernel_completion_authority WHERE execution_id=?', ('x',)).fetchone()
                 self.assertIsNotNone(row)
@@ -529,7 +530,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                     self.assertFalse(worker.is_alive())
                 self.assertEqual(errors, [])
                 self.assertEqual(runtime.kernel.get('x').state, 'cancelled')
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     self.assertEqual(db.execute('SELECT execution_id FROM kernel_completion_authority').fetchall(), [])
             finally:
                 release.set()

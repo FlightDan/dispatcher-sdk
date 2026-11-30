@@ -1,3 +1,4 @@
+import contextlib
 from dataclasses import replace
 from contextlib import contextmanager
 import json
@@ -77,7 +78,7 @@ class SplitPendingTests(unittest.TestCase):
         journal.record_split(lease(2, 2), replace(self.fact, attempt=2, fence=2),
                              replace(self.decision, attempt=2, fence=2), self.budget)
         first = journal.next_split_pending()
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('DELETE FROM settlement_split_receipts WHERE attempt=2')
         with self.assertRaises(SettlementConflictError):
             journal.next_split_pending(after_rowid=first['cursor'])
@@ -85,7 +86,7 @@ class SplitPendingTests(unittest.TestCase):
     def test_size_and_content_share_snapshot_with_concurrent_writer(self):
         journal = self.upgrade()
         original = journal.record_split(lease(), self.fact, self.decision, self.budget)
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
         actual_connection = journal._connection
         class Intercept:
@@ -96,7 +97,7 @@ class SplitPendingTests(unittest.TestCase):
             def execute(self, sql, *args):
                 if sql.startswith('SELECT r.*,s.decision_json') and not self.updated:
                     self.updated = True
-                    with sqlite3.connect(self_path) as writer:
+                    with contextlib.closing(sqlite3.connect(self_path)) as writer, writer:
                         writer.execute('UPDATE settlement_records SET evidence_json=?', ('{"later":"' + 'x' * 10000 + '"}',))
                 return self.connection.execute(sql, *args)
 
@@ -117,7 +118,7 @@ class SplitPendingTests(unittest.TestCase):
         journal.record_split(lease(), self.fact, self.decision, self.budget)
         for column in ('attempt', 'fence', 'revision', 'created_at', 'updated_at'):
             with self.subTest(column=column):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('PRAGMA ignore_check_constraints=ON')
                     previous = db.execute(f'SELECT {column} FROM settlement_records').fetchone()[0]
                     db.execute(f'UPDATE settlement_records SET {column}=?', ('x' * 1_000_000,))
@@ -126,7 +127,7 @@ class SplitPendingTests(unittest.TestCase):
                         with self.assertRaises(SettlementConflictError):
                             journal.next_split_pending(max_bytes=bound)
                 finally:
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE settlement_records SET {column}=?', (previous,))
 
     def test_legacy_identity_and_deferred_shape_are_validated(self):
@@ -135,22 +136,22 @@ class SplitPendingTests(unittest.TestCase):
         for column, value in (('lease_json', replace(lease(), fence=2).to_dict()),
                               ('payload_json', replace(self.fact, attempt=2).to_dict())):
             with self.subTest(column=column):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     old = db.execute(f'SELECT {column} FROM settlement_records').fetchone()[0]
                     db.execute(f'UPDATE settlement_records SET {column}=?', (json.dumps(value),))
                 try:
                     with self.assertRaises(SettlementConflictError):
                         journal.next_split_pending()
                 finally:
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE settlement_records SET {column}=?', (old,))
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute("UPDATE settlement_records SET payload_kind='deferred',payload_json=?",
                        (json.dumps({'kind': 'custom', 'outcome': {'anything': True}}),))
         receipt = journal.next_split_pending()['receipt']
         self.assertEqual(receipt['deferred'], {'kind': 'custom', 'outcome': {'anything': True}})
         self.assertNotIn('split', receipt)
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('UPDATE settlement_records SET payload_json=?', (json.dumps({'kind': 'custom'}),))
         with self.assertRaises(SettlementConflictError):
             journal.next_split_pending()
@@ -161,7 +162,7 @@ class SplitPendingTests(unittest.TestCase):
         for token in ('NaN', 'Infinity', '-Infinity'):
             for column in ('evidence_json', 'payload_json'):
                 with self.subTest(token=token, column=column):
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         old = db.execute('SELECT payload_kind,payload_json,evidence_json FROM settlement_records').fetchone()
                         if column == 'evidence_json':
                             db.execute('UPDATE settlement_records SET evidence_json=?', ('{"nested":[' + token + ']}',))
@@ -172,7 +173,7 @@ class SplitPendingTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             journal.next_split_pending()
                     finally:
-                        with sqlite3.connect(self.destination) as db:
+                        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                             db.execute('UPDATE settlement_records SET payload_kind=?,payload_json=?,evidence_json=?', old)
 
 

@@ -1,4 +1,5 @@
 """A delivery-marked claim cannot succeed without its atomic witness."""
+import contextlib
 from pathlib import Path
 import json
 import sqlite3
@@ -70,7 +71,7 @@ class MarkedCompletionAuthorityTests(unittest.TestCase):
                 with self.subTest(field=field, value=value):
                     lease = self.claim(name, marked=False)
                     result = make_result(self.kernel, lease)
-                    with sqlite3.connect(self.root / 'kernel') as db:
+                    with contextlib.closing(sqlite3.connect(self.root / 'kernel')) as db, db:
                         raw, = db.execute("SELECT data_json FROM kernel_events WHERE execution_id=? "
                                           "AND event_type='started'", (name,)).fetchone()
                         data = json.loads(raw)
@@ -88,7 +89,7 @@ class MarkedCompletionAuthorityTests(unittest.TestCase):
                 with self.subTest(marked=marked, damage=damage):
                     lease = self.claim(name, marked=marked)
                     result = make_result(self.kernel, lease)
-                    with sqlite3.connect(self.root / 'kernel') as db:
+                    with contextlib.closing(sqlite3.connect(self.root / 'kernel')) as db, db:
                         if damage == 'missing':
                             db.execute("DELETE FROM kernel_events WHERE execution_id=? AND event_type='started'",
                                        (name,))

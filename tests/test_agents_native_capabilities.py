@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from dispatcher_sdk.agents.files import FileTools
 from dispatcher_sdk.agents.opencode import OpenCodeAdapter, OpenCodeConfigurationError
 from dispatcher_sdk.agents.runtime import RuntimeRequest
 
@@ -53,6 +54,7 @@ class NativeCapabilitiesTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             adapter.host_tools_revision = 'other'
 
+    @unittest.skipUnless(FileTools._supported(), 'Linux openat2 required')
     def test_explicit_workspace_mcp_admission_keeps_shell_and_untrusted_servers_denied(self):
         from dispatcher_sdk.agents import AgentApp, ApplicationSpec
         from dispatcher_sdk.agents.application import UnsupportedAgentConfiguration

@@ -1,4 +1,5 @@
 """Kernel CAS exclusion for copied legacy results; no journal authentication."""
+import contextlib
 import concurrent.futures
 import json
 from pathlib import Path
@@ -63,7 +64,7 @@ class CopiedLegacyRecoveryAuthorityTests(unittest.TestCase):
         lease, result = self.claim('damaged', marked=True)
         # This isolated temporary store simulates loss of the marker; the
         # started event must still prevent treating the generation as legacy.
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('DELETE FROM kernel_completion_admissions WHERE execution_id=?', ('damaged',))
         with self.assertRaises(StorageIsolationError):
             self.complete(self.kernel, lease, result)
@@ -71,7 +72,7 @@ class CopiedLegacyRecoveryAuthorityTests(unittest.TestCase):
 
     def test_explicit_null_claim_protocol_is_not_legacy(self):
         lease, result = self.claim('null-protocol')
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             raw, = db.execute("SELECT data_json FROM kernel_events WHERE execution_id=? "
                               "AND event_type='started'", ('null-protocol',)).fetchone()
             data = json.loads(raw)

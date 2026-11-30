@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ class DependencyHostPrimitivesTests(unittest.TestCase):
                 raise RuntimeError('injected initialization failure')
             with self.assertRaisesRegex(RuntimeError, 'injected'):
                 AgentStore(path, _initialize=fail_after_dependency_schema)
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'agent_%'").fetchall(), [])
             AgentStore(path, _initialize=delivery.initialize_dependency_store)
             delivery.preflight_dependency_store(path)
@@ -61,7 +62,7 @@ class DependencyHostPrimitivesTests(unittest.TestCase):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / 'control.sqlite3'
                 AgentStore(path)
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     if mutation == 'constraint':
                         db.execute('DROP TABLE agent_diagnostics')
                         db.execute('''CREATE TABLE agent_diagnostics(
@@ -72,7 +73,7 @@ class DependencyHostPrimitivesTests(unittest.TestCase):
                             BEGIN DELETE FROM agent_diagnostics; END''')
                 with self.assertRaises(delivery.DependencyDeliveryError):
                     delivery.upgrade_dependency_store(temp, from_version=1)
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'agent_dependency_%'").fetchall(), [])
 
     def test_unsealed_work_does_not_block_sealed_delivery(self):

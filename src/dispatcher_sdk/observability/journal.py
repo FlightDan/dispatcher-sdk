@@ -609,6 +609,8 @@ class ObservationJournal:
                 time.sleep(.05)
 
     def enable_read_pool(self) -> None:
+        if os.name == "nt":
+            return
         with self._read_pool_lock:
             self._read_pool_enabled = True
             if self._read_pool_finalizer is None:

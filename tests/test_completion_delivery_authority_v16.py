@@ -1,4 +1,5 @@
 """Kernel-only authority foundation; runtime integration is deliberately separate."""
+import contextlib
 import json
 import os
 import select
@@ -58,7 +59,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
             {'answer': 42} if value is None else value, None)
 
     def facts(self):
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             return db.execute('SELECT registration_json,return_json,decision_json,decision_budget_json,decision_clock_json FROM kernel_completion_delivery_authority').fetchall()
 
     def test_boundary_return_is_sampled_before_serialization_and_effect_collection(self):
@@ -295,7 +296,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
     def test_reader_rejects_oversized_or_malformed_fact(self):
         token, observation = self.capture()
         self.kernel._complete_owned_handler_result(self.owner, self.lease, self.candidate(observation), authority_lock=self.lock, captured_return=token)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE kernel_completion_delivery_authority SET return_json=?', ('[' * 2000 + '0' + ']' * 2000,))
         with self.assertRaises(StorageIsolationError):
             self.kernel._get_completion_delivery_authority('intent', timeout_seconds=.5)
@@ -304,7 +305,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         from dispatcher_sdk.execution_kernel._sqlite_base import encode_json
         token, observation = self.capture()
         self.kernel._complete_owned_handler_result(self.owner, self.lease, self.candidate(observation), authority_lock=self.lock, captured_return=token)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             authority = dict(db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchone())
             old_intent = db.execute('SELECT journal_incarnation_id FROM kernel_completion_intents').fetchone()[0]
@@ -338,13 +339,13 @@ class DeliveryAuthorityTests(unittest.TestCase):
         ])
         for name, table, column, bad, original in cases:
             with self.subTest(name=name):
-                with sqlite3.connect(self.path) as db:
+                with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                     db.execute(f'UPDATE {table} SET {column}=?', (bad,))
                 try:
                     with self.assertRaises(StorageIsolationError):
                         self.kernel._get_completion_delivery_authority('intent', timeout_seconds=.5)
                 finally:
-                    with sqlite3.connect(self.path) as db:
+                    with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                         db.execute(f'UPDATE {table} SET {column}=?', (original,))
         self.assertEqual('intent', self.kernel._get_completion_delivery_authority('intent', timeout_seconds=.5)['registration']['intent_id'])
 
@@ -442,13 +443,13 @@ class DeliveryAuthorityTests(unittest.TestCase):
                 ('kernel_completion_return_witness', 'return_json', '{}', original),
                 ('kernel_completion_return_witness', 'lease_json', '{}', encode_json(self.lease.to_dict()))):
             with self.subTest(table=table, column=column):
-                with sqlite3.connect(self.path) as db:
+                with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                     db.execute(f'UPDATE {table} SET {column}=?', (bad,))
                 try:
                     with self.assertRaises(StorageIsolationError):
                         self.kernel._get_completion_delivery_authority('intent', timeout_seconds=.5)
                 finally:
-                    with sqlite3.connect(self.path) as db:
+                    with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                         db.execute(f'UPDATE {table} SET {column}=?', (original_value,))
         with self.assertRaises(sqlite3.DatabaseError):
             self.kernel._connection.execute('INSERT OR REPLACE INTO kernel_completion_return_witness SELECT * FROM kernel_completion_return_witness')
@@ -460,7 +461,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         token, observation = self.capture()
         tightened = replace(self.budget, constraints=tuple(replace(c, deadline_at=c.deadline_at - 3)
             if c.origin_id == 'execution:job' else c for c in self.budget.constraints))
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE kernel_execution_limits SET envelope_json=? WHERE execution_id=?', (encode_json(tightened.to_dict()), 'job'))
         self.kernel._complete_owned_handler_result(self.owner, self.lease, self.candidate(observation), authority_lock=self.lock, captured_return=token)
         result = self.kernel._get_completion_delivery_authority('intent', timeout_seconds=.5)
@@ -497,7 +498,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         token, observation = self.capture()
         extended = replace(self.budget, constraints=tuple(replace(c, deadline_at=c.deadline_at + 120)
             for c in self.budget.constraints))
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE kernel_execution_limits SET envelope_json=? WHERE execution_id=?', (encode_json(extended.to_dict()), 'job'))
         with self.assertRaises(StorageIsolationError):
             self.kernel._complete_owned_handler_result(self.owner, self.lease, self.candidate(observation),
@@ -519,7 +520,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         projected = observation.envelope.recheckpoint(sample=observation.sample).recheckpoint(sample=decision_clock)
         decision = BudgetEnvelope.from_dict(authority['decision_budget'])
         self.assertGreaterEqual(decision.view(sample=decision_clock).observed_at, projected.checkpoint.wall_at)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             budget = authority['decision_budget']
             clock = authority['decision_clock']
             budget['checkpoint']['wall_at'] -= 10
@@ -559,7 +560,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         token, observation = self.capture()
         self.kernel._complete_owned_handler_result(self.owner, self.lease, self.candidate(observation),
             authority_lock=self.lock, captured_return=token)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             raw = db.execute('SELECT decision_budget_json FROM kernel_completion_delivery_authority').fetchone()[0]
             clock = db.execute('SELECT decision_clock_json FROM kernel_completion_delivery_authority').fetchone()[0]
         for kind in ('missing', 'extended', 'source', 'domain'):
@@ -576,14 +577,14 @@ class DeliveryAuthorityTests(unittest.TestCase):
                     altered['checkpoint']['domain_id'] = 'another-domain'
                     altered_clock['domain_id'] = 'another-domain'
                 encoded, encoded_clock = encode_json(altered), encode_json(altered_clock)
-                with sqlite3.connect(self.path) as db:
+                with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                     db.execute('UPDATE kernel_completion_delivery_authority SET decision_budget_json=?,decision_clock_json=?', (encoded, encoded_clock))
                     db.execute('UPDATE kernel_completion_authority SET budget_json=?,clock_json=?', (encoded, encoded_clock))
                 try:
                     with self.assertRaises(StorageIsolationError):
                         self.kernel._get_completion_delivery_authority('intent', timeout_seconds=.5)
                 finally:
-                    with sqlite3.connect(self.path) as db:
+                    with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                         db.execute('UPDATE kernel_completion_delivery_authority SET decision_budget_json=?,decision_clock_json=?', (raw, clock))
                         db.execute('UPDATE kernel_completion_authority SET budget_json=?,clock_json=?', (raw, clock))
 
@@ -593,7 +594,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         with patch.object(self.kernel, '_terminal', side_effect=RuntimeError('injected terminal failure')):
             with self.assertRaisesRegex(RuntimeError, 'terminal failure'):
                 self.kernel._complete_owned_handler_result(self.owner, self.lease, candidate, authority_lock=self.lock, captured_return=token)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual([], db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchall())
             self.assertEqual([], db.execute('SELECT * FROM kernel_completion_return_witness').fetchall())
             self.assertEqual('running', db.execute("SELECT state FROM kernel_executions WHERE execution_id='job'").fetchone()[0])
@@ -607,9 +608,9 @@ class DeliveryAuthorityTests(unittest.TestCase):
         token, observation = self.capture()
         self.kernel._complete_owned_handler_result(self.owner, self.lease, self.candidate(observation), authority_lock=self.lock, captured_return=token)
         source, target = self.root / 'real-v16', self.root / 'upgraded-v17'
-        with sqlite3.connect(self.path) as original, sqlite3.connect(source) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as original, original, contextlib.closing(sqlite3.connect(source)) as db, db:
             original.backup(db)
-        with sqlite3.connect(source) as db:
+        with contextlib.closing(sqlite3.connect(source)) as db, db:
             db.execute('DROP TABLE kernel_budget_sample_receipts')
             db.execute('DROP TABLE kernel_copied_legacy_witness')
             db.execute('DROP TABLE kernel_completion_return_witness')
@@ -621,7 +622,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
         with maintenance_lease(source, 'tests', 'v16-copy') as lease:
             report = upgrade_storage(source, target, lease=lease)
         self.assertEqual((16, KERNEL_STORAGE_SCHEMA_VERSION), (report['source_version'], report['target_version']))
-        with sqlite3.connect(target) as db:
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
             self.assertEqual(old, db.execute('SELECT return_json FROM kernel_completion_delivery_authority').fetchone()[0])
             self.assertEqual([], db.execute('SELECT * FROM kernel_completion_return_witness').fetchall())
         with SQLiteKernel(target) as migrated:
@@ -630,13 +631,13 @@ class DeliveryAuthorityTests(unittest.TestCase):
 
     def test_v15_copy_does_not_infer_return_fact(self):
         source, target = self.root / 'v15', self.root / 'v16'
-        with sqlite3.connect(source) as db:
+        with contextlib.closing(sqlite3.connect(source)) as db, db:
             db.executescript(KERNEL_SCHEMA_V15)
             db.execute("INSERT INTO kernel_completion_intents VALUES('old','old',1,1,'lease','store','runtime','/journal','incarnation')")
         with maintenance_lease(source, 'tests', 'v15-copy') as lease:
             report = upgrade_storage(source, target, lease=lease)
         self.assertEqual((15, KERNEL_STORAGE_SCHEMA_VERSION), (report['source_version'], report['target_version']))
-        with sqlite3.connect(target) as db:
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
             self.assertEqual(db.execute('SELECT intent_id FROM kernel_completion_intents').fetchall(), [('old',)])
             self.assertEqual(db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchall(), [])
 

@@ -1,4 +1,5 @@
 """Real Kernel storage checks for private pre-entry intent registration."""
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -123,7 +124,7 @@ class CompletionIntentRegistrationTests(unittest.TestCase):
         self.kernel._register_completion_intent(later, **{**self.fields, 'intent_id': 'intent-2'})
         for field in ('attempt', 'fence'):
             with self.subTest(field=field):
-                with sqlite3.connect(self.path) as connection:
+                with contextlib.closing(sqlite3.connect(self.path)) as connection, connection:
                     connection.execute('PRAGMA ignore_check_constraints=ON')
                     connection.execute(f'UPDATE kernel_completion_intents SET {field}=? WHERE intent_id=?',
                                        ('x' * (2 * 1024 * 1024), 'intent-1'))
@@ -137,7 +138,7 @@ class CompletionIntentRegistrationTests(unittest.TestCase):
                     self.kernel._get_completion_intent('intent-1', timeout_seconds=.5)
                 with self.assertRaises(CASConflictError):
                     self.kernel._register_completion_intent(self.lease, **self.fields)
-                with sqlite3.connect(self.path) as connection:
+                with contextlib.closing(sqlite3.connect(self.path)) as connection, connection:
                     connection.execute(f'UPDATE kernel_completion_intents SET {field}=? WHERE intent_id=?',
                                        (getattr(self.lease, field), 'intent-1'))
 

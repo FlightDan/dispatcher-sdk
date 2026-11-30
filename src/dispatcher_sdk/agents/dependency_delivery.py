@@ -126,7 +126,10 @@ def _legacy_structure(db):
                 if indexes(db) != indexes(reference):
                     raise DependencyDeliveryError('incomplete legacy Agent indexes')
         finally:
-            reference.close()
+            try:
+                reference.close()
+            finally:
+                baseline.close()
 
 
 def upgrade_dependency_store(state_dir, *, from_version):

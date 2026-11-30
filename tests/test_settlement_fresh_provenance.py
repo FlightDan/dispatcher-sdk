@@ -1,4 +1,5 @@
 """Fresh v8 journal creation, persistence, and non-destructive reopen."""
+import contextlib
 import os
 from pathlib import Path
 import sqlite3
@@ -36,7 +37,7 @@ class FreshProvenanceJournalTests(unittest.TestCase):
         second = self.create()
         self.assertEqual(first, second)
         self.assertTrue(first['journal_incarnation_id'])
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT version FROM settlement_meta').fetchone(), (8,))
             self.assertEqual(db.execute('SELECT COUNT(*) FROM settlement_legacy_provenance').fetchone(), (0,))
         owner = SettlementIntentActivation.open_provenance_delivery(
@@ -56,7 +57,7 @@ class FreshProvenanceJournalTests(unittest.TestCase):
         SettlementJournal(legacy, source_id='source', kernel_path=self.db)
         with self.assertRaises(SettlementBindingError):
             SettlementJournal.create_or_open_provenance(legacy, **self.args)
-        with sqlite3.connect(legacy) as db:
+        with contextlib.closing(sqlite3.connect(legacy)) as db, db:
             self.assertEqual(db.execute('SELECT version FROM settlement_meta').fetchone(), (4,))
 
     def test_new_journal_requires_empty_kernel_history(self):

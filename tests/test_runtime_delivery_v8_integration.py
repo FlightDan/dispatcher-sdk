@@ -1,3 +1,4 @@
+import contextlib
 import tempfile
 import json
 import sqlite3
@@ -50,7 +51,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 snapshot = runtime.kernel.get('job')
                 self.assertEqual(snapshot.state, 'running')
                 self.assertIsNone(snapshot.result)
-                with sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True) as db:
+                with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                     row = db.execute('SELECT attempt,fence,lease_json,fact_json,decision_json,state '
                         'FROM kernel_completion_authority WHERE execution_id=?', ('job',)).fetchone()
                 self.assertIsNotNone(row)
@@ -68,7 +69,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             finally:
                 runtime.close()
                 activation.close(deadline_at=time.monotonic() + 2)
-            with sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True) as db:
+            with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                 retained = db.execute('SELECT state,fact_json,decision_json FROM kernel_completion_authority '
                     'WHERE execution_id=?', ('job',)).fetchone()
             self.assertEqual(retained[0], 'unknown')
@@ -173,7 +174,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 snapshot = runtime.kernel.get('job')
                 self.assertEqual(snapshot.state, 'failed')
                 self.assertEqual(snapshot.result.error.message, 'committed failure')
-                with sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True) as db:
+                with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                     row = db.execute('SELECT state,decision_json FROM kernel_completion_authority '
                                      'WHERE execution_id=?', ('job',)).fetchone()
                 self.assertEqual(row[0], 'authorized')

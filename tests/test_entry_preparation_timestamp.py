@@ -1,4 +1,5 @@
 """Entry preparation uses the same wall observation as its authority checks."""
+import contextlib
 from pathlib import Path
 from contextlib import nullcontext
 import json
@@ -73,7 +74,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                     budget_envelope=pending, service_spec={'entry_protocol': True, 'guard_budget': True,
                         '_entry_startup_deadline': time.monotonic() + 3})
-                with sqlite3.connect(path, timeout=1) as writer:
+                with contextlib.closing(sqlite3.connect(path, timeout=1)) as writer, writer:
                     writer.execute('BEGIN IMMEDIATE')
                     outcome = _invoke_handler(lambda payload, ctx: self.fail('handler ran'), command, context)
                     writer.rollback()
@@ -144,7 +145,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 facts = json.loads((root / 'capture-ready').read_text())
                 self.assertEqual(facts['constraints'], [])
                 self.assertIsInstance(facts['startup_deadline'], float)
-                with sqlite3.connect(root / 'kernel', timeout=2) as db:
+                with contextlib.closing(sqlite3.connect(root / 'kernel', timeout=2)) as db, db:
                     db.execute('BEGIN IMMEDIATE')
                     (root / 'capture-release').write_text('release')
                     time.sleep(.3)
@@ -202,7 +203,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 try:
                     if not request.wait(3):
                         raise TimeoutError('first capture ACK not reached')
-                    with sqlite3.connect(path, timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(path, timeout=1)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         locked.set()
                         time.sleep(.3)
@@ -261,7 +262,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 try:
                     if not requested.wait(3):
                         raise TimeoutError('first capture not reached')
-                    with sqlite3.connect(root / 'kernel', timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(root / 'kernel', timeout=1)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         locked.set()
                         time.sleep(.3)
@@ -435,7 +436,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 try:
                     if not requested.wait(3):
                         raise TimeoutError('guarded entry not reached')
-                    with sqlite3.connect(root / 'kernel', timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(root / 'kernel', timeout=1)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         locked.set()
                         time.sleep(.3)
@@ -511,7 +512,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 capture = _KernelBudgetCapture(kernel, 'entry')
                 locked = threading.Event()
                 def hold_writer():
-                    with sqlite3.connect(path, timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(path, timeout=1)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         locked.set()
                         time.sleep(.3)
@@ -592,7 +593,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 try:
                     if not requested.wait(3):
                         raise TimeoutError('entry ACK not reached')
-                    with sqlite3.connect(root / 'kernel', timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(root / 'kernel', timeout=1)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         locked.set()
                         time.sleep(.3)

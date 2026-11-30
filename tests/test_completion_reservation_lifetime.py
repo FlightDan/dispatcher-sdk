@@ -1,4 +1,5 @@
 """Writer reservation is non-mutating and retains uncertain physical ownership."""
+import contextlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -22,7 +23,7 @@ class CompletionReservationLifetimeTests(unittest.TestCase):
                 storage_connection._connect_reservation(missing)
             self.assertFalse(missing.exists())
             path = Path(directory) / 'present.sqlite3'
-            with sqlite3.connect(path) as connection:
+            with contextlib.closing(sqlite3.connect(path)) as connection, connection:
                 connection.execute('CREATE TABLE example(value)')
             connection = storage_connection._connect_reservation(path)
             try:
@@ -68,12 +69,12 @@ class CompletionReservationLifetimeTests(unittest.TestCase):
                     self.assertEqual(1, len(readers))
                     self.assertTrue(context._completion_readers_pending())
                     self.assertTrue(readers[0].in_transaction)
-                    with sqlite3.connect(path, timeout=0, isolation_level=None) as competitor:
+                    with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as competitor, competitor:
                         with self.assertRaises(sqlite3.OperationalError):
                             competitor.execute('BEGIN IMMEDIATE')
                 context._drain_completion_readers(time.monotonic() + 1)
                 self.assertFalse(context._completion_readers_pending())
-                with sqlite3.connect(path, timeout=0, isolation_level=None) as competitor:
+                with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as competitor, competitor:
                     competitor.execute('BEGIN IMMEDIATE')
                     competitor.rollback()
             finally:

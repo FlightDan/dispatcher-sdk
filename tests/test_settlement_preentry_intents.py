@@ -1,4 +1,5 @@
 """Explicit pre-entry journal foundation; it does not authorize execution."""
+import contextlib
 from dataclasses import replace
 from pathlib import Path
 import sqlite3
@@ -126,7 +127,7 @@ class PreentryIntentTests(unittest.TestCase):
 
     def test_corrupt_oversize_binding_fails_closed(self):
         self.upgrade()
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute("UPDATE settlement_intent_binding SET kernel_store_id=?", ('x' * 5000,))
         with self.assertRaises(SettlementBindingError): self.open()
 
@@ -182,7 +183,7 @@ class PreentryIntentTests(unittest.TestCase):
 
     def test_oversized_schema_name_is_not_decoded(self):
         journal = self.upgrade()
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('CREATE TABLE "' + 'x' * 100_000 + '" (value INTEGER)')
         open_connection = settlement_module._open_intent_connection
         def checked_open(*args, **kwargs):
@@ -199,7 +200,7 @@ class PreentryIntentTests(unittest.TestCase):
 
     def test_oversized_column_name_is_not_decoded(self):
         journal = self.upgrade()
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('ALTER TABLE settlement_records ADD COLUMN "' + 'x' * 100_000 + '" TEXT')
         open_connection = settlement_module._open_intent_connection
         def checked_open(*args, **kwargs):
@@ -219,14 +220,14 @@ class PreentryIntentTests(unittest.TestCase):
         journal.record_preentry_intent('intent', lease())
         for column in ('attempt', 'fence', 'created_at'):
             with self.subTest(column=column):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('PRAGMA ignore_check_constraints=ON')
                     db.execute('UPDATE settlement_preentry_intents SET ' + column + '=? WHERE intent_id=?',
                                (sqlite3.Binary(b'x' * 1_000_000), 'intent'))
                 value = journal.inspect_preentry_intent('intent', max_bytes=4096)
                 self.assertTrue(value['oversized'])
                 self.assertGreater(value['required_bytes'], 1_000_000)
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('UPDATE settlement_preentry_intents SET ' + column + '=? WHERE intent_id=?',
                                (1 if column != 'created_at' else 1.0, 'intent'))
 
@@ -245,14 +246,14 @@ class PreentryIntentTests(unittest.TestCase):
 
         for field, original in (('source_id', 'source'), ('kernel_path', str(self.kernel))):
             with self.subTest(field=field):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('UPDATE settlement_meta SET ' + field + '=?', ('x' * 1_000_000,))
                 try:
                     with patch.object(settlement_module, '_open_intent_connection', side_effect=checked_open):
                         with self.assertRaises(SettlementBindingError):
                             journal.inspect_preentry_intent('absent', timeout_seconds=1)
                 finally:
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute('UPDATE settlement_meta SET ' + field + '=?', (original,))
 
     def test_close_error_does_not_mask_original_interrupt(self):
@@ -293,7 +294,7 @@ class PreentryIntentTests(unittest.TestCase):
     def test_invalid_short_numeric_type_is_rejected(self):
         journal = self.upgrade()
         journal.record_preentry_intent('intent', lease())
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute("UPDATE settlement_preentry_intents SET created_at=? WHERE intent_id='intent'",
                        (sqlite3.Binary(b'bad'),))
         with self.assertRaises(SettlementConflictError):

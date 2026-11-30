@@ -1,4 +1,5 @@
 """A rolled-back reservation must be reusable within its original window."""
+import contextlib
 
 from pathlib import Path
 import sqlite3
@@ -65,7 +66,7 @@ class CompletionReservationRetryResetTests(unittest.TestCase):
                 self.assertFalse(context._completion_readers_pending())
                 with self.assertRaises(sqlite3.ProgrammingError):
                     physical[0].execute('SELECT 1')
-                with sqlite3.connect(kernel.db_path, timeout=0, isolation_level=None) as competitor:
+                with contextlib.closing(sqlite3.connect(kernel.db_path, timeout=0, isolation_level=None)) as competitor, competitor:
                     competitor.execute('BEGIN IMMEDIATE')
                     competitor.rollback()
                 self.assertIs(caught, interrupt)

@@ -1,4 +1,5 @@
 """Terminal facts are Agent-control evidence, not SDK result receipts."""
+import contextlib
 import sqlite3
 import tempfile
 import unittest
@@ -31,7 +32,7 @@ class DependencyFactTests(unittest.TestCase):
             self.assertNotIn("result_id", fact)
             self.assertEqual(fact["artifacts"], {"answer": {"version": 2, "value": "new"}})
             self.assertEqual(fact["root_invocation_id"], root["invocation_id"])
-            with sqlite3.connect(store.path) as db:
+            with contextlib.closing(sqlite3.connect(store.path)) as db, db:
                 with self.assertRaisesRegex(ValueError, "active control transaction"):
                     terminal_fact(store, db, root["invocation_id"])
             with store.transaction() as db:

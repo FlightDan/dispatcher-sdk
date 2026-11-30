@@ -1,4 +1,5 @@
 """Managed delivery after a process dies at the owned-result boundary."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -55,7 +56,7 @@ def child(mode, root):
 
 
 def read_one(path, sql, args=()):
-    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+    with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db, db:
         return db.execute(sql, args).fetchall()
 
 

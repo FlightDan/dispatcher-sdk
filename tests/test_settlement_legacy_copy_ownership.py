@@ -1,4 +1,5 @@
 """Legacy copy failures retain SQLite owners and their exact destination."""
+import contextlib
 import os
 import sqlite3
 import stat
@@ -22,7 +23,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.release_retained_public_locks)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.kernel = self.root / 'kernel.db'
 
     def release_retained_public_locks(self):
@@ -37,7 +38,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
     def fixture(self, version):
         source = self.root / f'v{version}.db'
         destination = self.root / f'destination{version}.db'
-        with sqlite3.connect(source) as db:
+        with contextlib.closing(sqlite3.connect(source)) as db, db:
             for sql in module._SCHEMA if version == 3 else module._SCHEMA[:-1]:
                 db.execute(sql.replace('CHECK(version=2)', f'CHECK(version={version})'))
             db.execute('INSERT INTO settlement_meta VALUES(1,?,?,?)',
@@ -75,7 +76,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
                     self.assertEqual(connections[0].execute('SELECT 1').fetchone()[0], 1)
                     with self.assertRaises(MaintenanceBusyError):
                         with maintenance_lease(staging_file, 'other', 'verify', timeout=0): pass
-                    with sqlite3.connect(source) as db:
+                    with contextlib.closing(sqlite3.connect(source)) as db, db:
                         self.assertEqual(db.execute('SELECT version FROM settlement_meta').fetchone()[0], version)
                 finally:
                     retained = module._UNKNOWN_INTENT_STORAGE_OWNERS[before:]
@@ -120,7 +121,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
                 self.assertFalse(any((directory / 'journal.sqlite3').exists()
                                      for directory in self.root.glob('.settlement-legacy-*')))
                 journal = upgrade()
-                with sqlite3.connect(destination) as db:
+                with contextlib.closing(sqlite3.connect(destination)) as db, db:
                     self.assertEqual(db.execute('SELECT version FROM settlement_meta').fetchone()[0], version + 1)
                 self.assertEqual(journal.path, str(destination))
 
@@ -211,11 +212,11 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
         for version in (2, 3):
             for cooperative in (True, False):
                 with self.subTest(version=version, cooperative=cooperative), tempfile.TemporaryDirectory() as directory:
-                    self.root = Path(directory)
+                    self.root = Path(directory).resolve()
                     self.kernel = self.root / 'kernel.db'
                     _, destination, upgrade = self.fixture(version)
                     other = self.root / 'other.db'
-                    with sqlite3.connect(other) as db:
+                    with contextlib.closing(sqlite3.connect(other)) as db, db:
                         db.execute('CREATE TABLE important(value TEXT)')
                         db.execute("INSERT INTO important VALUES('retained')")
                     original = module._open_intent_connection
@@ -233,7 +234,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
                         return original(path, mode, deadline, **kwargs)
                     with patch.object(module, '_open_intent_connection', opening):
                         with self.assertRaises(FileExistsError): upgrade()
-                    with sqlite3.connect(other if cooperative else destination) as db:
+                    with contextlib.closing(sqlite3.connect(other if cooperative else destination)) as db, db:
                         self.assertEqual(db.execute('SELECT value FROM important').fetchone()[0], 'retained')
 
     def test_source_close_error_does_not_mask_destination_close_error(self):
@@ -273,7 +274,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
             with self.subTest(version=version):
                 _, destination, upgrade = self.fixture(version)
                 other = self.root / f'other{version}.db'
-                with sqlite3.connect(other) as db:
+                with contextlib.closing(sqlite3.connect(other)) as db, db:
                     db.execute('CREATE TABLE important(value TEXT)')
                     db.execute("INSERT INTO important VALUES('retained')")
                 link = os.link
@@ -283,7 +284,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
                     return link(source, target, *args, **kwargs)
                 with patch.object(module.os, 'link', competing_link):
                     with self.assertRaises(FileExistsError) as raised: upgrade()
-                with sqlite3.connect(destination) as db:
+                with contextlib.closing(sqlite3.connect(destination)) as db, db:
                     self.assertEqual(db.execute('SELECT value FROM important').fetchone()[0], 'retained')
                 self.assertTrue(Path(raised.exception.settlement_staging_path).exists())
 
@@ -314,7 +315,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
                     with self.assertRaises(KeyboardInterrupt) as raised: upgrade()
                 self.assertTrue(destination.exists())
                 self.assertTrue((Path(raised.exception.settlement_staging_path) / 'journal.sqlite3').exists())
-                with sqlite3.connect(destination) as db:
+                with contextlib.closing(sqlite3.connect(destination)) as db, db:
                     self.assertEqual(db.execute('SELECT version FROM settlement_meta').fetchone()[0], version + 1)
 
     def test_destination_sidecar_blocks_publication(self):

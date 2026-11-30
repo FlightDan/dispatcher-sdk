@@ -26,6 +26,8 @@ class SubprocessPipeDiagnosticsTests(unittest.TestCase):
         self.assertEqual((caught.exception.returncode, caught.exception.output, caught.exception.stderr),
                          (7, 'OUT\n', 'ERR\n'))
 
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/proc/self/fd').is_dir(),
+                         'requires Linux procfs')
     def test_timeout_preserves_type_and_captured_output(self):
         code = 'import time; print("BEFORE",flush=True); time.sleep(5)'
         command = [sys.executable, '-c', code]
@@ -213,6 +215,8 @@ class SubprocessPipeDiagnosticsTests(unittest.TestCase):
         self.assertTrue(found['pipe_inodes'])
         self.assertTrue(any(w['pid'] != found['child_pid'] for w in found['writers']))
 
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/proc/self/fd').is_dir(),
+                         'requires Linux procfs')
     def test_observer_start_failure_does_not_change_result(self):
         command = [sys.executable, '-c', 'print("ok")']
         observer = RunPipeDiagnostics()

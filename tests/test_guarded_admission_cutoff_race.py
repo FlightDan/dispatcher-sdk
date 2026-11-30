@@ -54,6 +54,8 @@ class GuardedAdmissionCutoffRaceTests(unittest.TestCase):
         def cross_cutoff(envelope, capture, deadline, **kwargs):
             seen_deadlines.append(deadline)
             time.sleep(max(0, deadline - time.monotonic()) + .01)
+            while time.monotonic() <= deadline:
+                time.sleep(.002)
             return original_capture_until(envelope, capture, deadline, **kwargs)
 
         def capture(envelope, *, timeout_seconds):

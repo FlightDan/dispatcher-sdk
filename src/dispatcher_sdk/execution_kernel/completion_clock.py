@@ -636,10 +636,10 @@ def _capture_completion_time(context: Any, budget: InspectionBudget,
     # A strict same-thread monotonic ordering proves only already confirmed
     # commits, independent of the boot-clock domain used by the envelope.
     ack = kernel._completion_clock_ack
-    lower = time.monotonic_ns()
+    lower = time.perf_counter_ns()
     ack_state = ('missing' if ack is None else 'connection' if ack[0] is not kernel._connection
         else 'process' if ack[3] != os.getpid() else 'thread' if ack[4] is not threading.current_thread()
-        else 'ordering' if ack[5] >= lower else 'available')
+        else 'ordering' if ack[5] > lower else 'available')
     if ack_state != 'available':
         ack = None
     sample = sample_clock(wall_time=kernel._wall_time())

@@ -1,4 +1,5 @@
 """Exact private budget observations retain their inputs without resampling."""
+import contextlib
 
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
@@ -86,7 +87,7 @@ class BudgetObservationTests(unittest.TestCase):
     def test_projection_does_not_verify_canonical_generation(self):
         # The legacy query only reads the limit row; even when the current
         # execution belongs to a newer generation its floor is unverified.
-        with sqlite3.connect(':memory:') as connection:
+        with contextlib.closing(sqlite3.connect(':memory:')) as connection, connection:
             connection.execute('CREATE TABLE kernel_executions (execution_id TEXT, attempt INTEGER, fence INTEGER)')
             connection.execute('CREATE TABLE kernel_execution_limits (execution_id TEXT, envelope_json TEXT)')
             connection.execute('INSERT INTO kernel_executions VALUES (?, ?, ?)', ('x', 4, 5))

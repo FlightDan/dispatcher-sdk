@@ -1,4 +1,5 @@
 """A rejected descendant must not consume another scope's allowance."""
+import contextlib
 import multiprocessing
 import os
 import sqlite3
@@ -179,7 +180,7 @@ class AgentBudgetAtomicChargeTests(unittest.TestCase):
     def test_process_crash_during_insert_rolls_back_all_scopes(self):
         with tempfile.TemporaryDirectory() as directory:
             budget = self.ledger(directory)
-            with sqlite3.connect(budget.path) as db:
+            with contextlib.closing(sqlite3.connect(budget.path)) as db, db:
                 db.execute('CREATE TRIGGER crash_charge AFTER INSERT ON application_reservations '
                            'BEGIN SELECT crash_worker(); END')
             worker = multiprocessing.get_context('spawn').Process(
@@ -187,7 +188,7 @@ class AgentBudgetAtomicChargeTests(unittest.TestCase):
             worker.start()
             worker.join(10)
             self.assertEqual(worker.exitcode, 23)
-            with sqlite3.connect(budget.path) as db:
+            with contextlib.closing(sqlite3.connect(budget.path)) as db, db:
                 db.execute('DROP TRIGGER crash_charge')
             for owner in ('root', 'middle', 'leaf'):
                 self.assertEqual(budget.inspect('run', owner, 'agent_calls')['spent'], 0)

@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ class ScopeInitializationTests(unittest.TestCase):
         self.budget = ApplicationBudget(self.path, clock=lambda: self.now)
 
     def observed(self, owner):
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             return db.execute("SELECT observed_at FROM application_budgets "
                               "WHERE run_id=? AND owner=? AND unit=?",
                               ("run", owner, "tokens")).fetchone()

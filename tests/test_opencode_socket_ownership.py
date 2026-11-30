@@ -2,6 +2,7 @@
 
 import errno
 import json
+import os
 import select
 import socket
 import sys
@@ -41,6 +42,7 @@ class Context:
 
 
 class SocketOwnershipTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX socketpair guard control')
     def test_adapter_interrupt_after_pair_return_closes_both_endpoints(self):
         from tests.test_agents_reasoning import Context as AdapterContext, request
 
@@ -442,6 +444,7 @@ class SocketOwnershipTests(unittest.TestCase):
                 owner.seal()
                 self.assertTrue(owner.cleanup_complete)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX socketpair guard control')
     def test_adapter_cleanup_retains_unknown_acquisition_and_original_failure(self):
         from tests.test_agents_reasoning import Context as AdapterContext, request
 

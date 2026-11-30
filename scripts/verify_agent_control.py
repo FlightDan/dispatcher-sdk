@@ -5,6 +5,7 @@ Only implemented cases run; the remaining Goal cases retain not_run status.
 Run with an isolated environment's Python, outside the checkout, for native.
 """
 from __future__ import annotations
+import contextlib
 
 import argparse
 from datetime import datetime, timezone
@@ -1910,7 +1911,7 @@ server.serve_forever()
                     import sqlite3
                     expected = (first, second, third, crash_first, crash_second, owner, queued, other)
                     expected_ids = {item["invocation_id"] for item in expected}
-                    with sqlite3.connect(f"file:{state / 'control.sqlite3'}?mode=ro", uri=True) as db:
+                    with contextlib.closing(sqlite3.connect(f"file:{state / 'control.sqlite3'}?mode=ro", uri=True)) as db, db:
                         rows = db.execute("SELECT invocation_id,state FROM agent_requests").fetchall()
                         nodes = db.execute("SELECT invocation_id,state FROM agent_nodes").fetchall()
                         open_count = db.execute("SELECT count(*) FROM agent_plans WHERE closed=0").fetchone()[0]

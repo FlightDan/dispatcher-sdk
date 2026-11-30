@@ -1,4 +1,5 @@
 """A durable original return remains distinct from later shared clock writes."""
+import contextlib
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -93,7 +94,7 @@ class SerializedReturnReceiptOrderTests(unittest.TestCase):
 
         def hold_writer():
             try:
-                with sqlite3.connect(self.kernel.db_path, timeout=.5) as connection:
+                with contextlib.closing(sqlite3.connect(self.kernel.db_path, timeout=.5)) as connection, connection:
                     connection.execute('BEGIN IMMEDIATE')
                     held.set()
                     release.wait(1)

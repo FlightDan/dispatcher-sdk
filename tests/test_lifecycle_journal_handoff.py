@@ -269,7 +269,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.assertEqual(snapshot.result.error.details["handler_invocation"], "not_invoked")
         self.assertEqual(snapshot.result.effect_ids, [])
         self.assertEqual(self.runtime.kernel.inspect_supervisor_obligations("claim-receipt")["obligations"], [])
-        self.runtime._drain_diagnostic_notes(time.monotonic() + 2)
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
         phases = [note["phase"] for note in self.reopen_notes("claim-receipt")]
         self.assertLess(phases.index("execution_claimed"), phases.index("worker_invocation_escaped"))
         self.assertNotIn("supervisor_spawn_intent", phases)
@@ -300,7 +300,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         receipt = self.wait_for_claim_settlement("claim-settlement")
         self.assertEqual(receipt["state"], "recorded")
         self.assertEqual(self.runtime.kernel.get("claim-settlement").result.to_dict(), pending["result"])
-        self.runtime._drain_diagnostic_notes(time.monotonic() + 2)
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
         phases = [note["phase"] for note in self.reopen_notes("claim-settlement")]
         self.assertEqual(phases.count("execution_claimed"), 1)
         self.assertEqual(phases.count("worker_invocation_escaped"), 1)

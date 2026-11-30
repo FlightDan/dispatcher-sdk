@@ -1,4 +1,5 @@
 """Live monitor timeout authority must fence effects and budget samples."""
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -124,7 +125,7 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(runtime.kernel.get('job').result)
                 self.assertIs(runtime.kernel._budget_sample_owners[state['token']], owner)
-                with sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True) as db:
+                with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                     self.assertEqual(db.execute('SELECT execution_id FROM kernel_budget_samples WHERE token=?',
                                                 (state['token'],)).fetchone(), ('job',))
             finally:

@@ -1,4 +1,5 @@
 """Storage inspection checks the complete immutable Kernel schema."""
+import contextlib
 
 import sqlite3
 import tempfile
@@ -34,7 +35,7 @@ class StorageTriggerPreflightTests(unittest.TestCase):
             for name, original in triggers.items():
                 # The isolated store is deliberately damaged, first by
                 # removal and then by an ineffective same-name trigger.
-                with sqlite3.connect(path) as connection:
+                with contextlib.closing(sqlite3.connect(path)) as connection, connection:
                     table, = connection.execute('SELECT tbl_name FROM sqlite_master WHERE name=?',
                                                 (name,)).fetchone()
                     connection.execute(f'DROP TRIGGER "{name}"')
@@ -44,7 +45,7 @@ class StorageTriggerPreflightTests(unittest.TestCase):
                         self.assertIs(report['compatible'], False)
                         self.assertEqual(report['checks']['schema'], 'failed')
                         self.assertTrue(report['issues'])
-                with sqlite3.connect(path) as connection:
+                with contextlib.closing(sqlite3.connect(path)) as connection, connection:
                     connection.execute(f'CREATE TRIGGER "{name}" BEFORE INSERT ON "{table}" '
                                        'BEGIN SELECT 1; END')
                 for check in ('schema', 'bindings', 'full'):
@@ -53,7 +54,7 @@ class StorageTriggerPreflightTests(unittest.TestCase):
                         self.assertIs(report['compatible'], False)
                         self.assertEqual(report['checks']['schema'], 'failed')
                         self.assertTrue(report['issues'])
-                with sqlite3.connect(path) as connection:
+                with contextlib.closing(sqlite3.connect(path)) as connection, connection:
                     connection.execute(f'DROP TRIGGER "{name}"')
                     connection.execute(original)
 

@@ -1,4 +1,5 @@
 """Actual thread return retains an unknown Kernel fact before publication."""
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -32,7 +33,7 @@ class OwnedUnknownHandlerFactTests(unittest.TestCase):
                 with patch.object(runtime_module, '_capture_completion_time', side_effect=hold_guard):
                     snapshot = runtime.run_once(execution_id='x')
                 self.assertEqual(snapshot.state, 'running')
-                with sqlite3.connect(path) as reader:
+                with contextlib.closing(sqlite3.connect(path)) as reader, reader:
                     state, lease_json, fact_json, decision_json, budget_json, clock_json = reader.execute(
                         'SELECT state,lease_json,fact_json,decision_json,budget_json,clock_json '
                         'FROM kernel_completion_authority WHERE execution_id=?', ('x',)).fetchone()
@@ -67,7 +68,7 @@ class OwnedUnknownHandlerFactTests(unittest.TestCase):
                 reports = reopened.recover_completions(timeout_seconds=1)
                 self.assertTrue(any(item.get('state') == 'unknown' for item in reports), reports)
                 self.assertEqual(reopened.kernel.get('x').state, 'running')
-                with sqlite3.connect(path) as reader:
+                with contextlib.closing(sqlite3.connect(path)) as reader, reader:
                     self.assertEqual(reader.execute('SELECT state,decision_json FROM kernel_completion_authority').fetchone(),
                                      ('unknown', None))
             finally:
@@ -90,7 +91,7 @@ class OwnedUnknownHandlerFactTests(unittest.TestCase):
                 with patch.object(runtime_module, '_capture_completion_time', side_effect=hold_guard):
                     snapshot = runtime.run_once(execution_id='x')
                 self.assertEqual(snapshot.state, 'running')
-                with sqlite3.connect(path) as reader:
+                with contextlib.closing(sqlite3.connect(path)) as reader, reader:
                     state, lease_json, fact_json, decision_json, budget_json, clock_json = reader.execute(
                         'SELECT state,lease_json,fact_json,decision_json,budget_json,clock_json '
                         'FROM kernel_completion_authority WHERE execution_id=?', ('x',)).fetchone()
@@ -115,7 +116,7 @@ class OwnedUnknownHandlerFactTests(unittest.TestCase):
                 reports = reopened.recover_completions(timeout_seconds=1)
                 self.assertTrue(any(item.get('state') == 'unknown' for item in reports), reports)
                 self.assertEqual(reopened.kernel.get('x').state, 'running')
-                with sqlite3.connect(path) as reader:
+                with contextlib.closing(sqlite3.connect(path)) as reader, reader:
                     self.assertEqual(reader.execute('SELECT state,decision_json FROM kernel_completion_authority').fetchone(),
                                      ('unknown', None))
             finally:

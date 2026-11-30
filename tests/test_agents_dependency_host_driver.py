@@ -1,4 +1,5 @@
 """Exercise actual consumer transactions and host submit/ack boundaries."""
+import contextlib
 import sqlite3
 import tempfile
 import time
@@ -21,7 +22,7 @@ class DependencyHostDriverTests(unittest.TestCase):
             app, store, root, event, scope, epoch = self.make_event_app(temp)
             app._submit = lambda row: None
             self.assertIsNotNone(deliver_one(app, owner='host', epoch=epoch))
-            with sqlite3.connect(store.path, timeout=0) as writer:
+            with contextlib.closing(sqlite3.connect(store.path, timeout=0)) as writer, writer:
                 writer.execute('BEGIN IMMEDIATE')
                 try:
                     with store._caller_control_deadline(time.monotonic() + .2):
@@ -115,7 +116,7 @@ class DependencyHostDriverTests(unittest.TestCase):
             calls = []
             def submit(row):
                 # A separate write connection succeeds only after consumer commit.
-                with sqlite3.connect(store.path, timeout=0) as check:
+                with contextlib.closing(sqlite3.connect(store.path, timeout=0)) as check, check:
                     check.execute('BEGIN IMMEDIATE')
                     check.rollback()
                 calls.append(row['invocation_id'])

@@ -1,4 +1,5 @@
 """Journal v7 immutable receipt against actual committed Kernel authority."""
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -51,7 +52,7 @@ class DeliveryProofTests(unittest.TestCase):
         reread=self.activation.inspect_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
         self.assertEqual(reread['return']['outcome']['value']['answer'],42)
         self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1),reread)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],1)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],1)
             with self.assertRaises(sqlite3.DatabaseError): db.execute("update settlement_delivery_proofs set authority_json='{}'")
@@ -60,11 +61,11 @@ class DeliveryProofTests(unittest.TestCase):
         self.complete()
         with self.assertRaises(SettlementBindingError):
             self.activation.reconcile_committed_delivery(other,'intent',deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into settlement_records values(?,?,?,'{}','result','{}','pending','{}',1,1,1)",('job',self.lease.attempt,self.lease.fence))
         with self.assertRaises(SettlementConflictError):
             self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
             self.assertEqual(db.execute('select payload_json from settlement_records').fetchone()[0],'{}')
 
@@ -78,7 +79,7 @@ class DeliveryProofTests(unittest.TestCase):
         with patch.object(SettlementJournal,'_read_preentry_intent',side_effect=fail_proof):
             with self.assertRaises(sqlite3.IntegrityError):
                 self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],0)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
         self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
@@ -92,20 +93,20 @@ class DeliveryProofTests(unittest.TestCase):
         with patch.object(settlement_module,'_json',side_effect=delayed):
             with self.assertRaises(SettlementBusyError):
                 self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+.03)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],0)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
 
     def test_proof_conflict_and_missing_receipt_are_not_overwritten(self):
         self.complete()
         self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('delete from settlement_records')
         with self.assertRaises(SettlementConflictError):
             self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
         with self.assertRaises(SettlementConflictError):
             self.activation.inspect_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],0)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],1)
 
@@ -135,7 +136,7 @@ class DeliveryProofTests(unittest.TestCase):
         _, status = os.waitpid(pid, 0)
         self.assertEqual(status, 0)
         self.assertIn(b'belongs to another process', message)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0], 0)
 
     def test_publication_sees_complete_v7_under_exclusive_staging_and_conflict_never_replaces(self):
@@ -149,7 +150,7 @@ class DeliveryProofTests(unittest.TestCase):
         def observe(source, target, **kwargs):
             if str(target) != str(destination):
                 return real_link(source, target, **kwargs)
-            with sqlite3.connect(f'file:{source}?mode=ro', uri=True) as db:
+            with contextlib.closing(sqlite3.connect(f'file:{source}?mode=ro', uri=True)) as db, db:
                 seen.append((db.execute('select version from settlement_meta').fetchone()[0],
                              db.execute('select journal_path from settlement_intent_binding').fetchone()[0]))
             with self.assertRaises(MaintenanceBusyError):
@@ -212,11 +213,11 @@ class DeliveryProofTests(unittest.TestCase):
         self.activation._journal.settle(self.lease, 'recorded', evidence, timeout_seconds=1)
         self.assertEqual(self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1), expected)
         self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1), expected)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE settlement_records SET payload_json='{}'")
         with self.assertRaises(SettlementConflictError):
             self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM settlement_delivery_proofs').fetchone()[0], 1)
 
     def test_malformed_or_nonobject_settled_evidence_fails_closed(self):
@@ -224,13 +225,13 @@ class DeliveryProofTests(unittest.TestCase):
         self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
         for evidence in ('[]', '{"x":NaN}', '{broken', ' ' * 262145):
             with self.subTest(evidence=evidence[:20]):
-                with sqlite3.connect(self.path) as db:
+                with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                     db.execute("UPDATE settlement_records SET state='recorded',evidence_json=?", (evidence,))
                 with self.assertRaises(SettlementConflictError):
                     self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
 
     def test_recorded_evidence_alone_never_authorizes_proof(self):
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO settlement_records VALUES(?,?,?,?,?,?,'recorded',?,1,1,1)",
                        ('job', self.lease.attempt, self.lease.fence, '{}', 'result', '{}', '{"claim":"success"}'))
         with self.assertRaises(SettlementBindingError):
@@ -238,14 +239,14 @@ class DeliveryProofTests(unittest.TestCase):
         self.complete()
         with self.assertRaises(SettlementConflictError):
             self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM settlement_delivery_proofs').fetchone()[0], 0)
 
     def test_runtime_recovery_recorded_evidence_replays_against_proof(self):
         from dispatcher_sdk.execution_kernel.runtime import InProcessRuntime
         self.complete()
         expected = self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT state,evidence_json FROM settlement_records').fetchone(), ('pending', '{}'))
         runtime = InProcessRuntime(str(self.kernel_path), {}, isolation_mode='thread')
         self.addCleanup(runtime.close)
@@ -254,7 +255,7 @@ class DeliveryProofTests(unittest.TestCase):
         runtime._settlement_journal = self.activation._journal
         reports = runtime.recover_completions(timeout_seconds=2)
         self.assertTrue(any(report.get('state') == 'recorded' for report in reports), reports)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             state, evidence = db.execute('SELECT state,evidence_json FROM settlement_records').fetchone()
         self.assertEqual(state, 'recorded')
         self.assertIn('execution_state', evidence)

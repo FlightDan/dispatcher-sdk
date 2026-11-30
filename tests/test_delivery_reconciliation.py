@@ -1,4 +1,5 @@
 """Real SQLite registration-first delivery reconciliation."""
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -63,12 +64,12 @@ class DeliveryReconciliationTests(unittest.TestCase):
         report, = self.scan()['items']
         self.assertEqual((report['state'],report['reason']), ('pending','committed_authority_unavailable'))
         self.assertEqual(self.kernel.get('running').state, 'running')
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
         self.complete(command,lease)
         self.assertEqual(self.scan()['items'][0]['state'], 'reconciled')
         self.assertEqual(self.scan()['items'][0]['state'], 'reconciled')
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],1)
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],1)
 
@@ -122,7 +123,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         report, = current.scan(deadline_at=time.monotonic()+3)['items']
         self.assertEqual(report['state'], 'reconciled')
         self.assertEqual(current.scan(deadline_at=time.monotonic()+3)['items'][0]['state'], 'reconciled')
-        with sqlite3.connect(target) as db:
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0], 1)
         with self.assertRaises(ValueError):
             CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=target,
@@ -130,12 +131,12 @@ class DeliveryReconciliationTests(unittest.TestCase):
 
     def test_existing_conflicting_receipt_is_not_overwritten(self):
         command, lease, _ = self.register('job'); self.complete(command,lease)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into settlement_records values(?,?,?,'{}','result','{}','pending','{}',1,1,1)",
                 ('job',lease.attempt,lease.fence))
         report, = self.scan()['items']
         self.assertEqual(report['state'],'unknown')
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select payload_json from settlement_records').fetchone()[0],'{}')
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
 
@@ -154,16 +155,16 @@ class DeliveryReconciliationTests(unittest.TestCase):
     def test_restored_preproof_journal_is_reconciled_on_later_scan(self):
         command, lease, _ = self.register('job'); self.complete(command, lease)
         backup = Path(self.tmp.name)/'before-proof'
-        with sqlite3.connect(self.path) as source, sqlite3.connect(backup) as destination:
+        with contextlib.closing(sqlite3.connect(self.path)) as source, source, contextlib.closing(sqlite3.connect(backup)) as destination, destination:
             source.backup(destination)
         self.assertEqual(self.scan()['items'][0]['state'], 'reconciled')
         self.activation.close(deadline_at=time.monotonic()+2)
-        with sqlite3.connect(backup) as source, sqlite3.connect(self.path) as destination:
+        with contextlib.closing(sqlite3.connect(backup)) as source, source, contextlib.closing(sqlite3.connect(self.path)) as destination, destination:
             source.backup(destination)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0], 0)
         self.assertEqual(self.scan()['items'][0]['state'], 'reconciled')
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0], 1)
 
     def test_unconfirmed_close_retains_owner_until_explicit_drain(self):

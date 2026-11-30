@@ -1,4 +1,5 @@
 """Activated diagnostics keep exact journal ownership and original deadlines."""
+import contextlib
 import tempfile
 import threading
 import time
@@ -284,7 +285,7 @@ else: raise AssertionError('journal activation not retained')
         self.assertFalse(owner.lifecycle_receipt_committed(identity, 'phase', {'large': 'y' * 300000}, store_id=store,
             outbox_sequence=sequence, deadline_at=time.monotonic()+4))
         import sqlite3
-        with sqlite3.connect(self.paths[1]) as connection:
+        with contextlib.closing(sqlite3.connect(self.paths[1])) as connection, connection:
             self.assertEqual(connection.execute('select count(*) from settlement_lifecycle_receipts').fetchone()[0], 1)
             self.assertEqual(connection.execute('select count(*) from settlement_notes').fetchone()[0], 1)
             connection.execute('update settlement_notes set evidence_json=?', ('x' * (1024 * 1024 + 1),))

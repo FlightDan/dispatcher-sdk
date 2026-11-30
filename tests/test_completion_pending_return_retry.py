@@ -1,4 +1,5 @@
 """A return must publish its exact earlier pending budget observation."""
+import contextlib
 from pathlib import Path
 import json
 import sqlite3
@@ -50,7 +51,7 @@ class CompletionPendingReturnRetryTests(unittest.TestCase):
 
         def writer():
             try:
-                with sqlite3.connect(self.kernel.db_path, timeout=1) as db:
+                with contextlib.closing(sqlite3.connect(self.kernel.db_path, timeout=1)) as db, db:
                     db.execute('BEGIN IMMEDIATE')
                     held.set()
                     time.sleep(.25)

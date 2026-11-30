@@ -1,3 +1,4 @@
+import contextlib
 from dataclasses import replace
 from pathlib import Path
 import os
@@ -146,7 +147,7 @@ os._exit(0)
 
         for column in ('revision', 'created_at', 'updated_at', 'state', 'split_kind'):
             with self.subTest(column=column):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('PRAGMA ignore_check_constraints=ON')
                     previous = db.execute(f'SELECT {column} FROM settlement_records').fetchone()[0]
                     db.execute(f'UPDATE settlement_records SET {column}=?', ('x' * 1_000_000,))
@@ -157,7 +158,7 @@ os._exit(0)
                         with self.assertRaises(SettlementConflictError):
                             journal.record_split(lease(), self.fact, self.decision, self.budget)
                 finally:
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE settlement_records SET {column}=?', (previous,))
 
     def test_split_reads_reject_nonfinite_evidence(self):
@@ -165,7 +166,7 @@ os._exit(0)
         journal.record_split(lease(), self.fact, self.decision, self.budget)
         for value in ('NaN', 'Infinity', '-Infinity'):
             with self.subTest(value=value):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('UPDATE settlement_records SET evidence_json=?', ('{"nested":[' + value + ']}',))
                 with self.assertRaises(ValueError):
                     journal.inspect_split(lease())
@@ -197,7 +198,7 @@ os._exit(0)
                               ('settlement_split_receipts', 'decision_json'),
                               ('settlement_split_receipts', 'budget_json')):
             with self.subTest(column=column):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     previous = db.execute(f'SELECT {column} FROM {table}').fetchone()[0]
                     db.execute(f'UPDATE {table} SET {column}=?', ('x' * 300_000,))
                 try:
@@ -207,13 +208,13 @@ os._exit(0)
                         with self.assertRaises(ValueError):
                             journal.record_split(lease(), self.fact, self.decision, self.budget)
                 finally:
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE {table} SET {column}=?', (previous,))
 
     def test_split_inspection_size_and_content_share_wal_snapshot(self):
         journal = self.upgrade()
         original = journal.record_split(lease(), self.fact, self.decision, self.budget)
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
         original_connection = journal._connection
         destination = self.destination
@@ -226,7 +227,7 @@ os._exit(0)
             def execute(self, sql, *args):
                 if sql.startswith('SELECT r.*,s.decision_json') and not self.updated:
                     self.updated = True
-                    with sqlite3.connect(destination) as writer:
+                    with contextlib.closing(sqlite3.connect(destination)) as writer, writer:
                         writer.execute('UPDATE settlement_records SET evidence_json=?',
                                        ('{"later":"' + 'x' * 300_000 + '"}',))
                 return self.connection.execute(sql, *args)
@@ -250,7 +251,7 @@ os._exit(0)
                               ('settlement_split_receipts', 'decision_json'),
                               ('settlement_split_receipts', 'budget_json')):
             with self.subTest(column=column):
-                with sqlite3.connect(self.destination) as db:
+                with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     previous = db.execute(f'SELECT {column} FROM {table}').fetchone()[0]
                     db.execute(f'UPDATE {table} SET {column}=?',
                                ('{"duplicate":1,"duplicate":2,' + previous[1:],))
@@ -262,14 +263,14 @@ os._exit(0)
                     with self.assertRaises(ValueError):
                         journal.next_split_pending()
                 finally:
-                    with sqlite3.connect(self.destination) as db:
+                    with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE {table} SET {column}=?', (previous,))
 
     def test_oversized_stored_identity_is_rejected_before_full_fetch(self):
         journal = self.upgrade()
         journal.record_split(lease(), self.fact, self.decision, self.budget)
         huge_id = 'x' * 300_000
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('UPDATE settlement_records SET execution_id=?', (huge_id,))
             db.execute('UPDATE settlement_split_receipts SET execution_id=?', (huge_id,))
         original_connection = journal._connection
@@ -298,14 +299,14 @@ os._exit(0)
     def test_real_missing_parent_and_child_fail_closed(self):
         journal = self.upgrade()
         journal.record_split(lease(), self.fact, self.decision, self.budget)
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             child = db.execute('SELECT * FROM settlement_split_receipts').fetchone()
             db.execute('DELETE FROM settlement_split_receipts')
         with self.assertRaises(SettlementConflictError):
             journal.inspect_split(lease())
         with self.assertRaises(SettlementConflictError):
             journal.record_split(lease(), self.fact, self.decision, self.budget)
-        with sqlite3.connect(self.destination) as db:
+        with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('DELETE FROM settlement_records')
             db.execute('INSERT INTO settlement_split_receipts VALUES(?,?,?,?,?)', child)
         with self.assertRaises(SettlementConflictError):
@@ -456,7 +457,7 @@ os._exit(0)
             self.assertEqual(len(calls), 2)
             self.assertFalse(self.destination.exists())
             self.upgrade()
-            with sqlite3.connect(self.destination.as_uri() + '?mode=ro', uri=True) as reader:
+            with contextlib.closing(sqlite3.connect(self.destination.as_uri() + '?mode=ro', uri=True)) as reader, reader:
                 row = reader.execute('SELECT payload_json,split_kind FROM settlement_records').fetchone()
                 self.assertEqual(json.loads(row[0]), original['result'])
                 self.assertEqual(row[1], 'legacy')

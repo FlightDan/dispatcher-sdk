@@ -3,6 +3,7 @@
 The two revision functions are replaced throughout Runtime's lifetime, so this
 exercise deliberately does not execute registry fingerprinting or validate it.
 """
+import contextlib
 import os
 import sqlite3
 import sys
@@ -47,7 +48,7 @@ def report_unclaimed_retry(runtime, path):
     except Exception as exc:
         evidence["runtime_inspection_error"] = repr(exc)
     try:
-        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1) as connection:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as connection, connection:
             connection.row_factory = sqlite3.Row
             queries = {
                 "execution": ("SELECT execution_id,state,attempt,fence,revision,registry_revision,"

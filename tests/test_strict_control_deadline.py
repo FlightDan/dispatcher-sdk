@@ -45,7 +45,9 @@ class StrictControlDeadlineTests(unittest.TestCase):
                     self.assertEqual(count, 0, 'expired write was committed')
 
     def test_registration_precommit_honors_configured_deadline(self):
-        root = self.enterContext(tempfile.TemporaryDirectory())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = temp.name
         kernel, lease, fields = self._claimed_kernel(root, control_timeout_seconds=.05)
         original = kernel._advance_clock
         calls = []
@@ -63,7 +65,9 @@ class StrictControlDeadlineTests(unittest.TestCase):
         self.assertIsNone(kernel._get_completion_intent('intent-1', timeout_seconds=1))
 
     def test_intent_scan_honors_nested_deadline_and_connection_remains_usable(self):
-        root = self.enterContext(tempfile.TemporaryDirectory())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = temp.name
         kernel, lease, fields = self._claimed_kernel(root)
         kernel._register_completion_intent(lease, **fields)
         original = kernel._completion_intent_identifier

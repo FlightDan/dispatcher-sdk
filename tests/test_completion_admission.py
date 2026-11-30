@@ -1,4 +1,5 @@
 """Focused provenance and entry gates for opt-in completion admission."""
+import contextlib
 import sqlite3
 import tempfile
 import unittest
@@ -59,7 +60,7 @@ class CompletionAdmissionTests(unittest.TestCase):
     def test_legacy_claim_has_no_marker_and_retains_entry(self):
         lease = self.kernel.claim_and_start('owner', execution_id='job')
         self.kernel.prepare_execution_budget(lease)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual([], db.execute('SELECT * FROM kernel_completion_admissions').fetchall())
 
     def test_renewal_before_and_after_registration_keeps_full_lease_provenance(self):
@@ -98,7 +99,7 @@ class CompletionAdmissionTests(unittest.TestCase):
 
     def test_missing_or_changed_marker_fails_closed_from_claim_event(self):
         lease = self.kernel.claim_and_start('owner', execution_id='job', completion_admission_version=1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE kernel_completion_admissions SET attempt=attempt+10')
         with self.assertRaisesRegex(StorageIsolationError, 'marker is unavailable'):
             self.kernel.prepare_execution_budget(lease)
@@ -118,7 +119,7 @@ class CompletionAdmissionTests(unittest.TestCase):
     def test_deep_corrupt_intent_does_not_starve_scan(self):
         lease = self.kernel.claim_and_start('owner', execution_id='job', completion_admission_version=1)
         self.kernel._register_completion_intent(lease, **self.fields())
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE kernel_completion_intents SET lease_json=?', ('[' * 1500 + '0' + ']' * 1500,))
         self.assertEqual('malformed_or_oversized', self.kernel._list_completion_intents(timeout_seconds=.5)[0]['error'])
 
@@ -143,18 +144,18 @@ class CompletionAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'event failed'):
                 self.kernel.claim_and_start('owner', execution_id='job', completion_admission_version=1)
         self.assertEqual('queued', self.kernel.get('job').state)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual([], db.execute('SELECT * FROM kernel_completion_admissions').fetchall())
 
     def test_corrupt_marker_and_registration_fail_closed(self):
         lease = self.kernel.claim_and_start('owner', execution_id='job', completion_admission_version=1)
         self.kernel._register_completion_intent(lease, **self.fields())
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('PRAGMA ignore_check_constraints=ON')
             db.execute("UPDATE kernel_completion_admissions SET protocol_version=?", (b'x' * (2 * 1024 * 1024),))
         with self.assertRaises(StorageIsolationError):
             self.kernel.prepare_execution_budget(lease)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE kernel_completion_admissions SET protocol_version=1')
             db.execute("UPDATE kernel_completion_intents SET journal_path=?", ('x' * (2 * 1024 * 1024),))
         with self.assertRaises(StorageIsolationError):
@@ -162,7 +163,7 @@ class CompletionAdmissionTests(unittest.TestCase):
 
     def test_real_v14_copy_keeps_intent_and_does_not_infer_marker(self):
         self.kernel.close()
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('DROP TRIGGER kernel_events_no_replace')
             db.execute('DROP TRIGGER kernel_completion_intents_no_replace')
             db.execute('DROP TABLE kernel_budget_sample_receipts')
@@ -181,7 +182,7 @@ class CompletionAdmissionTests(unittest.TestCase):
         with maintenance_lease(self.path, 'tests', 'v14-copy') as lease:
             result = upgrade_storage(self.path, target, lease=lease)
         self.assertEqual((result['source_version'], result['target_version']), (14, KERNEL_STORAGE_SCHEMA_VERSION))
-        with sqlite3.connect(target) as db:
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
             self.assertEqual(db.execute('SELECT * FROM kernel_completion_intents').fetchall(), [value])
             self.assertEqual(db.execute('SELECT * FROM kernel_completion_admissions').fetchall(), [])
             self.assertEqual(db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchall(), [])
@@ -191,7 +192,7 @@ class CompletionAdmissionTests(unittest.TestCase):
 
         lease = self.kernel.claim_and_start('owner', execution_id='job', lease_seconds=120)
         self.kernel.close()
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('DROP TRIGGER kernel_events_no_replace')
             db.execute('DROP TRIGGER kernel_completion_intents_no_replace')
             db.execute('DROP TABLE kernel_budget_sample_receipts')

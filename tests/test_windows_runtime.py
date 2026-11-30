@@ -122,6 +122,7 @@ def _venv_flush_host(directory):
         command = _command({"root": str(root)})
         kernel.submit(command)
         lease = kernel.claim_and_start("venv")
+        kernel.prepare_execution_budget(lease)
         with patch.object(windows_runtime.WindowsProcessHandle, "stop_descendants", release_after_descendant_stop):
             outcome = invoke_windows_handler(db_path=str(kernel.db_path), handler=_final_flush_gate,
                 command=command, lease=lease, now=None, start_timeout=30,
@@ -146,6 +147,7 @@ def _no_console_host(directory):
         command = _command({})
         kernel.submit(command)
         lease = kernel.claim_and_start("no-console")
+        kernel.prepare_execution_budget(lease)
         outcome = invoke_windows_handler(db_path=str(path), handler=_stream_failure,
             command=command, lease=lease, now=None, start_timeout=20)
     (Path(directory) / "no-console-outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
@@ -180,6 +182,7 @@ def _host_death(directory):
         command = _command({"pidfile": str(Path(directory) / "child.pid"), "block": True}, 60)
         kernel.submit(command)
         lease = kernel.claim_and_start("host")
+        kernel.prepare_execution_budget(lease)
         thread = threading.Thread(target=invoke_windows_handler, kwargs=dict(db_path=str(path),
             handler=_tree, command=command, lease=lease, now=None, start_timeout=30))
         thread.start()
@@ -207,6 +210,7 @@ def _incompatible_outer_job(directory):
             command = _command({})
             kernel.submit(command)
             lease = kernel.claim_and_start("outer")
+            kernel.prepare_execution_budget(lease)
             try:
                 invoke_windows_handler(db_path=str(path), handler=_RestoredHandler(str(marker)),
                     command=command, lease=lease, now=None, start_timeout=5)
@@ -1032,6 +1036,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         command = _command(payload or {}, timeout)
         self.kernel.submit(command)
         lease = self.kernel.claim_and_start("test-worker", lease_seconds=60)
+        self.kernel.prepare_execution_budget(lease)
         start_timeout = options.pop("start_timeout", 30)
         return invoke_windows_handler(db_path=str(self.path), handler=handler, command=command,
                                       lease=lease, now=None, start_timeout=start_timeout, **options)
@@ -1264,6 +1269,7 @@ class WindowsRuntimeTests(unittest.TestCase):
             + "        command = _command({})\n"
               "        kernel.submit(command)\n"
               "        lease = kernel.claim_and_start('entry')\n"
+              "        kernel.prepare_execution_budget(lease)\n"
             + "        outcome = invoke_windows_handler(db_path=%r, handler=handler, command=command, lease=lease, now=None, start_timeout=20)\n" % str(self.root / "entry.db")
             + "        assert outcome.get('value') == {'main': 'works'}, outcome\n",
             encoding="utf-8")

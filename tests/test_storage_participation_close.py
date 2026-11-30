@@ -1,4 +1,5 @@
 """Receipt ownership and close ordering for participating connections."""
+import contextlib
 
 import gc
 import inspect
@@ -217,7 +218,7 @@ class ParticipationCloseTests(unittest.TestCase):
         for readonly in (False, True):
             with self.subTest(readonly=readonly), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'store.sqlite'
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     db.execute('CREATE TABLE data(value INTEGER)')
                 real_connect = sqlite3.connect
                 observed = []
@@ -244,7 +245,7 @@ class ParticipationCloseTests(unittest.TestCase):
         for readonly in (False, True):
             with self.subTest(readonly=readonly), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'store.sqlite'
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     db.execute('CREATE TABLE data(value INTEGER)')
                 real_connect = sqlite3.connect
                 observed = []
@@ -280,7 +281,7 @@ class ParticipationCloseTests(unittest.TestCase):
         for readonly in (False, True):
             with self.subTest(readonly=readonly), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'store.sqlite'
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     db.execute('CREATE TABLE data(value INTEGER)')
                 observed = []
                 def interrupt(frame, event, arg):
@@ -322,7 +323,7 @@ class ParticipationCloseTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     storage_connection._connect_readonly(path)
             self.assertEqual(set(storage_connection._UNKNOWN_PARTICIPATION_OPENS), before)
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 db.execute('CREATE TABLE data(value INTEGER)')
             with maintenance_lease(path, 'test', 'available'):
                 pass

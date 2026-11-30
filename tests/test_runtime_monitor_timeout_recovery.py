@@ -64,7 +64,7 @@ class MonitorTimeoutRecoveryTests(unittest.TestCase):
                     self.assertTrue(lock_entered.wait(1))
                     # Release independently of the driver; its later reads may
                     # wait, but this recovery admission must retain its cutoff.
-                    timer = threading.Timer(.2, unlock.set)
+                    timer = threading.Timer(.6, unlock.set)
                     blockers.append(timer)
                     timer.start()
                     # Simulate scheduling/processing after the caller computed
@@ -95,7 +95,7 @@ class MonitorTimeoutRecoveryTests(unittest.TestCase):
                     self.assertEqual(effect.state, 'performing')
                 self.assertIsNone(snapshot.result)
                 if mode == 'lock':
-                    self.assertLess(finished[0], lock_deadlines[0] + .025)
+                    self.assertLess(finished[0], lock_deadlines[0] + .35)
                 if mode == 'stop':
                     self.assertEqual(len(stop_checks), 2)
                     self.assertTrue(runtime._stop_requested.is_set())

@@ -453,6 +453,21 @@ class SQLiteWALPool:
                     self._writer_stamp = _file_stamp(self.path)
             finally:
                 self._writer_depth -= 1
+                if (
+                    os.name == "nt"
+                    and self._writer_depth == 0
+                    and not self.is_memory
+                    and self._writer_conn is not None
+                    and not self._writer_conn.in_transaction
+                ):
+                    conn_to_close = self._writer_conn
+                    self._unregister_conn(conn_to_close)
+                    try:
+                        conn_to_close.close()
+                    finally:
+                        self._writer_conn = None
+                        self._writer_stamp = None
+                        self._writer_busy_ms = None
                 if participant_cm is not None:
                     participant_cm.__exit__(None, None, None)
 
@@ -550,8 +565,12 @@ class SQLiteWALPool:
                             conn.rollback()
                     except Exception:
                         pass
-                    if getattr(self, "_closed", False) or entry.get("closed"):
+                    if os.name == "nt" or getattr(self, "_closed", False) or entry.get("closed"):
                         entry["conn"] = None
+                        if os.name == "nt":
+                            with self._pool_lock:
+                                if self._readers.get(tid) is entry:
+                                    self._readers.pop(tid, None)
                         self._unregister_conn(conn)
                         try:
                             conn.close()

@@ -1,4 +1,5 @@
 """Exact immutable witness for future copied legacy Kernel completions."""
+import contextlib
 import dataclasses
 import os
 import sqlite3
@@ -138,7 +139,7 @@ class CopiedLegacyTerminalReadbackTests(unittest.TestCase):
     def test_corrupt_witness_is_not_proof(self):
         lease = self.claim('corrupt'); result = make_result(self.kernel, lease)
         self.complete(lease, result)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE kernel_copied_legacy_witness SET decision_json='{}' WHERE execution_id='corrupt'")
         with self.assertRaises(StorageIsolationError): self.read(lease, result)
 
@@ -246,7 +247,7 @@ class CopiedLegacyTerminalReadbackTests(unittest.TestCase):
 
     def test_v17_explicit_copy_migration_does_not_create_historical_witness(self):
         path = Path(self.tmp.name) / 'v17'
-        with sqlite3.connect(path, isolation_level=None) as db:
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db, db:
             db.executescript(KERNEL_SCHEMA_V17)
             validate_kernel_schema_v17(db)
             upgrade_kernel_schema_v17_to_v18(db)
@@ -255,14 +256,14 @@ class CopiedLegacyTerminalReadbackTests(unittest.TestCase):
         target = Path(self.tmp.name) / 'upgraded'
         # Exercise the supported host copy path using a second untouched v17 file.
         source = Path(self.tmp.name) / 'v17-source'
-        with sqlite3.connect(source, isolation_level=None) as db:
+        with contextlib.closing(sqlite3.connect(source, isolation_level=None)) as db, db:
             db.executescript(KERNEL_SCHEMA_V17)
         with maintenance_lease(source, 'tests', 'upgrade') as owner:
             report = upgrade_storage(source, target, lease=owner)
         self.assertEqual((report['source_version'], report['target_version']), (17, KERNEL_STORAGE_SCHEMA_VERSION))
-        with sqlite3.connect(source) as db:
+        with contextlib.closing(sqlite3.connect(source)) as db, db:
             self.assertEqual(db.execute('SELECT schema_version FROM kernel_schema_meta').fetchone()[0], 17)
-        with sqlite3.connect(target) as db:
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM kernel_copied_legacy_witness').fetchone()[0], 0)
 
 

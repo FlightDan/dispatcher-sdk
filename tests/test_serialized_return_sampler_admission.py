@@ -273,6 +273,8 @@ class SerializedReturnSamplerAdmissionTests(unittest.TestCase):
         def finish(token, execution_id, envelope, **kwargs):
             attempts.append(token)
             threading.Event().wait(max(0, deadline - time.monotonic()) + .005)
+            while time.monotonic() <= deadline:
+                time.sleep(.002)
             raise error
         results = {}
         with patch.object(self.kernel, '_finish_budget_sample', side_effect=finish):
@@ -362,6 +364,8 @@ class SerializedReturnSamplerAdmissionTests(unittest.TestCase):
                 self.kernel._commit_connection_unknown = object()
             elif mode == 'cutoff':
                 threading.Event().wait(max(0, deadline-time.monotonic()) + .005)
+                while time.monotonic() <= deadline:
+                    time.sleep(.002)
             elif mode == 'revoked':
                 for registered in self.kernel._handler_completion_owners.values():
                     registered[3].set()

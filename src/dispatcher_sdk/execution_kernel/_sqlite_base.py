@@ -375,6 +375,23 @@ class SQLiteBase:
         self._assert_connection_usable()
         if self._connection_closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if os.name == "nt":
+            conn = _connect_readonly(path, timeout=0, check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA trusted_schema=OFF")
+                expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
+                check_deadline = time.monotonic() + 30.0 if deadline is None else deadline
+                retry_sqlite_admission(lambda: conn.execute("BEGIN"), deadline=check_deadline, expired=expired)
+                try:
+                    yield conn
+                finally:
+                    if conn.in_transaction:
+                        conn.rollback()
+            finally:
+                conn.close()
+            return
         ident = threading.get_ident()
         with self._readonly_pool_lock:
             if self._connection_closed:
@@ -554,7 +571,7 @@ class SQLiteBase:
         # This process-local hint confers no authority across threads/restarts.
         try:
             ack = (self._connection, self._completion_clock_store_id,
-                timestamp, os.getpid(), threading.current_thread(), time.monotonic_ns())
+                timestamp, os.getpid(), threading.current_thread(), time.perf_counter_ns())
         except Exception:
             return
         self._completion_clock_ack = ack

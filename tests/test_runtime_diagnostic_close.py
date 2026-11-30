@@ -1,4 +1,5 @@
 """Close retains ownership of finished lifecycle producers until retired."""
+import contextlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -39,7 +40,7 @@ class DiagnosticCloseTests(unittest.TestCase):
             self.runtime._lifecycle_finished.add("finished")
 
     def states(self):
-        with sqlite3.connect(f"file:{self.path}?mode=ro", uri=True) as db:
+        with contextlib.closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)) as db, db:
             return dict(db.execute("SELECT token,state FROM kernel_lifecycle_producers"))
 
     def test_close_reports_unretired_producer_then_explicit_retry_retires_it(self):

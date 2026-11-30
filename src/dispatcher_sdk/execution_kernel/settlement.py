@@ -1032,7 +1032,7 @@ class SettlementJournal:
                         raise SettlementBusyError('settlement creation budget elapsed')
                     if any(os.path.lexists(str(temporary) + suffix) for suffix in ('-wal', '-shm', '-journal')):
                         raise SettlementBusyError('settlement staging sidecar exists')
-                    with open(temporary, 'rb') as artifact:
+                    with open(temporary, 'r+b') as artifact:
                         os.fsync(artifact.fileno())
                         info = os.fstat(artifact.fileno())
                         if (info.st_dev, info.st_ino) != identity:
@@ -1053,7 +1053,7 @@ class SettlementJournal:
                                 os.fsync(directory)
                             finally:
                                 os.close(directory)
-                        os.unlink(temporary)
+                    os.unlink(temporary)
         finally:
             _close_intent_preserving_interrupt(kernel)
         return MappingProxyType({'path': journal.path, 'source_id': source_id,
@@ -1282,7 +1282,7 @@ class SettlementJournal:
                         (kernel_store_id, source_id, str(destination_path), journal_incarnation_id))
                     target._validate(connection)
                 _settlement_single_file(temporary, deadline, intent=True, maintenance_owner=owner, expected_identity=identity)
-                with open(temporary, 'rb') as artifact:
+                with open(temporary, 'r+b') as artifact:
                     os.fsync(artifact.fileno())
                     artifact_stat = os.fstat(artifact.fileno())
                     if (artifact_stat.st_dev, artifact_stat.st_ino) != identity:
@@ -1310,7 +1310,7 @@ class SettlementJournal:
                     stage_stat = os.lstat(temporary)
                     if (stage_stat.st_dev, stage_stat.st_ino) != identity:
                         raise SettlementBusyError('settlement staging identity changed after publication; outcome requires reconciliation')
-                    os.unlink(temporary)
+                os.unlink(temporary)
         return MappingProxyType({'path': str(destination_path), 'source_id': source_id,
                 'kernel_path': reader.kernel_path, 'kernel_store_id': kernel_store_id,
                 'journal_incarnation_id': journal_incarnation_id})
@@ -1383,7 +1383,7 @@ class SettlementJournal:
                             raise SettlementBusyError('settlement upgrade budget elapsed')
                     _settlement_single_file(Path(target.path), deadline, intent=True,
                                             maintenance_owner=owner, expected_identity=identity)
-                    with open(target.path, 'rb') as artifact:
+                    with open(target.path, 'r+b') as artifact:
                         os.fsync(artifact.fileno())
                     if time.monotonic() >= deadline:
                         raise SettlementBusyError('settlement upgrade budget elapsed')
@@ -1485,7 +1485,7 @@ class SettlementJournal:
                             raise SettlementBusyError('settlement upgrade budget elapsed')
                     _settlement_single_file(Path(target.path), deadline, intent=True,
                                             maintenance_owner=owner, expected_identity=identity)
-                    with open(target.path, 'rb') as artifact:
+                    with open(target.path, 'r+b') as artifact:
                         os.fsync(artifact.fileno())
                     if time.monotonic() >= deadline:
                         raise SettlementBusyError('settlement upgrade budget elapsed')

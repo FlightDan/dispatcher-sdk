@@ -1,3 +1,4 @@
+import contextlib
 import os
 from pathlib import Path
 import sqlite3
@@ -12,7 +13,7 @@ from dispatcher_sdk.agents import dependency_delivery as delivery
 
 
 def snapshot(path):
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         return list(db.iterdump())
 
 
@@ -63,7 +64,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
         self.assertEqual(before, snapshot(self.path))
         self.assertEqual(delivery.upgrade_dependency_store(self.directory, from_version=1), {'from_version': 1, 'version': 1})
         delivery.preflight_dependency_store(self.path)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT * FROM agent_configs').fetchall(), [('version', '{}', 1.0)])
             self.assertEqual(db.execute('SELECT * FROM agent_dependency_events').fetchall(), [])
 
@@ -86,7 +87,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
                 self.consume(db, 'event', 'plan-a', 'old', first, {})
             self.consume(db, 'event', 'plan-a', 'new', second, {'state': 'done'})
         delivery.preflight_dependency_store(self.path)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT scope,generation,consumed,outcome FROM agent_dependency_receipts ORDER BY scope').fetchall(),
                              [('plan-a', 2, 1, '{"state":"done"}'), ('plan-b', 0, 0, None)])
 
@@ -142,7 +143,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             self.assertFalse(self.consume(db, 'e', 'p', 'third', newest, {'result': 'ok'}))
             self.ack(db, 'e', 'p', 'third', newest)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM business_fact').fetchone()[0], 1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT generation,consumed,acknowledged FROM agent_dependency_receipts').fetchone(), (3, 1, 1))
             # The ack committed but its caller may have lost the response.
             self.assertEqual(delivery.inspect_receipt(db, 'e', 'p'), {
@@ -153,7 +154,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             self.assertIsNone(delivery.inspect_receipt(db, 'e', 'other'))
 
     def test_row_factory_schema_validation_and_initialization_transaction(self):
-        with sqlite3.connect(':memory:') as db:
+        with contextlib.closing(sqlite3.connect(':memory:')) as db, db:
             db.row_factory = sqlite3.Row
             with self.assertRaisesRegex(delivery.DependencyDeliveryError, 'begin a transaction'):
                 delivery.initialize_dependency_store(db)
@@ -170,7 +171,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             create_plan(db, 'run', 'root')
             create_plan(db, 'closed', 'closed-root', closed=1)
         delivery.upgrade_dependency_store(self.directory, from_version=1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(delivery.plan_mode(db, 'run', 'root'), {'mode': 'legacy_scan', 'ended': False})
             self.assertEqual(delivery.plan_mode(db, 'closed', 'closed-root'), {'mode': 'legacy_scan', 'ended': True})
             self.assertEqual(db.execute("SELECT document,closed FROM agent_plans WHERE run_id='run'").fetchone(), (delivery.encode(frozen_plan()), 0))
@@ -201,7 +202,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             self.assertEqual(delivery.plan_mode(db, 'old', 'old-root'), {'mode': 'legacy_scan', 'ended': False})
             self.assertTrue(delivery.end_marked_plan(db, 'old', 'old-root'))
             self.assertFalse(delivery.end_marked_plan(db, 'old', 'old-root'))
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(delivery.plan_mode(db, 'old', 'old-root'), {'mode': 'legacy_scan', 'ended': True})
             self.assertEqual(delivery.plan_mode(db, 'new', 'new-root'), {'mode': 'event', 'ended': False})
             self.assertIsNone(db.execute("SELECT 1 FROM agent_plans WHERE run_id='rolled-back'").fetchone())
@@ -301,7 +302,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             finally:
                 app.close()
             delivery.upgrade_dependency_store(directory, from_version=1)
-            with sqlite3.connect(Path(directory) / 'control.sqlite3') as db:
+            with contextlib.closing(sqlite3.connect(Path(directory) / 'control.sqlite3')) as db, db:
                 self.assertEqual(delivery.plan_mode(db, saved['run_id'], saved['invocation_id']),
                                  {'mode': 'legacy_scan', 'ended': False})
 
@@ -311,7 +312,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             db.execute('UPDATE agent_plans SET document=?',
                        (delivery.encode({'root': 'agent', 'agents': {'agent': {'config': {}, 'prompt': ''}}}),))
         delivery.upgrade_dependency_store(self.directory, from_version=1)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(delivery.plan_mode(db, 'closed', 'root'), {'mode': 'legacy_scan', 'ended': True})
 
     def test_committed_unmarked_plan_cannot_be_claimed_as_new(self):
@@ -341,7 +342,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'marker failure'):
                 delivery.create_event_plan(InterruptedConnection(db), 'new', 'root', {})
             self.assertIsNone(db.execute("SELECT 1 FROM agent_plans WHERE run_id='new'").fetchone())
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertIsNone(db.execute("SELECT 1 FROM agent_plans WHERE run_id='new'").fetchone())
 
     def test_deleted_closed_plan_marker_is_detected(self):
@@ -357,7 +358,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
         with self.store.transaction() as db:
             create_plan(db, 'old', 'root')
         sdk_path = self.directory / 'execution.sqlite3'
-        with sqlite3.connect(sdk_path) as db:
+        with contextlib.closing(sqlite3.connect(sdk_path)) as db, db:
             db.execute('CREATE TABLE sdk_fact(value TEXT)')
             db.execute("INSERT INTO sdk_fact VALUES ('keep')")
         before = snapshot(self.path)
@@ -423,7 +424,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
         barrier = threading.Barrier(2)
         results = []
         def attempt(owner):
-            with sqlite3.connect(self.path, timeout=5) as db:
+            with contextlib.closing(sqlite3.connect(self.path, timeout=5)) as db, db:
                 db.execute('BEGIN')
                 barrier.wait(timeout=5)
                 try:
@@ -594,7 +595,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             with self.assertRaises(delivery.DependencyDeliveryError):
                 self.ack(db, 'e', 'p', 'same', abandoned)
             self.ack(db, 'e', 'p', 'same', current)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             receipt = delivery.inspect_receipt(db, 'e', 'p')
             self.assertTrue(receipt['acknowledged'])
             self.assertEqual((receipt['ack_owner'], receipt['ack_generation'], receipt['ack_lease_id']),
@@ -624,7 +625,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
             with self.assertRaises(delivery.DependencyDeliveryError):
                 self.ack(db, 'e', 'p', 'same', old)
             self.ack(db, 'e', 'p', 'same', current)
-        with sqlite3.connect(self.path) as db:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(delivery.inspect_receipt(db, 'e', 'p')['ack_epoch'], self.epoch)
 
     def test_clock_regression_after_rolled_back_observation_fails_closed(self):
@@ -669,7 +670,7 @@ class DependencyDeliveryStoreTests(unittest.TestCase):
                     waiting.set()
                 return self.db.execute(sql, *args)
         def attempt():
-            with sqlite3.connect(self.path, timeout=5) as db:
+            with contextlib.closing(sqlite3.connect(self.path, timeout=5)) as db, db:
                 db.execute('BEGIN')
                 try:
                     result.append(self.consume(ObservedConnection(db), 'e', 'p', 'old', generation, {}))

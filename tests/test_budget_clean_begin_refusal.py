@@ -1,4 +1,5 @@
 """Sampling refusal proof identifies only a real clean BEGIN refusal."""
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -31,7 +32,7 @@ class CleanBudgetBeginRefusalTests(unittest.TestCase):
         self.owner = _KernelBudgetCapture(self.kernel, 'entry')
 
     def test_real_busy_begin_returns_identity_bound_proof(self):
-        with sqlite3.connect(self.kernel.db_path, timeout=.1) as writer:
+        with contextlib.closing(sqlite3.connect(self.kernel.db_path, timeout=.1)) as writer, writer:
             writer.execute('BEGIN IMMEDIATE')
             try:
                 with self.assertRaises(sqlite3.OperationalError) as raised:

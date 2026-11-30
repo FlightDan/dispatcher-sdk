@@ -775,7 +775,7 @@ class CompletionClockTests(unittest.TestCase):
 
     def test_same_identity_copy_on_different_path_cannot_use_local_ack(self):
         copied_path = self.root / 'copied-kernel.sqlite3'
-        with sqlite3.connect(copied_path) as destination:
+        with contextlib.closing(sqlite3.connect(copied_path)) as destination, destination:
             self.kernel._connection.backup(destination)
         other_wall = [self.wall[0]]
         other = SQLiteKernel(copied_path, now=lambda: other_wall[0])
@@ -874,7 +874,7 @@ class CompletionClockTests(unittest.TestCase):
                 self.kernel.submit(command)
         self.assertIs(caught.exception, interrupt)
         self.assertFalse(self.kernel._connection.in_transaction)
-        with sqlite3.connect(self.kernel.db_path) as reader:
+        with contextlib.closing(sqlite3.connect(self.kernel.db_path)) as reader, reader:
             row = reader.execute('SELECT execution_id FROM kernel_executions WHERE execution_id=?',
                                  ('ack-interrupted',)).fetchone()
         self.assertEqual(('ack-interrupted',), row)

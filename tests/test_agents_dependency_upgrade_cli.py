@@ -1,4 +1,5 @@
 """Explicit stopped-host dependency upgrade through the actual CLI."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ from dispatcher_sdk.agents.store import AgentStore
 
 
 def snapshot(path):
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         return list(db.iterdump())
 
 
@@ -41,7 +42,7 @@ class DependencyUpgradeCliTests(unittest.TestCase):
             state = Path(directory)
             path, root = legacy(state)
             sdk = state / 'execution.sqlite3'
-            with sqlite3.connect(sdk) as db:
+            with contextlib.closing(sqlite3.connect(sdk)) as db, db:
                 db.execute('CREATE TABLE sdk_facts(value TEXT)')
                 db.execute("INSERT INTO sdk_facts VALUES ('untouched')")
             sdk_before = snapshot(sdk)
@@ -51,7 +52,7 @@ class DependencyUpgradeCliTests(unittest.TestCase):
             completed = command(state, '--from-version', '1')
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual(json.loads(completed.stdout), {'from_version': 1, 'version': 1})
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 row = db.execute('''SELECT m.run_id,m.root_invocation_id,m.mode,m.ended,
                     m.frozen_document,p.document FROM agent_dependency_plan_modes m
                     JOIN agent_plans p ON p.run_id=m.run_id''').fetchone()
@@ -83,7 +84,7 @@ class DependencyUpgradeCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             path, _ = legacy(state)
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 db.execute("UPDATE agent_plans SET document='{invalid'")
             before = snapshot(path)
             result = command(state, '--from-version', '1')

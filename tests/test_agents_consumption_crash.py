@@ -2,6 +2,7 @@
 
 This is local AgentApp plumbing coverage, not a model or provider acceptance test.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -73,7 +74,7 @@ def child(mode, root):
                         finally:
                             kernel._lock.release()
                     try:
-                        with sqlite3.connect(Path(kernel.db_path).as_uri() + '?mode=ro', uri=True, timeout=.05) as db:
+                        with contextlib.closing(sqlite3.connect(Path(kernel.db_path).as_uri() + '?mode=ro', uri=True, timeout=.05)) as db, db:
                             diagnostic['sampling_rows'] = db.execute(
                                 'SELECT token,execution_id,reason FROM kernel_budget_samples').fetchall()
                     except Exception as inspect_error:

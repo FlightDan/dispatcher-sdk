@@ -1,4 +1,5 @@
 """Legacy settlement replay cannot appropriate a new delivery claim."""
+import contextlib
 
 import concurrent.futures
 import sqlite3
@@ -202,7 +203,7 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                                                  'work', 1, RetryPolicy(), 30, {}))
                 lease = kernel.claim_and_start('owner', execution_id='job', completion_admission_version=1)
                 kernel.prepare_effect(lease, effect_id='effect', name='publish', request={})
-                with sqlite3.connect(path) as connection:
+                with contextlib.closing(sqlite3.connect(path)) as connection, connection:
                     connection.execute('DELETE FROM kernel_completion_admissions WHERE execution_id=?', ('job',))
                 with self.assertRaises(LegacySettlementAuthorityUnknown):
                     kernel._require_effect_recovery(lease, 'effect', settlement=True)

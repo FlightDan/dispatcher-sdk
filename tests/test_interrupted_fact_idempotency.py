@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -93,7 +94,7 @@ class InterruptedFactIdempotencyTests(unittest.TestCase):
                 self.assertNotIn('retry_error', state)
                 self.assertIsInstance(state.get('conflict'), StorageIsolationError)
                 self.assertIsNone(runtime.kernel.get('job').result)
-                with sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True) as db:
+                with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                     rows = db.execute('SELECT fact_json,state,decision_json FROM kernel_completion_authority '
                                       'WHERE execution_id=?', ('job',)).fetchall()
                 self.assertEqual(len(rows), 1)

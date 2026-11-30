@@ -1,4 +1,5 @@
 """Legacy native entry uses its original window for transient storage admission."""
+import contextlib
 import sqlite3
 import threading
 import time
@@ -30,7 +31,7 @@ class LegacyEntryAdmissionTests(unittest.TestCase):
             context = self.make_context(kernel)
             def writer():
                 try:
-                    with sqlite3.connect(root/'kernel.db', timeout=1) as db:
+                    with contextlib.closing(sqlite3.connect(root/'kernel.db', timeout=1)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         ready.set()
                         time.sleep(.25)

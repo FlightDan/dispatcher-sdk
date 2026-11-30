@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 import tempfile
 import unittest
@@ -39,7 +40,7 @@ class AgentStoreTests(unittest.TestCase):
         assert store.plan(root["run_id"]) == {"run_id": root["run_id"],
             "root_invocation_id": root["invocation_id"], "document": {"steps": ["one", "two"]}, "closed": False}
         assert len(store.open_plans()) == 1
-        with sqlite3.connect(path) as db:
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
             assert db.execute("SELECT count(*) FROM agent_requests").fetchone()[0] == 1
             assert db.execute("SELECT count(*) FROM agent_nodes").fetchone()[0] == 2
             assert db.execute("SELECT count(*) FROM agent_node_bindings").fetchone()[0] == 2
@@ -102,7 +103,7 @@ class AgentStoreTests(unittest.TestCase):
             self.assertEqual(created["invocation_id"], replayed["invocation_id"])
         self.assertEqual(store.node(root, **args)["invocation_id"], created["invocation_id"])
         self.assertEqual(len(store.run_rows(root["run_id"])), 2)
-        with sqlite3.connect(store.path, isolation_level=None) as db:
+        with contextlib.closing(sqlite3.connect(store.path, isolation_level=None)) as db, db:
             with self.assertRaisesRegex(ValueError, "active control transaction"):
                 store.node(root, **{**args, "key": "other"}, _db=db)
         self.assertEqual(len(store.run_rows(root["run_id"])), 2)
@@ -188,7 +189,7 @@ class AgentStoreTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             store.stage_controller(closed["run_id"], {})
         orphan = store.accept("orphan", "agent", "v", config, None, "prompt", plan={})
-        with sqlite3.connect(path) as db:
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
             db.execute("DELETE FROM agent_requests WHERE invocation_id=?", (orphan["invocation_id"],))
         with self.assertRaises(KeyError):
             store.stage_controller(orphan["run_id"], {})
@@ -226,7 +227,7 @@ class AgentStoreTests(unittest.TestCase):
         self.assertEqual(AgentStore(path).artifact_history(goal_id, "out"), [
             {"version": 1, "step": 0, "value": "initial"},
             {"version": 2, "step": 1, "value": "revised"}])
-        with sqlite3.connect(path) as db:
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
             db.execute("INSERT INTO agent_artifacts VALUES(?,?,?,?)", (goal_id, "legacy", '"old"', 10))
         self.assertEqual(store.artifact_history(goal_id, "legacy"), [{"version": 1, "step": 0, "value": "old"}])
         with self.assertRaises(AgentConflictError):

@@ -3,6 +3,7 @@ from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import os
 import queue
 import socket
 import secrets
@@ -691,12 +692,22 @@ class MeteredProxy:
                 request.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            if os.name == 'nt':
+                try:
+                    request.close()
+                except OSError:
+                    pass
         for connection in connections:
             try:
                 if connection.sock is not None:
                     connection.sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            if os.name == 'nt' and connection.sock is not None:
+                try:
+                    connection.sock.close()
+                except OSError:
+                    pass
         if (self._server_acquiring or self._thread is None or self._shutdown_worker is None
                 or not self._server_entered.is_set() or not self._shutdown_entered.is_set()):
             raise ProxyCleanupUnknownError('proxy startup ownership remains unconfirmed')

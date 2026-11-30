@@ -172,6 +172,9 @@ def _bootstrap_diagnostic(error: BaseException, stage: str) -> dict[str, Any]:
     except BaseException:
         pass
     try:
+        if sys.version_info < (3, 11):
+            getattr(error, "__notes__", None)
+            str(error)
         formatted = traceback.TracebackException.from_exception(error, limit=20, capture_locals=False)
         for part in formatted.format():
             remaining = limit - used

@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -50,7 +51,7 @@ class FailureHandoffTests(unittest.TestCase):
                 self.assertIsNone(runtime.kernel.get('job').result)
                 with self.assertRaises(StorageIsolationError):
                     seen['slot'].read(seen['lease'], 'different-source', seen['store'])
-                with sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True) as db:
+                with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                     self.assertEqual(db.execute('SELECT count(*) FROM kernel_completion_authority WHERE execution_id=?', ('job',)).fetchone()[0], 0)
             finally:
                 runtime.close()

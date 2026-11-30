@@ -1,6 +1,7 @@
 """Invocation-scoped loopback endpoint for the agent's SDK tools."""
 import hmac
 import json
+import os
 import secrets
 import socket
 import threading
@@ -474,6 +475,11 @@ class ToolServer:
             connection.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        if os.name == 'nt':
+            try:
+                connection.close()
+            except OSError:
+                pass
 
     def _available(self):
         with self._lock:

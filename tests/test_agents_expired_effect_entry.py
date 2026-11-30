@@ -100,6 +100,7 @@ class ExpiredEffectEntryTests(unittest.TestCase):
             state_dir=root, adapter=adapter)
         original = HandlerEffects.execute_once
         entries = []
+        settled = threading.Event()
         decisions = []
         complete_timeout = app.runtime.kernel._complete_monitor_timeout
         def observed_timeout(*args, **kwargs):
@@ -109,11 +110,15 @@ class ExpiredEffectEntryTests(unittest.TestCase):
                 decisions.append({'type': type(error).__name__, 'message': str(error)})
                 raise
         def delayed(effects, effect_id, name, request, perform):
-            if name == 'agent.runtime':
-                row = app.store.get(request['invocation_id'])
-                time.sleep(max(0, row['deadline'] - time.time()) + .05)
-                entries.append(time.time())
-            return original(effects, effect_id, name, request, perform)
+            try:
+                if name == 'agent.runtime':
+                    row = app.store.get(request['invocation_id'])
+                    time.sleep(max(0, row['deadline'] - time.time()) + .05)
+                    entries.append(time.time())
+                return original(effects, effect_id, name, request, perform)
+            finally:
+                if name == 'agent.runtime':
+                    settled.set()
         item = None
         try:
             with patch.object(HandlerEffects, 'execute_once', delayed), \
@@ -121,6 +126,7 @@ class ExpiredEffectEntryTests(unittest.TestCase):
                 item = app.worker('input')
                 with self.assertRaises(AgentExecutionError):
                     item.run.wait(5)
+            self.assertTrue(settled.wait(2))
             self.assertEqual(adapter.calls, 0)
             self.assertEqual(len(entries), 1)
         finally:

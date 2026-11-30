@@ -1,4 +1,5 @@
 """Deferred journal data cannot confer result or supervisor authority."""
+import contextlib
 import tempfile
 import json
 import sqlite3
@@ -52,7 +53,7 @@ class CompletionUnknownAuthorityTests(unittest.TestCase):
                 self.assertEqual(committed.state, 'succeeded')
                 # Corruptions model a foreign or incomplete durable decision;
                 # neither may be associated with the pending receipt.
-                with sqlite3.connect(kernel.db_path) as external:
+                with contextlib.closing(sqlite3.connect(kernel.db_path)) as external, external:
                     saved = external.execute("SELECT resolution_json FROM kernel_supervisor_obligations WHERE execution_id='x'").fetchone()[0]
                     for field, wrong in [('kernel_store_id', 'foreign-store'), ('cleanup_evidence', '')]:
                         corrupt = json.loads(saved)

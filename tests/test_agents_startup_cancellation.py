@@ -1,4 +1,5 @@
 """SQLite cancellation observation for native startup; not launch authorization."""
+import contextlib
 import sqlite3
 import tempfile
 import threading
@@ -105,7 +106,7 @@ class StartupCancellationTests(unittest.TestCase):
 
     def test_immediate_writer_allows_committed_read_and_exclusive_fails_bounded(self):
         identity = self.root['invocation_id']
-        with sqlite3.connect(self.path, timeout=.1) as writer:
+        with contextlib.closing(sqlite3.connect(self.path, timeout=.1)) as writer, writer:
             mode = writer.execute('PRAGMA journal_mode').fetchone()[0]
             self.assertEqual(mode.lower(), 'wal')
             before_schema = writer.execute('PRAGMA schema_version').fetchone()[0]

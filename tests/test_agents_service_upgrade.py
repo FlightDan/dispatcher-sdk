@@ -1,4 +1,5 @@
 """Explicit upgrade uses the live host lock and one Agent-sidecar transaction."""
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,7 @@ from dispatcher_sdk.agents.services import ServiceRegistry
 def legacy(directory):
     state = Path(directory)
     path = state / 'control.sqlite3'
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute('CREATE TABLE agent_service_schema(version INTEGER NOT NULL)')
         db.execute('INSERT INTO agent_service_schema VALUES(3)')
         db.execute('CREATE TABLE agent_services(agent TEXT PRIMARY KEY,service_id TEXT UNIQUE NOT NULL,accepting INTEGER NOT NULL,current_config_version TEXT,config_epoch INTEGER NOT NULL DEFAULT 0,control_generation INTEGER NOT NULL DEFAULT 0)')
@@ -59,7 +60,7 @@ class ServiceUpgradeTests(unittest.TestCase):
                     upgrade_service_store(state, from_version=3)
             self.assertEqual(snapshot(state), before)
             self.assertEqual(upgrade_service_store(state, from_version=3), {'from_version': 3, 'version': 4})
-            with sqlite3.connect(state / 'control.sqlite3') as db:
+            with contextlib.closing(sqlite3.connect(state / 'control.sqlite3')) as db, db:
                 self.assertEqual(db.execute('SELECT * FROM agent_services').fetchone(),
                                  ('worker','original-service',0,'A',7,11))
                 self.assertEqual(db.execute('SELECT session_scope_id,native_session_id,owner,quarantined,instance_id FROM agent_service_sessions').fetchone(),

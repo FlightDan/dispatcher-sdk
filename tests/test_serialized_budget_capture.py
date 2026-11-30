@@ -325,6 +325,8 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
                 # Expire the real inner inspection at its inherited cutoff,
                 # after the first attempt observed the still-live guard.
                 time.sleep(max(0., budget.deadline - time.monotonic()) + .002)
+                while time.monotonic() <= budget.deadline:
+                    time.sleep(.002)
             try:
                 return original(connection, inspected_lease, budget, **kwargs)
             except InspectionBudgetExceeded as error:
@@ -340,6 +342,8 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
             attempts.append(kwargs['strict_deadline'])
             if len(attempts) == 2:
                 time.sleep(max(0., kwargs['strict_deadline'] - time.monotonic()) + .002)
+                while time.monotonic() <= kwargs['strict_deadline']:
+                    time.sleep(.002)
             try:
                 if plain and len(attempts) == 2:
                     raise TimeoutError('unrelated timeout')

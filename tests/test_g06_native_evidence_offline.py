@@ -123,13 +123,13 @@ open(sys.argv[4],"w").write("verified")
             for name in ('timeout', 'containment_timeout'):
                 with self.subTest(value=str(value)[:20], name=name):
                     options = {'timeout': 1, 'containment_timeout': 1, name: value}
-                    with patch.object(verifier.os, 'pidfd_open') as open_pidfd:
+                    with patch.object(verifier.os, 'pidfd_open', create=True) as open_pidfd:
                         with self.assertRaises(ValueError):
                             verifier.supervise(['worker'], **options)
                     open_pidfd.assert_not_called()
 
     def test_empty_commands_are_rejected_before_launch(self):
-        with patch.object(verifier.os, 'pidfd_open') as open_pidfd:
+        with patch.object(verifier.os, 'pidfd_open', create=True) as open_pidfd:
             for function in (verifier.supervise, verifier.supervise_controller):
                 with self.assertRaises(ValueError):
                     function([], timeout=1)
@@ -206,6 +206,8 @@ open(sys.argv[4],"w").write("verified")
             created.append(process)
         try:
             with patch.object(subprocess.Popen, '__init__', init), \
+                 patch.object(verifier.os, 'pidfd_open', return_value=42, create=True), \
+                 patch.object(verifier.os, 'close'), \
                  patch.object(verifier, '_contain_owned', return_value=(None, (interrupt,))):
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     verifier.supervise(['worker'], timeout=1)
@@ -224,7 +226,7 @@ open(sys.argv[4],"w").write("verified")
             created.append(process)
             raise primary
         try:
-            with patch.object(verifier.os, 'pidfd_open', return_value=42), \
+            with patch.object(verifier.os, 'pidfd_open', return_value=42, create=True), \
                  patch.object(verifier.os, 'close', side_effect=close_error) as close, \
                  patch.object(subprocess.Popen, '__init__', init), \
                  patch.object(verifier, '_contain_owned', return_value=(None, ())):
@@ -386,6 +388,7 @@ sys.exit(0 if proc.returncode==0 and record.get("cleanup_confirmed") is True and
 
     def test_outer_publication_binds_identity_and_rejects_conflicts(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             root = Path(directory) / 'candidate-test'
             install, wheel = root / 'venv', root / 'sdk.whl'
             (root / 'source/scripts').mkdir(parents=True)

@@ -44,7 +44,7 @@ class TransportAuditTests(unittest.TestCase):
             if not interrupted.is_set():
                 # The fixture closes the exact descriptor to avoid a leaked FD;
                 # socket construction then fails after successful accept.
-                os.close(fd)
+                socket.close(fd)
                 interrupted.set()
             return fd, address
         with patch.object(socket.socket, '_accept', accept):

@@ -1,4 +1,5 @@
 """Read-only dependency upgrade-state inspection through the CLI."""
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -19,7 +20,7 @@ def inspect(state):
 
 
 def snapshot(path):
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         return list(db.iterdump())
 
 
@@ -49,7 +50,7 @@ class DependencyInspectCliTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mtime_ns, mtime)
             self.assertEqual(sorted(p.name for p in state.iterdir()), names)
             upgrade_dependency_store(state, from_version=1)
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO agent_dependency_events(event_id,content,targets) VALUES ('e','secret',NULL)")
                 db.execute("INSERT INTO agent_dependency_receipts(event_id,scope) VALUES ('e','private-scope')")
             before = snapshot(path)
@@ -81,7 +82,7 @@ class DependencyInspectCliTests(unittest.TestCase):
                 state = Path(directory)
                 path = legacy(state)
                 upgrade_dependency_store(state, from_version=1)
-                with sqlite3.connect(path) as db:
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
                     for statement in statements:
                         db.execute(statement)
                 before = snapshot(path)
@@ -99,7 +100,7 @@ class DependencyInspectCliTests(unittest.TestCase):
             path = legacy(state)
             upgrade_dependency_store(state, from_version=1)
             from dispatcher_sdk.agents import dependency_delivery as delivery
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 epoch = delivery.begin_host_epoch(db)
                 delivery.put_event(db, 'event', {'secret': 'private'})
@@ -117,7 +118,7 @@ class DependencyInspectCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             path = legacy(state)
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 db.execute('CREATE TABLE agent_dependency_schema(version INTEGER NOT NULL)')
                 db.execute('INSERT INTO agent_dependency_schema VALUES(1)')
             before = snapshot(path)

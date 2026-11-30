@@ -1,4 +1,5 @@
 """Startup helper behavior; lock ownership and host integration stay external."""
+import contextlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -11,7 +12,7 @@ from dispatcher_sdk.agents.store import AgentStore
 
 
 def schema(path):
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         return list(db.iterdump())
 
 
@@ -64,7 +65,7 @@ class DependencyStartupTests(unittest.TestCase):
             with patch.object(delivery, 'initialize_dependency_store', side_effect=interrupted):
                 with self.assertRaisesRegex(RuntimeError, 'initialization interrupted'):
                     startup.open_store(path, fresh=True)
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
                 self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall(), [])
             with self.assertRaises(delivery.DependencyDeliveryError):
                 startup.preflight(path)

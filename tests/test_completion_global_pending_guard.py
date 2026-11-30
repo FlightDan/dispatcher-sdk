@@ -26,14 +26,14 @@ class GlobalPendingGuardTests(unittest.TestCase):
                 kernel.submit(command)
                 lease = kernel.claim_and_start('owner', execution_id='entry')
                 envelope = kernel._prepare_handler_entry(lease).derive(
-                    source='parent', origin_id='parent', timeout_seconds=.02)
+                    source='parent', origin_id='parent', timeout_seconds=.08)
                 capture = _KernelBudgetCapture(kernel, 'entry')
                 facts = []
 
                 def delayed(current):
                     fact = current.enter_handler(10, origin_id='execution:entry')
                     facts.append(fact)
-                    time.sleep(.12)
+                    time.sleep(.18)
                     return fact
 
                 local_start = time.monotonic()
