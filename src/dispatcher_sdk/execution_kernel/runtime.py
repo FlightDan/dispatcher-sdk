@@ -4167,6 +4167,16 @@ class InProcessRuntime:
         return max(5.0, min(self.lease_seconds, 30.0))
 
     @staticmethod
+    def _wait_for_thread_start(started: threading.Event, deadline: float) -> bool:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return started.is_set()
+            if started.wait(remaining):
+                return True
+            # A timed OS wait may return before the monotonic cutoff.
+
+    @staticmethod
     def _storage_contention(error: Exception) -> bool:
         return is_sqlite_contention(error)
 
@@ -5890,11 +5900,9 @@ class InProcessRuntime:
                             pass
             raise
         try:
-            startup = max(0, startup_deadline - time.monotonic())
             inherited = context.budget_envelope.deadline_monotonic(hard=True, sample=context._sample())
-            if inherited is not None:
-                startup = min(startup, max(0, inherited - time.monotonic()))
-            if not started.wait(startup):
+            monitor_deadline = startup_deadline if inherited is None else min(startup_deadline, inherited)
+            if not self._wait_for_thread_start(started, monitor_deadline):
                 active.clear()
                 cancelled = future.cancel()
                 if delivery_managed and not cancelled and entry_attempted.is_set():
@@ -6105,6 +6113,7 @@ class InProcessRuntime:
                         (view.remaining_work_seconds is not None and view.remaining_work_seconds > 0)
                         or (env_view.remaining_work_seconds is not None and env_view.remaining_work_seconds > 0)
                     )
+                    refreshed_view = None
                     if (
                         obs is not None
                         and obs.source != "projection"
@@ -6115,12 +6124,12 @@ class InProcessRuntime:
                             if completion_gate.acquire(blocking=False):
                                 if delivery_managed:
                                     try:
-                                        view = context._monitor_budget()
+                                        refreshed_view = context._monitor_budget()
                                     finally:
                                         completion_gate.release()
                                 else:
                                     completion_gate.release()
-                                    view = context._monitor_budget()
+                                    refreshed_view = context._monitor_budget()
                         except Exception as error:
                             waiting_owner = (
                                 isinstance(error, BudgetClockUnknownError)
@@ -6134,6 +6143,9 @@ class InProcessRuntime:
                                 raise
                     if completion.done():
                         return consume_published(completion.result())
+                    # The refresh may be the first trusted expired observation.
+                    if refreshed_view is not None:
+                        retain_live_handler_expiry(refreshed_view)
                     # Completion and revocation share one ordering lock. If
                     # it is held, preserve an unresolved handoff without waiting.
                     arbitration, published = revoke_for_monitor(park_timeout=True)

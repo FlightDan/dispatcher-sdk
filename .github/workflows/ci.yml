@@ -42,7 +42,7 @@ jobs:
   test:
     needs: candidate
     if: needs.candidate.outputs.verified_run_id == ''
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }} / ${{ matrix.python_arch }}
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }} / ${{ matrix.python_arch }}${{ matrix.shard && format(' (shard {0}/2)', matrix.shard) || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +67,11 @@ jobs:
           - os: windows-11-arm
             python-version: '3.10'
             python_arch: x64
+            shard: 1
+          - os: windows-11-arm
+            python-version: '3.10'
+            python_arch: x64
+            shard: 2
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -111,6 +116,8 @@ jobs:
       - name: Check typed SDK consumer compatibility
         run: python -m mypy --python-version 3.10 --follow-imports=silent --warn-unused-ignores tests/typing/orchestrator_consumer.py tests/typing/capability_consumer.py tests/typing/reliability_consumer.py tests/typing/application_consumer.py tests/typing/observability_consumer.py tests/typing/agents_consumer.py
       - name: Run SDK tests, source rebuild and isolated wheel consumers
+        env:
+          SDK_INSTALLED_SUITE_SHARD: ${{ matrix.shard }}
         run: python -m unittest -v tests.test_packaging tests.test_execution_kernel_isolated_consumer
       - name: Check documentation and README examples
         run: python scripts/check_docs.py
@@ -140,7 +147,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: execution-acceptance-${{ matrix.os }}-py${{ matrix.python-version }}-${{ matrix.python_arch }}-attempt-${{ github.run_attempt }}
+          name: execution-acceptance-${{ matrix.os }}-py${{ matrix.python-version }}-${{ matrix.python_arch }}${{ matrix.shard && format('-shard-{0}', matrix.shard) || '' }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sdk-execution-acceptance
           if-no-files-found: warn
   secrets:

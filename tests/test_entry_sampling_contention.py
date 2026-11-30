@@ -147,7 +147,26 @@ class EntrySamplingContentionTests(unittest.TestCase):
             original = HandlerContext._capture_entry_budget
             sample = runtime.kernel._sample_budget
             collided, release = threading.Event(), threading.Event()
+            wait_for_thread_start = runtime._wait_for_thread_start
+            early_wait_returns = []
             publishers = []
+
+            def wait_with_early_return(started, deadline):
+                original_wait = started.wait
+
+                def wait(timeout):
+                    if not early_wait_returns:
+                        self.assertTrue(collided.wait(3), 'no real sampling collision')
+                        self.assertFalse(started.is_set())
+                        observed = time.monotonic()
+                        self.assertLess(observed, deadline)
+                        early_wait_returns.append({'observed': observed, 'deadline': deadline})
+                        return False
+                    return original_wait(timeout)
+
+                with patch.object(started, 'wait', side_effect=wait):
+                    return wait_for_thread_start(started, deadline)
+
             def observed_sample(*args, **kwargs):
                 try:
                     return sample(*args, **kwargs)
@@ -190,12 +209,15 @@ class EntrySamplingContentionTests(unittest.TestCase):
                     release.set()
                     thread.join(3)
             try:
-                with patch.object(HandlerContext, '_capture_entry_budget', gated), \
+                startup_wait = (patch.object(runtime, '_wait_for_thread_start', side_effect=wait_with_early_return)
+                                if expire else nullcontext())
+                with startup_wait, patch.object(HandlerContext, '_capture_entry_budget', gated), \
                         patch.object(runtime.kernel, '_sample_budget', side_effect=observed_sample):
                     result = runtime.run_once(execution_id='job')
                 evidence = Path(directory) / 'sampling-evidence.json'
                 evidence.write_text(json.dumps({'scope': 'local Runtime sampling contention; no model or G05 acceptance',
                     'expire': expire, 'collisions': collisions, 'entry_failures': entry_failures,
+                    'early_wait_returns': early_wait_returns,
                     'business_calls': len(calls), 'execution_state': result.state,
                     'publisher_errors': errors}, indent=2), encoding='utf-8')
                 print('runtime_entry_sampling_evidence=' + str(evidence), flush=True)
@@ -204,6 +226,7 @@ class EntrySamplingContentionTests(unittest.TestCase):
                 self.assertFalse(errors)
                 self.assertTrue(all(not thread.is_alive() for thread in publishers))
                 if expire:
+                    self.assertEqual(1, len(early_wait_returns))
                     self.assertEqual([], calls)
                     self.assertNotEqual('succeeded', result.state)
                     self.assertEqual(1, len(entry_failures))

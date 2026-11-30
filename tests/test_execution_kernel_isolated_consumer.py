@@ -315,9 +315,18 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                     sys.stderr.write("Installed suite progress: " + str(progress_path) + "\\n")
                     sys.stderr.flush()
                     suite = unittest.defaultTestLoader.discover("tests")
+                    discovered = suite.countTestCases()
+                    shard = os.environ.get("SDK_INSTALLED_SUITE_SHARD")
+                    if shard:
+                        if shard not in {"1", "2"}:
+                            raise ValueError("invalid installed-suite shard: " + shard)
+                        # Discovery returns module suites in sorted path order.
+                        # Keep each module's fixtures together on one runner.
+                        suite = unittest.TestSuite(list(suite)[int(shard) - 1::2])
                     if suite.countTestCases() == 0:
                         raise RuntimeError("installed test discovery returned no tests")
                     progress("suite_started", pid=os.getpid(),
+                             discovered_test_count=discovered, shard=shard,
                              test_count=suite.countTestCases(), wall_time=time.time())
                     result = unittest.TextTestRunner(verbosity=2,
                         resultclass=lambda *args, **kwargs: RetainedResult(

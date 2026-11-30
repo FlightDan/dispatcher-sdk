@@ -1,11 +1,13 @@
 """Identify an actual Python callee after expiry, never a return-gap callback."""
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import Kernel
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
+from dispatcher_sdk.execution_kernel.context import HandlerContext
 from tests._acceptance_evidence import retained_directory
 
 
@@ -47,6 +49,48 @@ class LiveInvocationTimeoutTests(unittest.TestCase):
                 finally:
                     release.set()
                     runtime.close()
+
+    def test_expired_monitor_refresh_confirms_live_bound_handler(self):
+        entered, release = threading.Event(), threading.Event()
+        observations = []
+        original_monitor = HandlerContext._monitor_budget
+
+        class Worker:
+            def work(self, payload, context):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError('bound handler gate was not released')
+                return 42
+
+        def monitor(context, **kwargs):
+            view = original_monitor(context, **kwargs)
+            observations.append(view)
+            if len(observations) == 1:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(view.clock_status, 'trusted')
+                self.assertGreater(view.remaining_work_seconds, 0)
+                observation = context._last_monitor_observation
+                cutoff = observation.envelope.deadline_monotonic(sample=observation.sample)
+                self.assertIsNotNone(cutoff)
+                time.sleep(max(0, cutoff - time.monotonic()) + .06)
+            return view
+
+        root = retained_directory('sdk-live-callee-refreshed-timeout-')
+        runtime = Kernel.open_sqlite(root/'kernel', {'work': Worker().work},
+            isolation_mode='thread', lease_seconds=90)
+        try:
+            runtime.submit(runtime.command('work', execution_id='x', idempotency_key='x',
+                correlation_id='x', timeout_seconds=1, payload={}))
+            with patch.object(HandlerContext, '_monitor_budget', monitor):
+                result = runtime.run_once(execution_id='x')
+            self.assertEqual(len(observations), 2)
+            self.assertEqual(observations[1].clock_status, 'trusted')
+            self.assertEqual(observations[1].remaining_work_seconds, 0)
+            self.assertEqual(result.state, 'timed_out', result.to_dict())
+            self.assertEqual(runtime.kernel.get('x').result.to_dict(), result.result.to_dict())
+        finally:
+            release.set()
+            runtime.close()
 
     def test_post_return_tracer_frame_is_not_the_handler(self):
         paused, release = threading.Event(), threading.Event()

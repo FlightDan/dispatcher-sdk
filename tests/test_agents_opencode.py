@@ -1,3 +1,4 @@
+import _socket
 import io
 import json
 import socket
@@ -5,10 +6,12 @@ import tempfile
 import threading
 import time
 import unittest
+from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from dispatcher_sdk.agents import bridge
+from dispatcher_sdk.agents import bridge, proxy as proxy_module
 from dispatcher_sdk.agents.opencode import (OpenCodeAdapter, OpenCodeConfigurationError,
                                             OpenCodeUnsupportedBudgetError, _safe_agent_error)
 from dispatcher_sdk.agents.proxy import MeteredProxy, ProxyCleanupUnknownError
@@ -74,7 +77,7 @@ class OpenCodeTests(unittest.TestCase):
         response = MagicMock(status=200)
         response.getheader.return_value = 'text/event-stream'
         response.read1.side_effect = [b'data: ok\n\n', b'']
-        upstream = MagicMock()
+        upstream = MagicMock(sock=None)
         upstream.getresponse.return_value = response
         with patch('dispatcher_sdk.agents.proxy._OwnedServer', side_effect=make_server), \
              patch('dispatcher_sdk.agents.proxy.HTTPSConnection', return_value=upstream):
@@ -95,6 +98,7 @@ class OpenCodeTests(unittest.TestCase):
             self.assertNotEqual(proxy.token, 'upstream-secret')
             self.assertEqual(handler.wfile.getvalue(), b'data: ok\n\n')
             proxy.close()
+            self.assertTrue(proxy.cleanup_complete)
 
     def test_proxy_budget_denial_stops_forwarding(self):
         context = Context()
@@ -134,7 +138,7 @@ class OpenCodeTests(unittest.TestCase):
                 response = MagicMock(status=200)
                 response.getheader.return_value = 'text/event-stream'
                 response.read1.side_effect = [b'data: ok\n\n', b'']
-                upstream = MagicMock()
+                upstream = MagicMock(sock=None)
                 upstream.getresponse.return_value = response
                 with patch('dispatcher_sdk.agents.proxy._OwnedServer', side_effect=make_server), \
                      patch('dispatcher_sdk.agents.proxy.HTTPSConnection', return_value=upstream):
@@ -285,6 +289,37 @@ class OpenCodeTests(unittest.TestCase):
                 call.join(2)
             proxy.close()
             self.assertEqual(sent, ['connect'])
+
+    def test_windows_proxy_close_reaps_socket_detached_during_shutdown(self):
+        try:
+            upstream, peer = socket.socketpair()
+        except PermissionError as exc:
+            self.skipTest(f'local socket pair denied: {exc}')
+
+        class DetachingSocket(socket.socket):
+            def shutdown(self, how):
+                super().shutdown(how)
+                # Model HTTPConnection detaching before its socket close finishes.
+                connection.sock = None
+                proxy._close_connection(connection)
+
+        with upstream, peer, DetachingSocket(fileno=upstream.detach()) as sock, sock.makefile('rb'), \
+                patch.object(proxy_module, '_OwnedServer', return_value=MagicMock(server_port=5555)), \
+                patch.object(proxy_module, 'os', SimpleNamespace(name='nt')), \
+                patch.object(proxy_module, '_socket', _socket, create=True):
+            proxy = MeteredProxy('https://provider.example/v1', 'key', Context(), time.time() + 20)
+            connection = HTTPConnection('provider.example')
+            connection.sock = sock
+            with proxy._condition:
+                proxy._connections.add(connection)
+                proxy._connection_workers[connection] = set()
+                proxy._connection_responses[connection] = set()
+            self.assertTrue(proxy._server_entered.wait(1))
+            self.assertTrue(proxy._shutdown_entered.wait(1))
+            proxy.close()
+            self.assertIsNone(connection.sock)
+            self.assertTrue(proxy.cleanup_complete)
+            self.assertEqual(sock.fileno(), -1)
 
     def test_real_proxy_close_reports_stalled_charge_and_prevents_forwarding(self):
         try:

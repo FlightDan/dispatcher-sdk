@@ -105,7 +105,14 @@ class ReleaseCandidateTests(unittest.TestCase):
             "run_id": 100, "run_attempt": 1, "artifact_id": 500,
             "artifact_name": "release-packages-100-1"})
         self.assertIn("actions/runs/100/attempts/1/jobs?per_page=100", api.calls)
-        self.assertEqual(len(release.EXPECTED_JOBS), 17)
+        self.assertEqual(len(release.EXPECTED_JOBS), 18)
+
+    def test_unsplit_arm_job_cannot_stand_in_for_a_missing_shard(self):
+        api = FakeGitHub()
+        arm = "windows-11-arm / Python 3.10 / x64"
+        job = next(job for job in api.jobs if job["name"] == arm + " (shard 2/2)")
+        job["name"] = arm
+        self.assertEqual(release.find_candidate(api, COMMIT), {})
 
     def test_reused_run_with_skipped_matrix_cannot_prove_acceptance(self):
         api = FakeGitHub()

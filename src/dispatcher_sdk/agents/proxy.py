@@ -704,18 +704,20 @@ class MeteredProxy:
                 except OSError:
                     pass
         for connection in connections:
+            sock = connection.sock
+            if sock is None:
+                continue
             try:
-                if connection.sock is not None:
-                    connection.sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            if os.name == 'nt' and connection.sock is not None:
+            if os.name == 'nt':
                 try:
-                    _socket.socket.close(connection.sock)
+                    _socket.socket.close(sock)
                 except OSError:
                     pass
                 try:
-                    connection.sock.close()
+                    sock.close()
                 except OSError:
                     pass
         if (self._server_acquiring or self._thread is None or self._shutdown_worker is None

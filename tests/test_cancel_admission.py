@@ -246,14 +246,15 @@ class CancelAdmissionTests(unittest.TestCase):
     def test_lifecycle_admission_spends_the_same_original_control_window(self):
         writer = self.writer()
         ready, admission_started, release = (threading.Event(), threading.Event(), threading.Event())
+        original_timeout, lifecycle_delay = .75, .18
         admission_start = []
 
         def hold_lifecycle():
             with self.runtime._lifecycle_lock:
                 ready.set()
-                if not admission_started.wait(.5):
+                if not admission_started.wait(2):
                     return
-                release_at = admission_start[0] + .18
+                release_at = admission_start[0] + lifecycle_delay
                 while not release.is_set():
                     remaining = release_at - time.monotonic()
                     if remaining <= 0:
@@ -262,8 +263,6 @@ class CancelAdmissionTests(unittest.TestCase):
 
         holder = threading.Thread(target=hold_lifecycle)
         holder.start()
-        self.assertTrue(ready.wait(.5))
-        before = time.monotonic()
         original_bounded_lifecycle = self.runtime._bounded_lifecycle
 
         def observe_lifecycle_admission(timeout_seconds, **kwargs):
@@ -272,29 +271,35 @@ class CancelAdmissionTests(unittest.TestCase):
             return original_bounded_lifecycle(timeout_seconds, **kwargs)
 
         try:
-            with patch.object(self.runtime, '_bounded_lifecycle', side_effect=observe_lifecycle_admission), \
+            self.assertTrue(ready.wait(2))
+            # Allow real retry slices after lifecycle admission. A restarted
+            # window would extend even the last slice past the caller's cutoff.
+            with patch.object(self.runtime, '_cancel_with_deadline',
+                              wraps=self.runtime._cancel_with_deadline) as cancel_with_deadline, \
+                    patch.object(self.runtime, '_bounded_lifecycle', side_effect=observe_lifecycle_admission), \
                     patch.object(self.runtime.kernel, 'cancel', side_effect=self.observed_cancel):
-                with self.assertRaises(sqlite3.OperationalError):
-                    self.cancel(timeout=.25)
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    self.cancel(timeout=original_timeout)
             self.assertTrue(self.calls)
-            first_call = self.calls[0]
-            elapsed_to_first_call = first_call['at'] - before
-            lifecycle_wait = first_call['at'] - admission_start[0]
-            remaining_after_minimum_lifecycle_wait = .25 - .18
+            self.assertIs(caught.exception, self.raw_errors[-1])
+            control_deadline = cancel_with_deadline.call_args.kwargs['control_deadline']
+            lifecycle_wait = self.calls[0]['at'] - admission_start[0]
+            last_slice_end = self.calls[-1]['at'] + self.calls[-1]['timeout_seconds']
             self.evidence['records'].append({'scenario': 'lifecycle_consumes_original_window',
-                'original_timeout': .25, 'elapsed_to_first_call': elapsed_to_first_call,
-                'lifecycle_wait': lifecycle_wait,
-                'remaining_after_minimum_lifecycle_wait': remaining_after_minimum_lifecycle_wait,
-                'first_kernel_timeout': first_call['timeout_seconds']})
-            self.assertGreaterEqual(lifecycle_wait, .18)
-            self.assertLess(first_call['timeout_seconds'], .08)
-            self.assertLessEqual(first_call['timeout_seconds'], remaining_after_minimum_lifecycle_wait)
-            self.assertTrue(all(call['at'] < before+.25 for call in self.calls))
+                'original_timeout': original_timeout, 'lifecycle_wait': lifecycle_wait,
+                'control_deadline': control_deadline, 'last_slice_end': last_slice_end})
+            self.assertGreaterEqual(lifecycle_wait, lifecycle_delay)
+            # Kernel-entry timestamps are taken after the Runtime computes the
+            # forwarded timeout. Allow scheduling between those observations.
+            for call in self.calls:
+                self.assertLessEqual(call['at'] + call['timeout_seconds'], control_deadline + .03)
         finally:
             release.set()
-            holder.join(1)
+            admission_started.set()
+            holder.join(2)
             writer.rollback()
             writer.close()
+        self.assertEqual('running', self.runtime.kernel.get('parent').state)
 
     def test_progress_committed_before_retry_rejects_original_stall_token(self):
         writer = self.writer()
@@ -682,9 +687,14 @@ class CancelAdmissionTests(unittest.TestCase):
             self.evidence['records'].append({'scenario': 'bounded_local_failure_no_storage', 'report': report})
 
     def test_successful_cancel_keeps_local_facts_when_optional_writers_exhaust_its_allowance(self):
+        journal = self.runtime._settlement_journal
+        kernel = self.runtime.kernel
+        identity = ('parent', self.lease.attempt, self.lease.fence)
+        phases = {'cancellation_requested', 'cancellation_authority_revoked',
+                  'cancellation_process_cleanup', 'cancellation_remote_cleanup'}
         writers = []
         try:
-            for path in (self.runtime._settlement_journal.path, self.runtime.observation_journal.path):
+            for path in (journal.path, self.runtime.observation_journal.path):
                 writer = sqlite3.connect(path, timeout=.1)
                 writers.append(writer)
                 writer.execute('BEGIN IMMEDIATE')
@@ -697,30 +707,49 @@ class CancelAdmissionTests(unittest.TestCase):
             # Two independently held writers must share the original allowance;
             # each cancellation phase cannot start another pair of .1s waits.
             self.assertLess(elapsed, .6)
+            report = self.runtime.observe('parent', timeout=1)
+            local = report['local_cancellation_diagnostics']
+            self.assertFalse(report['complete'])
+            self.assertFalse(local['persisted'])
+            notes = {item['phase']: item for item in local['notes']}
+            self.assertEqual(phases, set(notes))
+            for note in notes.values():
+                self.assertFalse(note['persisted'])
+                self.assertNotIn('persisted_at', note)
+                self.assertEqual({'execution_id': 'parent', 'attempt': self.lease.attempt,
+                    'fence': self.lease.fence}, note['identity'])
+            self.assertLessEqual(notes['cancellation_requested']['captured_at'],
+                                 notes['cancellation_authority_revoked']['captured_at'])
+            held = journal.inspect_notes('parent', timeout_seconds=1)
+            self.assertTrue(held['complete'])
+            self.assertEqual([], held['notes'])
+            with self.runtime._diagnostic_pending_lock:
+                pending = dict(self.runtime._diagnostic_pending)
+            self.assertEqual(len(phases), len(pending))
+            self.assertEqual(phases, {phase for _, phase, _ in pending.values()})
+            self.evidence['records'].append({'scenario': 'successful_cancel_optional_writers_held',
+                'original_timeout': .3, 'elapsed': elapsed, 'report': report})
         finally:
             for writer in writers:
                 try:
                     writer.rollback()
                 finally:
                     writer.close()
-        report = self.runtime.observe('parent')
-        local = report['local_cancellation_diagnostics']
-        self.assertFalse(report['complete'])
-        self.assertFalse(local['persisted'])
-        notes = {item['phase']: item for item in local['notes']}
-        self.assertEqual({'cancellation_requested', 'cancellation_authority_revoked',
-            'cancellation_process_cleanup', 'cancellation_remote_cleanup'}, set(notes))
-        for note in notes.values():
-            self.assertFalse(note['persisted'])
-            self.assertNotIn('persisted_at', note)
-            self.assertEqual({'execution_id': 'parent', 'attempt': self.lease.attempt,
-                'fence': self.lease.fence}, note['identity'])
-        self.assertLessEqual(notes['cancellation_requested']['captured_at'],
-                             notes['cancellation_authority_revoked']['captured_at'])
-        self.assertEqual([], self.runtime._settlement_journal.inspect_notes('parent')['notes'])
-        self.assertEqual('cancelled', self.runtime.kernel.get('parent').state)
-        self.evidence['records'].append({'scenario': 'successful_cancel_optional_writers_held',
-            'original_timeout': .3, 'elapsed': elapsed, 'report': report})
+        # Verify delivery after the fixture removes contention, before close.
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 3)
+        durable = journal.inspect_notes('parent', timeout_seconds=1)
+        acknowledged = {event_id: kernel.lifecycle_event_delivered(
+            event_id, identity=identity, timeout_seconds=1) for event_id in pending}
+        open_producers = kernel.lifecycle_list_open_producers(timeout_seconds=1)['producers']
+        self.evidence['records'].append({'scenario': 'successful_cancel_optional_writers_released',
+            'durable': durable, 'acknowledged': acknowledged, 'open_producers': open_producers})
+        self.assertTrue(durable['complete'])
+        self.assertEqual(list(pending.values()), [
+            (note['identity'], note['phase'], note['evidence']) for note in durable['notes']])
+        self.assertEqual(dict.fromkeys(pending, True), acknowledged)
+        self.assertEqual([], open_producers)
+        self.assertFalse(self.runtime._diagnostic_close_pending())
+        self.assertEqual('cancelled', kernel.get('parent').state)
 
     def test_failed_cancel_historical_filters_and_restart_do_not_claim_durability(self):
         path = self.root/'historical.sqlite3'

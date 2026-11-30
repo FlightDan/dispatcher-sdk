@@ -509,10 +509,13 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
             timeout_seconds=5, payload={})
         kernel.submit(command)
         lease = kernel.claim_and_start('owner')
-        admitted = kernel.prepare_execution_budget(lease)
+        # The result reader needs a real, confirmed parent lease. Prepare it
+        # independently of the short child observation budget under test.
+        admitted = kernel.prepare_execution_budget(lease, timeout_seconds=2)
+        entered = admitted.enter_handler(command.timeout_seconds, origin_id='execution:parent')
+        entered = kernel.confirm_handler_entry(lease, entered, timeout_seconds=2)
         context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
-                                 budget_envelope=admitted)
-        context._enter_handler()
+                                 budget_envelope=entered)
         journal = ObservationJournal(root/'observations.sqlite3', kernel_path=kernel.db_path,
                                      source_id='delivery-test')
         capability = HandlerChildren(kernel, command, lease, context.budget_envelope,

@@ -163,15 +163,15 @@ os._exit(0)
 
     def test_split_reads_reject_nonfinite_evidence(self):
         journal = self.upgrade()
-        journal.record_split(lease(), self.fact, self.decision, self.budget)
+        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         for value in ('NaN', 'Infinity', '-Infinity'):
             with self.subTest(value=value):
                 with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                     db.execute('UPDATE settlement_records SET evidence_json=?', ('{"nested":[' + value + ']}',))
                 with self.assertRaises(ValueError):
-                    journal.inspect_split(lease())
+                    journal.inspect_split(lease(), timeout_seconds=1)
                 with self.assertRaises(ValueError):
-                    journal.record_split(lease(), self.fact, self.decision, self.budget)
+                    journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
 
     def test_oversized_split_content_is_rejected_before_full_row_fetch(self):
         journal = self.upgrade()
@@ -268,7 +268,7 @@ os._exit(0)
 
     def test_oversized_stored_identity_is_rejected_before_full_fetch(self):
         journal = self.upgrade()
-        journal.record_split(lease(), self.fact, self.decision, self.budget)
+        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         huge_id = 'x' * 300_000
         with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('UPDATE settlement_records SET execution_id=?', (huge_id,))
@@ -291,8 +291,8 @@ os._exit(0)
 
         with patch.object(journal, '_connection', guarded):
             with self.assertRaises(ValueError):
-                journal.inspect_split({'execution_id': huge_id, 'attempt': 1, 'fence': 1})
-        scan = journal.next_split_pending()
+                journal.inspect_split({'execution_id': huge_id, 'attempt': 1, 'fence': 1}, timeout_seconds=1)
+        scan = journal.next_split_pending(timeout_seconds=1)
         self.assertTrue(scan['oversized'])
         self.assertIsNone(scan['identity'])
 

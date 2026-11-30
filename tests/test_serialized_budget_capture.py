@@ -380,8 +380,9 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
             self.assertEqual('confirmed', context.close()['budget_checkpoint']['state'])
         finally:
             with other_owner._lock:
+                # The foreign owner's cleanup has its own storage window.
                 self.kernel._finish_budget_sample(token, 'other', envelope,
-                    _owner=other_owner, _capture_lease=lease)
+                    timeout_seconds=2, _owner=other_owner, _capture_lease=lease)
 
 
 if __name__ == '__main__':

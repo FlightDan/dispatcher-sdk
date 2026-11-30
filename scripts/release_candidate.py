@@ -24,7 +24,7 @@ EXPECTED_JOBS = frozenset(
     )
     for version in ("3.10", "3.11", "3.12", "3.13")
     if not (runner == "windows-11-arm" and version == "3.10")
-) | {"windows-11-arm / Python 3.10 / x64", "secrets"}
+) | {f"windows-11-arm / Python 3.10 / x64 (shard {shard}/2)" for shard in (1, 2)} | {"secrets"}
 
 
 class CandidateError(Exception):

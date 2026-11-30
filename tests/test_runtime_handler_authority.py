@@ -36,17 +36,29 @@ class HandlerAuthorityTests(unittest.TestCase):
         runtime = Kernel.open_sqlite(path, {'work': handler}, isolation_mode='thread', managed_delivery=True)
         connection = runtime.kernel._connection
         complete = runtime.kernel._complete_owned_handler_result
+        commit, rollback = connection.commit, connection.rollback
         observations = []
         def failed_commit(*args, **kwargs):
+            # Managed delivery reads from this connection too. Only the
+            # handler's own completion transaction receives the faults.
+            completion_thread = threading.current_thread()
+            commit_error = OSError('injected commit failure')
+            rollback_error = OSError('injected rollback failure')
             def broken_commit():
-                raise OSError('injected commit failure')
+                if threading.current_thread() is completion_thread:
+                    raise commit_error
+                return commit()
             def broken_rollback():
-                raise OSError('injected rollback failure')
+                if threading.current_thread() is completion_thread:
+                    raise rollback_error
+                return rollback()
             with patch.object(connection, 'commit', new=broken_commit), \
                     patch.object(connection, 'rollback', new=broken_rollback):
                 try:
                     complete(*args, **kwargs)
-                except OSError:
+                except OSError as error:
+                    self.assertIs(error, commit_error)
+                    self.assertIs(error.__cause__, rollback_error)
                     lease, result = args[1:3]
                     visible_on_owner = connection.in_transaction
                     with self.assertRaises(StorageIsolationError):

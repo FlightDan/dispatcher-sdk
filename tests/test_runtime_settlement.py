@@ -407,8 +407,24 @@ class RuntimeSettlementTests(unittest.TestCase):
                   + repr(maintenance))
 
     def cancelled_retained_outcome(self, name):
-        runtime, writer, calls, original, receipt = self.run_with_result_writer_locked(name)
-        self.stop_maintenance(runtime)
+        # The test owns recovery after cancellation. Admit the real worker
+        # to its stop path while the fixture still holds the Kernel writer.
+        settlement_loop = runtime_module.Runtime._settlement_loop
+        enter_settlement_loop = threading.Event()
+
+        def enter_on_stop(runtime):
+            enter_settlement_loop.wait()
+            settlement_loop(runtime)
+
+        try:
+            with patch.object(runtime_module.Runtime, "_settlement_loop", new=enter_on_stop):
+                runtime, writer, calls, original, receipt = self.run_with_result_writer_locked(name)
+            runtime.request_stop()
+        finally:
+            enter_settlement_loop.set()
+        self.assertIsNotNone(runtime._settlement_thread)
+        runtime._settlement_thread.join(1)
+        self.assertFalse(runtime._settlement_thread.is_alive())
         writer.rollback()
         current = runtime.kernel.get(name)
         cancelled = runtime.cancel(name, expected_revision=current.revision)

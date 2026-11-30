@@ -1,18 +1,17 @@
 """A published handler outcome remains factual when a monitor times out."""
 
-import tempfile
 import inspect
 import math
 import threading
 import time
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import Kernel
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
 from dispatcher_sdk.execution_kernel.context import HandlerContext
 from dispatcher_sdk.execution_kernel.budget import BudgetEnvelope
+from tests._acceptance_evidence import retained_directory
 from tests.test_runtime_settlement import settlement_gated_success
 
 
@@ -21,10 +20,10 @@ _RETAINED = []
 
 class PublishedOutcomeMonitorRaceTests(unittest.TestCase):
     def test_original_outcome_is_retained_when_monitor_finishes_after_deadline(self):
-        directory = Path(tempfile.mkdtemp(prefix='sdk-published-monitor-race-'))
+        directory = retained_directory('sdk-published-monitor-race-')
         fixture = {'directory': directory, 'threads': [], 'errors': []}
         _RETAINED.append(fixture)
-        monitor_entered, release_monitor, published = threading.Event(), threading.Event(), threading.Event()
+        monitor_entered, release_monitor, published, driver_done = (threading.Event() for _ in range(4))
         captured, monitor_views, results, entry_deadlines, publication_times = [], [], [], [], []
         name = 'published-monitor-race'
         value = {'message': 'actual handler returned while lifecycle was held'}
@@ -62,8 +61,8 @@ class PublishedOutcomeMonitorRaceTests(unittest.TestCase):
                 return view
             return original_monitor(context, *args, **kwargs)
 
-        def capture(outcome, context):
-            original_capture(outcome, context)
+        def capture(outcome, context, **kwargs):
+            original_capture(outcome, context, **kwargs)
             if context.command.execution_id == name:
                 captured.append((outcome, time.monotonic(), context.lease))
 
@@ -79,6 +78,8 @@ class PublishedOutcomeMonitorRaceTests(unittest.TestCase):
                 results.append(runtime.run_once(execution_id=name))
             except BaseException as error:
                 fixture['errors'].append(error)
+            finally:
+                driver_done.set()
 
         driver = threading.Thread(target=drive, name='test-monitor-race-driver', daemon=True)
         fixture['threads'].append(driver)
@@ -98,10 +99,13 @@ class PublishedOutcomeMonitorRaceTests(unittest.TestCase):
                     patch.object(runtime_module.Future, 'set_result', new=publish):
                 driver_start_attempted = True
                 driver.start()
-                wait_end = time.monotonic() + 3
+                wait_end = time.monotonic() + runtime._handler_start_timeout()
                 while not ready.exists() and time.monotonic() < wait_end:
-                    threading.Event().wait(.005)
-                self.assertTrue(ready.exists(), 'real handler did not enter')
+                    if driver_done.wait(.005):
+                        break
+                self.assertTrue(ready.exists(), {'errors': fixture['errors'], 'entry_deadlines': entry_deadlines,
+                    'results': [result.to_dict() for result in results],
+                    'diagnostic': runtime._diagnostic_errors.get(name)})
                 self.assertEqual(len(entry_deadlines), 1)
                 fixture['deadline'], entry_lease = entry_deadlines[0]
                 self.assertTrue(math.isfinite(fixture['deadline']))
@@ -115,7 +119,7 @@ class PublishedOutcomeMonitorRaceTests(unittest.TestCase):
                 self.assertEqual(entry_lease.execution_id, name)
                 self.assertEqual(actual['kind'], 'ok')
                 self.assertEqual(actual['value'], value)
-                self.assertTrue(actual['completion_time_known'])
+                self.assertTrue(actual['completion_time_known'], actual)
                 self.assertLess(captured_at, fixture['deadline'])
                 self.assertEqual(len(publication_times), 1)
                 self.assertLess(publication_times[0], fixture['deadline'])
