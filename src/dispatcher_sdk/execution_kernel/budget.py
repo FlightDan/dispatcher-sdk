@@ -94,6 +94,24 @@ _PROCESS_CLOCK_PID = os.getpid()
 _CACHED_LINUX_BOOT_ID: tuple[int, Any, str] | None = None
 
 
+def _windows_boot_elapsed_seconds() -> float:
+    """Return suspend-inclusive Windows uptime seconds, preferring QPC interrupt time."""
+    import ctypes
+
+    win_dll = getattr(ctypes, "WinDLL")
+    try:
+        interrupt_time = ctypes.c_ulonglong()
+        query_precise = win_dll("kernelbase").QueryInterruptTimePrecise
+        query_precise.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+        query_precise.restype = None
+        query_precise(ctypes.byref(interrupt_time))
+        return interrupt_time.value / 10_000_000.0
+    except (AttributeError, OSError):
+        ticks = win_dll("kernel32").GetTickCount64
+        ticks.argtypes, ticks.restype = [], ctypes.c_ulonglong
+        return ticks() / 1000.0
+
+
 def _windows_boot_sample() -> tuple[str, float] | None:
     """Use an OS-provided boot GUID and suspend-inclusive tick count.
 
@@ -120,9 +138,10 @@ def _windows_boot_sample() -> tuple[str, float] | None:
                 or environment.firmware_type not in (0, 1, 2)
                 or not any(environment.identifier)):
             return None
-        ticks = win_dll("kernel32").GetTickCount64
-        ticks.argtypes, ticks.restype = [], ctypes.c_ulonglong
-        return f"windows-boot:{uuid.UUID(bytes_le=bytes(environment.identifier))}", ticks() / 1000.0
+        return (
+            f"windows-boot:{uuid.UUID(bytes_le=bytes(environment.identifier))}",
+            _windows_boot_elapsed_seconds(),
+        )
     except (AttributeError, OSError, ValueError):
         return None
 

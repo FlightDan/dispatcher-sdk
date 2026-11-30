@@ -458,7 +458,7 @@ assert not os.path.exists(PATH)
         owner = self.open()
         start = threading.Thread.start
         def delayed(thread):
-            time.sleep(.1)
+            time.sleep(.12)
             return start(thread)
         started = time.monotonic()
         with patch.object(threading.Thread, 'start', delayed):

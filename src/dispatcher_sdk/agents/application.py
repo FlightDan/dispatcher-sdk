@@ -974,6 +974,8 @@ class AgentApp:
         self._resource_retirement_lock = threading.RLock()
         self._local_resource_owners = {}
         self._host_lock = None
+        self.store = None
+        self.budget = None
         self.workspace_ownership = None
         self._workspace_contract = None
         self.host_key = str(self.state_dir)
@@ -1181,6 +1183,10 @@ class AgentApp:
                     # if closing it fails, even before self.orchestrator existed.
                     self._initialization_orchestrator = opened_orchestrator
                     opened_orchestrator.close()
+                if self.store is not None:
+                    self.store.close()
+                if self.budget is not None:
+                    self.budget.close()
                 if self.workspace_ownership is not None:
                     self.workspace_ownership.close()
                 self._release_host_lock()

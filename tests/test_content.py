@@ -240,6 +240,91 @@ class ContentCodecTests(unittest.TestCase):
             encode_value(self.connection, value, threshold=16)
         self.assertEqual(self.object_count(), 0)
 
+    def test_scalar_canonical_bytes_matches_reference_semantics(self):
+        import math
+        import random
+        import struct
+        import sys
+
+        from dispatcher_sdk.content import _canonical, _canonical_bytes
+
+        class IntSub(int):
+            pass
+
+        class FloatSub(float):
+            pass
+
+        class StrSub(str):
+            pass
+
+        def ref_bytes(value):
+            return len(_canonical(value).encode("utf-8"))
+
+        scalars = [
+            None,
+            True,
+            False,
+            0,
+            -0,
+            1,
+            -1,
+            2**63 - 1,
+            -(2**63),
+            2**200,
+            -(2**200),
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1e20,
+            -1e-20,
+            sys.float_info.min,
+            sys.float_info.max,
+            float.fromhex("0x1.0000000000001p-1022"),
+            5e-324,
+            "",
+            "abc",
+            'quote"slash\\back\b\f\n\r\t\x00\x1f',
+            "".join(chr(i) for i in range(128)),
+            "中文🐆",
+            "mix\"\\中文\n\t\x07\u2028\u2029",
+        ]
+        for value in scalars:
+            with self.subTest(value=repr(value)):
+                self.assertEqual(_canonical_bytes(value), ref_bytes(value))
+
+        for bad in (IntSub(42), FloatSub(1.5), StrSub("sub"), float("nan"), float("inf"), float("-inf"), object()):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError):
+                    ref_bytes(bad)
+                with self.assertRaises(ValueError):
+                    _canonical_bytes(bad)
+
+        rng = random.Random(20261130)
+        for _ in range(1000):
+            bits = rng.getrandbits(64)
+            flt = struct.unpack("!d", struct.pack("!Q", bits))[0]
+            if math.isfinite(flt):
+                self.assertEqual(_canonical_bytes(flt), ref_bytes(flt))
+            else:
+                with self.assertRaises(ValueError):
+                    _canonical_bytes(flt)
+
+        with self.assertRaises(UnicodeEncodeError):
+            _canonical_bytes("\ud800")
+
+        old_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+        if old_limit is not None:
+            big = 10**641
+            try:
+                sys.set_int_max_str_digits(640)
+                with self.assertRaises(ValueError):
+                    ref_bytes(big)
+                with self.assertRaises(ValueError):
+                    _canonical_bytes(big)
+            finally:
+                sys.set_int_max_str_digits(old_limit)
+
 
 if __name__ == "__main__":
     unittest.main()

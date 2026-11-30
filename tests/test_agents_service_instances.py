@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult, ServiceError
 from dispatcher_sdk.agents.application import AgentExecutionError
+from dispatcher_sdk.agents.files import FileTools
 from dispatcher_sdk.agents.opencode import OpenCodeUnknownResultError
 
 
@@ -86,6 +87,8 @@ def assert_ordinary(test, app, invocation):
 
 class ServiceInstanceTests(unittest.TestCase):
     def setUp(self):
+        if not FileTools._supported():
+            self.skipTest("Linux openat2 required")
         try:
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))

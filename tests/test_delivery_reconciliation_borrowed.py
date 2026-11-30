@@ -19,7 +19,7 @@ class BorrowedDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.kernel = SQLiteKernel(root / 'kernel')
         self.addCleanup(self.kernel.close)
         self.path = root / 'journal'
@@ -79,7 +79,7 @@ class BorrowedDeliveryTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.reconciler()
 
     def test_real_v7_owner_is_rejected_as_v8_before_journal_operations(self):
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         source, target = root / 'v7-source', root / 'v7-target'
         SettlementJournal(source, source_id='runtime', kernel_path=self.kernel.db_path, timeout_seconds=2)
         SettlementJournal.upgrade_v4_delivery_copy(source, target, **self.binding,

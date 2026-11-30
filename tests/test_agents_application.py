@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 from dispatcher_sdk.agents.application import AgentExecutionError
+from dispatcher_sdk.agents.files import FileTools
 from dispatcher_sdk.agents.store import AgentConflictError
 
 
@@ -62,6 +63,8 @@ class AgentApplicationTests(unittest.TestCase):
             self.skipTest(f"loopback denied: {exc}")
 
     def test_sdk_result_artifact_replay_and_reopen(self):
+        if not FileTools._supported():
+            self.skipTest("Linux openat2 required")
         self.require_loopback()
         adapter = ToolAdapter()
         with tempfile.TemporaryDirectory() as directory:
@@ -99,6 +102,8 @@ class AgentApplicationTests(unittest.TestCase):
                             second.service("x", session_key="a")
 
     def test_frozen_prompt_replay_survives_deleted_source(self):
+        if not FileTools._supported():
+            self.skipTest("Linux openat2 required")
         self.require_loopback()
         with tempfile.TemporaryDirectory() as directory:
             prompt = Path(directory) / "prompt.txt"

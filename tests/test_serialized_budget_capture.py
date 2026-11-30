@@ -229,7 +229,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         token = self.kernel._begin_budget_sample('other', _owner=other_owner, _lease=lease)
         try:
             with self.assertRaisesRegex(BudgetClockUnknownError, 'budget_clock_sample_unresolved:sampling'):
-                _capture_serialized_completion_observation(context)
+                _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 1)
             owner = context._return_budget_capture
             self.assertFalse(owner._serialized_sample_started)
             with patch.object(self.kernel, '_wall_time', side_effect=AssertionError('must not sample')):

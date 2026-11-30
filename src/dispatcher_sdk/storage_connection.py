@@ -67,6 +67,8 @@ class _ParticipatingConnection(sqlite3.Connection):
             _UNKNOWN_PARTICIPATION_EXITS.pop(id(self), None)
 
     def __del__(self):
+        if getattr(self, "_participation_exit_state", None) == "confirmed_exit":
+            return
         try:
             self.close()
         except BaseException:
@@ -219,6 +221,24 @@ def _file_stamp(db_path: Path) -> tuple[tuple[int, int] | None, int | None, int 
     return db_key, meta_mtime, meta_size
 
 
+_LIVE_WAL_POOLS: weakref.WeakSet[SQLiteWALPool] = weakref.WeakSet()
+
+
+def close_wal_pools_under(root: str | os.PathLike[str]) -> None:
+    """Close live file-backed SQLite WAL pools inside a directory tree."""
+    resolved_root = Path(root).resolve(strict=False)
+    for pool in list(_LIVE_WAL_POOLS):
+        path = getattr(pool, "path", None)
+        if path is None:
+            continue
+        try:
+            resolved_path = Path(path).resolve(strict=False)
+            if resolved_path == resolved_root or resolved_root in resolved_path.parents:
+                pool.close()
+        except Exception:
+            pass
+
+
 class SQLiteWALPool:
     """Single-writer + per-thread mode=ro WAL connection pool.
 
@@ -269,6 +289,8 @@ class SQLiteWALPool:
         self._writer_depth = 0
         self._closed = False
         self._readers: dict[int, dict[str, object]] = {}
+        if not self.is_memory:
+            _LIVE_WAL_POOLS.add(self)
 
     def _register_conn(self, conn: sqlite3.Connection) -> None:
         with self._epoch_lock:
@@ -421,16 +443,38 @@ class SQLiteWALPool:
         configure: bool = True,
         busy_timeout_ms: int | None = None,
         participant_timeout: float | None = None,
+        lock_deadline: float | None = None,
+        lock_expired_factory=None,
     ):
         """Borrow the serialized persistent writer connection."""
-        with self._write_lock:
+        if lock_deadline is None:
+            self._write_lock.acquire()
+        else:
+            remaining = float(lock_deadline) - time.monotonic()
+            if remaining <= 0 or not self._write_lock.acquire(timeout=remaining):
+                raise (
+                    lock_expired_factory()
+                    if lock_expired_factory is not None
+                    else TimeoutError("SQLite WAL writer lock deadline expired")
+                )
+        try:
+            if lock_deadline is not None and time.monotonic() >= float(lock_deadline):
+                raise (
+                    lock_expired_factory()
+                    if lock_expired_factory is not None
+                    else TimeoutError("SQLite WAL writer lock deadline expired")
+                )
             outermost = self._writer_depth == 0
             participant_cm = None
             if outermost and self.use_participant and self.path is not None:
                 if os.path.lexists(self.path.parent / ".sdk-snapshot-readonly"):
                     raise PermissionError("authenticated snapshot requires explicit activation; SDK writers are disabled")
                 _assert_not_retired(self.path)
-                p_timeout = self.timeout if participant_timeout is None else max(0.0, float(participant_timeout))
+                base_timeout = self.timeout if participant_timeout is None else max(0.0, float(participant_timeout))
+                if lock_deadline is not None:
+                    p_timeout = min(base_timeout, max(0.0, float(lock_deadline) - time.monotonic()))
+                else:
+                    p_timeout = base_timeout
                 participant_cm = storage_participant(self.path, timeout=p_timeout)
                 participant_cm.__enter__()
             self._writer_depth += 1
@@ -453,23 +497,10 @@ class SQLiteWALPool:
                     self._writer_stamp = _file_stamp(self.path)
             finally:
                 self._writer_depth -= 1
-                if (
-                    os.name == "nt"
-                    and self._writer_depth == 0
-                    and not self.is_memory
-                    and self._writer_conn is not None
-                    and not self._writer_conn.in_transaction
-                ):
-                    conn_to_close = self._writer_conn
-                    self._unregister_conn(conn_to_close)
-                    try:
-                        conn_to_close.close()
-                    finally:
-                        self._writer_conn = None
-                        self._writer_stamp = None
-                        self._writer_busy_ms = None
                 if participant_cm is not None:
                     participant_cm.__exit__(None, None, None)
+        finally:
+            self._write_lock.release()
 
     @contextmanager
     def reader(
@@ -565,12 +596,8 @@ class SQLiteWALPool:
                             conn.rollback()
                     except Exception:
                         pass
-                    if os.name == "nt" or getattr(self, "_closed", False) or entry.get("closed"):
+                    if getattr(self, "_closed", False) or entry.get("closed"):
                         entry["conn"] = None
-                        if os.name == "nt":
-                            with self._pool_lock:
-                                if self._readers.get(tid) is entry:
-                                    self._readers.pop(tid, None)
                         self._unregister_conn(conn)
                         try:
                             conn.close()

@@ -6,6 +6,8 @@ import json
 import os
 import queue
 import socket
+if os.name == 'nt':
+    import _socket
 import secrets
 import sys
 import threading
@@ -694,6 +696,10 @@ class MeteredProxy:
                 pass
             if os.name == 'nt':
                 try:
+                    _socket.socket.close(request)
+                except OSError:
+                    pass
+                try:
                     request.close()
                 except OSError:
                     pass
@@ -704,6 +710,10 @@ class MeteredProxy:
             except OSError:
                 pass
             if os.name == 'nt' and connection.sock is not None:
+                try:
+                    _socket.socket.close(connection.sock)
+                except OSError:
+                    pass
                 try:
                     connection.sock.close()
                 except OSError:

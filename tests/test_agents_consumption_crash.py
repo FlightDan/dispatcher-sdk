@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 import dispatcher_sdk
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
+from dispatcher_sdk.agents.files import FileTools
 from tests._acceptance_evidence import retained_directory
 
 
@@ -145,6 +146,8 @@ def run_child(mode, root, env):
 
 class AgentConsumptionCrashTests(unittest.TestCase):
     def test_finish_receipt_replay_after_process_crash(self):
+        if not FileTools._supported():
+            self.skipTest("Linux openat2 required")
         root = retained_directory('sdk-agent-consumption-crash-')
         print(f'agent_consumption_crash_evidence={root}', flush=True)
         env = dict(os.environ, SDK_CONSUMPTION_INVOCATIONS=str(root / 'invocations.jsonl'))

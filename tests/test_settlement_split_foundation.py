@@ -204,9 +204,9 @@ os._exit(0)
                 try:
                     with patch.object(journal, '_connection', guarded):
                         with self.assertRaises(ValueError):
-                            journal.inspect_split(lease())
+                            journal.inspect_split(lease(), timeout_seconds=1)
                         with self.assertRaises(ValueError):
-                            journal.record_split(lease(), self.fact, self.decision, self.budget)
+                            journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
                 finally:
                     with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE {table} SET {column}=?', (previous,))

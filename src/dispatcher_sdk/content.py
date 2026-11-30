@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from json.encoder import encode_basestring
 import math
 import re
 import sqlite3
@@ -95,6 +96,20 @@ def _canonical(value: Any) -> str:
 
 
 def _canonical_bytes(value: Any) -> int:
+    value_type = type(value)
+    if value_type is str:
+        encoded = encode_basestring(value)
+        if encoded.isascii():
+            return len(encoded)
+        return len(encoded.encode("utf-8"))
+    if value_type is int:
+        return len(str(value))
+    if value is None:
+        return 4
+    if value_type is bool:
+        return 4 if value else 5
+    if value_type is float and math.isfinite(value):
+        return len(repr(value))
     return len(_canonical(value).encode("utf-8"))
 
 

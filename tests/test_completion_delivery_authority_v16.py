@@ -6,6 +6,7 @@ import select
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +28,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.path = self.root / 'kernel'
         self.kernel = SQLiteKernel(self.path)
         self.addCleanup(self.kernel.close)
@@ -591,6 +592,7 @@ class DeliveryAuthorityTests(unittest.TestCase):
     def test_terminal_failure_rolls_back_both_witnesses(self):
         token, observation = self.capture()
         candidate = self.candidate(observation)
+        time.sleep(.025)
         with patch.object(self.kernel, '_terminal', side_effect=RuntimeError('injected terminal failure')):
             with self.assertRaisesRegex(RuntimeError, 'terminal failure'):
                 self.kernel._complete_owned_handler_result(self.owner, self.lease, candidate, authority_lock=self.lock, captured_return=token)

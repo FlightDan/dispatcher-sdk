@@ -588,6 +588,8 @@ class StoreMixin:
         with pool.writer(
             busy_timeout_ms=0 if deadline is not None else 30000,
             participant_timeout=p_timeout,
+            lock_deadline=deadline,
+            lock_expired_factory=lambda: _CallerOrchestratorDeadlineExpired("Orchestrator caller deadline elapsed"),
         ) as connection:
             yield from run_tx(connection)
             if boundary and self.durability == "tiered" and not connection.in_transaction:

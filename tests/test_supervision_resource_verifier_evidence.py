@@ -1,4 +1,5 @@
 """The G17 probe only reads already persisted exact cleanup receipts."""
+import contextlib
 import importlib.util
 import json
 from pathlib import Path
@@ -342,28 +343,27 @@ raise SystemExit(probe.main())
         receipt = {'operation_id': 'op', **identity, 'tree_cleanup': 'confirmed'}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.sqlite'
-            db = sqlite3.connect(path)
-            self.addCleanup(db.close)
-            db.execute('CREATE TABLE agent_resource_ownership (invocation_id TEXT, host_id TEXT, '
-                       'identity TEXT, capacity_contract TEXT, state TEXT, proof TEXT)')
-            db.execute('CREATE TABLE agent_native_ownership (operation_id TEXT, invocation_id TEXT, '
-                       'identity TEXT, state TEXT, receipt TEXT, created REAL)')
-            db.execute('INSERT INTO agent_resource_ownership VALUES(?,?,?,?,?,?)',
-                       ('parent', 'host', json.dumps({**identity, 'memory': 96 * probe.MIB}),
-                        'contract', 'reserved', None))
-            db.execute('INSERT INTO agent_native_ownership VALUES(?,?,?,?,?,?)',
-                       ('op', 'parent', json.dumps(identity), 'cleaned', json.dumps(receipt), 1))
-            db.commit()
-            db.execute('UPDATE agent_resource_ownership SET state=?,proof=?',
-                       ('released', json.dumps({'kind': 'native_cleanup', 'receipts': [receipt]})))
-            self.assertEqual(probe.read_release_and_native(path, 'parent'), (None, []))
-            db.commit()
-            before = tuple(db.execute('SELECT * FROM agent_resource_ownership').fetchall())
-            files_before = {item.name for item in Path(directory).iterdir()}
-            row, operations = probe.read_release_and_native(path, 'parent')
-            self.assertTrue(probe.exact_released_reservation(row, identity, operations, 'host', 'contract'))
-            self.assertEqual(tuple(db.execute('SELECT * FROM agent_resource_ownership').fetchall()), before)
-            self.assertEqual({item.name for item in Path(directory).iterdir()}, files_before)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute('CREATE TABLE agent_resource_ownership (invocation_id TEXT, host_id TEXT, '
+                           'identity TEXT, capacity_contract TEXT, state TEXT, proof TEXT)')
+                db.execute('CREATE TABLE agent_native_ownership (operation_id TEXT, invocation_id TEXT, '
+                           'identity TEXT, state TEXT, receipt TEXT, created REAL)')
+                db.execute('INSERT INTO agent_resource_ownership VALUES(?,?,?,?,?,?)',
+                           ('parent', 'host', json.dumps({**identity, 'memory': 96 * probe.MIB}),
+                            'contract', 'reserved', None))
+                db.execute('INSERT INTO agent_native_ownership VALUES(?,?,?,?,?,?)',
+                           ('op', 'parent', json.dumps(identity), 'cleaned', json.dumps(receipt), 1))
+                db.commit()
+                db.execute('UPDATE agent_resource_ownership SET state=?,proof=?',
+                           ('released', json.dumps({'kind': 'native_cleanup', 'receipts': [receipt]})))
+                self.assertEqual(probe.read_release_and_native(path, 'parent'), (None, []))
+                db.commit()
+                before = tuple(db.execute('SELECT * FROM agent_resource_ownership').fetchall())
+                files_before = {item.name for item in Path(directory).iterdir()}
+                row, operations = probe.read_release_and_native(path, 'parent')
+                self.assertTrue(probe.exact_released_reservation(row, identity, operations, 'host', 'contract'))
+                self.assertEqual(tuple(db.execute('SELECT * FROM agent_resource_ownership').fetchall()), before)
+                self.assertEqual({item.name for item in Path(directory).iterdir()}, files_before)
 
     def test_parent_cleanup_rejects_other_effect_deadline_and_generation(self):
         parent = dict(invocation_id='parent', execution_id='exec', lease_id='lease',

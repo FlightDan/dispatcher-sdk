@@ -431,9 +431,8 @@ class _Watchdog:
                 self._elapsed_clock = lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
             elif (anchor.domain_scope == "boot" and anchor.domain_id is not None
                     and anchor.domain_id.startswith("windows-boot:") and os.name == "nt"):
-                ticks = ctypes.WinDLL("kernel32").GetTickCount64
-                ticks.argtypes, ticks.restype = [], ctypes.c_ulonglong
-                self._elapsed_clock = lambda: ticks() / 1000.
+                from .budget import _windows_boot_elapsed_seconds
+                self._elapsed_clock = _windows_boot_elapsed_seconds
         self.cleanup = False
         self.business_phase = False
         self.business_cutoff = False
@@ -1263,5 +1262,6 @@ def invoke_windows_handler(
             return published
         return publish({"kind": "error", "code": "handler_process_exit" if deadline else "handler_process_start_failure",
                 "message": "Windows worker exited without a completed outcome",
-                "retryable": False, "details": {"exitcode": handle.exitcode, "stderr_tail": tail},
+                "retryable": False, "control_error": True,
+                "details": {"exitcode": handle.exitcode, "stderr_tail": tail},
                 "effect_ids": []}, budget_envelope, entry)

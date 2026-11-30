@@ -5385,19 +5385,19 @@ class InProcessRuntime:
                     # new deadline or prevents the existing invocation.
                     owner_registration_error = type(error).__name__
                 def observe_boundary_budget():
-                    if hasattr(time, 'CLOCK_BOOTTIME'):
-                        try:
-                            # Timestamp before arbitration/storage can delay us.
-                            # Legacy handlers may already have durably observed
-                            # a forward wall jump through context.budget. Keep
-                            # that floor at return entry, without a new wall
-                            # sample or a later bookkeeping timestamp.
-                            envelope = (entered['envelope'] if delivery_managed
-                                        else context.budget_envelope)
-                            return envelope.view(sample=sample_clock(
-                                wall_time=envelope.checkpoint.wall_at))
-                        except Exception:
-                            pass
+                    try:
+                        # Timestamp before arbitration/storage can delay us.
+                        # Legacy handlers may already have durably observed
+                        # a forward wall jump through context.budget. Keep
+                        # that floor at return entry, without a new wall
+                        # sample or a later bookkeeping timestamp.
+                        envelope = (entered['envelope'] if delivery_managed
+                                    else context.budget_envelope)
+                        sample = sample_clock(wall_time=envelope.checkpoint.wall_at)
+                        if sample.domain_scope == 'boot':
+                            return envelope.view(sample=sample)
+                    except Exception:
+                        pass
                     return None
 
                 def observe_return(outcome: dict[str, Any]) -> None:

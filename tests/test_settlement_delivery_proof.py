@@ -18,7 +18,7 @@ from dispatcher_sdk.execution_kernel.settlement import SettlementIntentActivatio
 class DeliveryProofTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        root=Path(self.tmp.name); self.kernel_path=root/'kernel'; self.path=root/'journal'
+        root=Path(self.tmp.name).resolve(); self.root=root; self.kernel_path=root/'kernel'; self.path=root/'journal'
         self.kernel=SQLiteKernel(self.kernel_path); self.addCleanup(self.kernel.close)
         legacy=root/'legacy'; SettlementJournal(legacy, source_id='runtime', kernel_path=self.kernel_path)
         self.binding=dict(source_id='runtime', kernel_path=self.kernel_path, kernel_store_id=self.kernel._completion_clock_store_id, journal_incarnation_id='incarnation')
@@ -142,8 +142,8 @@ class DeliveryProofTests(unittest.TestCase):
     def test_publication_sees_complete_v7_under_exclusive_staging_and_conflict_never_replaces(self):
         from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
         import os
-        legacy = Path(self.tmp.name)/'another-legacy'
-        destination = Path(self.tmp.name)/'another-destination'
+        legacy = self.root/'another-legacy'
+        destination = self.root/'another-destination'
         SettlementJournal(legacy, source_id='runtime', kernel_path=self.kernel_path)
         real_link = os.link
         seen = []
@@ -160,21 +160,21 @@ class DeliveryProofTests(unittest.TestCase):
         with patch.object(settlement_module.os, 'link', side_effect=observe):
             SettlementJournal.upgrade_v4_delivery_copy(legacy, destination, **self.binding, operation_id='v7b', credential=None, verify_host=lambda *_: True, timeout_seconds=5)
         self.assertEqual(seen, [(7, str(destination))])
-        existing = Path(self.tmp.name)/'conflict'; existing.write_bytes(b'preserve')
+        existing = self.root/'conflict'; existing.write_bytes(b'preserve')
         with self.assertRaises(FileExistsError):
             SettlementJournal.upgrade_v4_delivery_copy(legacy, existing, **self.binding, operation_id='v7c', credential=None, verify_host=lambda *_: True, timeout_seconds=5)
         self.assertEqual(existing.read_bytes(), b'preserve')
 
     def test_stage_replacement_during_last_verification_never_publishes(self):
         import os
-        legacy = Path(self.tmp.name)/'replacement-legacy'
-        destination = Path(self.tmp.name)/'replacement-destination'
+        legacy = self.root/'replacement-legacy'
+        destination = self.root/'replacement-destination'
         SettlementJournal(legacy, source_id='runtime', kernel_path=self.kernel_path)
         calls = []
         def verifier(_credential, _claim):
             calls.append(1)
             if len(calls) == 2:
-                stage, = Path(self.tmp.name).glob('.settlement-v6-*/journal.sqlite3')
+                stage, = self.root.glob('.settlement-v6-*/journal.sqlite3')
                 stage.unlink()
                 stage.write_bytes(b'replacement')
             return True
@@ -185,8 +185,8 @@ class DeliveryProofTests(unittest.TestCase):
 
     def test_publication_race_never_overwrites_destination(self):
         import os
-        legacy = Path(self.tmp.name)/'race-legacy'
-        destination = Path(self.tmp.name)/'race-destination'
+        legacy = self.root/'race-legacy'
+        destination = self.root/'race-destination'
         SettlementJournal(legacy, source_id='runtime', kernel_path=self.kernel_path)
         real_link = os.link
         def race(source, target, **kwargs):

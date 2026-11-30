@@ -416,7 +416,8 @@ class AgentHostTests(unittest.TestCase):
     def test_foreground_host_survives_client_and_restarts_with_service_stopped(self):
         process = self.launch()
         descriptor = Path(self.directory.name) / 'agent-host.json'
-        self.assertEqual(descriptor.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(descriptor.stat().st_mode & 0o777, 0o600)
         secret = json.loads(descriptor.read_text())
         request = Request('http://127.0.0.1:%d/v1' % secret['port'], data=b'{}', headers={'Authorization': 'Bearer invalid'})
         with self.assertRaises(HTTPError) as error:

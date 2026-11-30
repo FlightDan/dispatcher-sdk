@@ -534,8 +534,9 @@ class TechnicalRetryTests(unittest.TestCase):
         class Unverified(Adapter):
             def capabilities(self): return {}
         with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaises(ValueError):
-                AgentApp(spec(1), state_dir=directory, adapter=Unverified([])).worker('input')
+            with AgentApp(spec(1), state_dir=directory, adapter=Unverified([])) as app:
+                with self.assertRaises(ValueError):
+                    app.worker('input')
 
     def test_cancelled_authority_cannot_retry(self):
         adapter = Adapter([errno.EMFILE], mode='cancel')

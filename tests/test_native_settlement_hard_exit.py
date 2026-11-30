@@ -8,6 +8,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -48,12 +49,14 @@ def drive(root, handler):
     runtime._service_spec = lambda lease: {**service_spec(lease), "guard_budget": False}
     rejected = None
     writer = None
+    writer_lock = threading.Lock()
 
     def block_original_receipt(lease, result, **kwargs):
         nonlocal writer, rejected
-        if writer is None:
-            writer = sqlite3.connect(journal.path)
-            writer.execute("BEGIN IMMEDIATE")
+        with writer_lock:
+            if writer is None:
+                writer = sqlite3.connect(journal.path)
+                writer.execute("BEGIN IMMEDIATE")
         try:
             return record(lease, result, **kwargs)
         except SettlementBusyError as error:

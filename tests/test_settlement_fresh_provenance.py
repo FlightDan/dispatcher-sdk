@@ -21,7 +21,7 @@ class FreshProvenanceJournalTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.db = self.root / 'kernel.sqlite3'
         self.path = self.root / 'journal.sqlite3'
         self.kernel = SQLiteKernel(self.db)

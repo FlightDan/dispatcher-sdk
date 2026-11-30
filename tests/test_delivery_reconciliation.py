@@ -17,7 +17,8 @@ from dispatcher_sdk.execution_kernel.settlement import SettlementIntentActivatio
 class DeliveryReconciliationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
+        self.root = root
         self.kernel = SQLiteKernel(root/'kernel'); self.addCleanup(self.kernel.close)
         self.path = root/'journal'; source = root/'legacy'
         SettlementJournal(source, source_id='runtime', kernel_path=self.kernel.db_path, timeout_seconds=2)
@@ -86,7 +87,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
 
     def test_wrong_configuration_and_absent_journal_do_not_create_or_complete(self):
         self.register('job')
-        other = Path(self.tmp.name)/'missing'
+        other = self.root/'missing'
         wrong = CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=other, journal_incarnation_id='inc')
         report, = wrong.scan(deadline_at=time.monotonic()+2)['items']
         self.assertEqual(report['reason'], 'registration_binding_differs')
@@ -95,7 +96,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         with self.assertRaises(TimeoutError): self.reconciler.scan(deadline_at=time.monotonic()-.001)
 
     def test_explicit_v8_reconciliation_and_version_mismatch(self):
-        root = Path(self.tmp.name)
+        root = self.root
         source, target = root / 'v8-source', root / 'v8-journal'
         SettlementJournal(source, source_id='runtime', kernel_path=self.kernel.db_path, timeout_seconds=2)
         SettlementJournal.upgrade_v4_provenance_copy(source, target, **self.binding,
@@ -154,7 +155,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
 
     def test_restored_preproof_journal_is_reconciled_on_later_scan(self):
         command, lease, _ = self.register('job'); self.complete(command, lease)
-        backup = Path(self.tmp.name)/'before-proof'
+        backup = self.root/'before-proof'
         with contextlib.closing(sqlite3.connect(self.path)) as source, source, contextlib.closing(sqlite3.connect(backup)) as destination, destination:
             source.backup(destination)
         self.assertEqual(self.scan()['items'][0]['state'], 'reconciled')

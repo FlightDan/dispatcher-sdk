@@ -172,7 +172,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
                 with self.subTest(version=version, owner=owner_kind):
                     # Each combination needs fresh paths.
                     with tempfile.TemporaryDirectory() as directory:
-                        self.root = Path(directory)
+                        self.root = Path(directory).resolve()
                         self.kernel = self.root / 'kernel.db'
                         source, destination, upgrade = self.fixture(version)
                         observed = []

@@ -499,7 +499,22 @@ class AgentStore:
                     )
                 )
             ):
-                lock_ctx = nullcontext() if pool is None else pool._write_lock
+                if pool is None:
+                    lock_ctx = nullcontext()
+                elif _caller_deadline is None:
+                    lock_ctx = pool._write_lock
+                else:
+                    @contextmanager
+                    def _bounded_write_lock():
+                        remaining = _caller_deadline - time.monotonic()
+                        if remaining <= 0 or not pool._write_lock.acquire(timeout=remaining):
+                            raise _CallerStoreDeadlineExpired("Agent store caller deadline elapsed")
+                        try:
+                            yield
+                        finally:
+                            pool._write_lock.release()
+
+                    lock_ctx = _bounded_write_lock()
                 durability = "full" if pool is None else pool.durability
                 with lock_ctx:
                     db = sqlite3.connect(
@@ -515,7 +530,11 @@ class AgentStore:
                         if not closed_by_caller[0]:
                             db.close()
             else:
-                with pool.writer(busy_timeout_ms=busy_ms) as db:
+                with pool.writer(
+                    busy_timeout_ms=busy_ms,
+                    lock_deadline=_caller_deadline,
+                    lock_expired_factory=lambda: _CallerStoreDeadlineExpired("Agent store caller deadline elapsed"),
+                ) as db:
                     yield db, True, [True], pool.durability
 
         def _configure_direct_writer(db, durability):

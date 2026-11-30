@@ -4,6 +4,8 @@ import json
 import os
 import secrets
 import socket
+if os.name == "nt":
+    import _socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -476,6 +478,10 @@ class ToolServer:
         except OSError:
             pass
         if os.name == 'nt':
+            try:
+                _socket.socket.close(connection)
+            except OSError:
+                pass
             try:
                 connection.close()
             except OSError:

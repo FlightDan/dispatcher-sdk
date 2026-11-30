@@ -60,7 +60,8 @@ class ResultsMixin:
     @contextmanager
     def _results_transaction(self):
         pool = getattr(self, "_pool", None)
-        if pool is not None:
+        deadline = self._caller_deadline() if hasattr(self, "_caller_deadline") else None
+        if pool is not None and deadline is None:
             with pool.writer(busy_timeout_ms=30000) as connection:
                 try:
                     begin_immediate(connection)
@@ -101,7 +102,8 @@ class ResultsMixin:
             connection.execute("RELEASE result_operation")
             connection.commit()
         except BaseException:
-            connection.rollback()
+            if connection.in_transaction:
+                connection.rollback()
             raise
         finally:
             connection.close()

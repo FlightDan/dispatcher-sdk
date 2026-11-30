@@ -7,6 +7,7 @@ CAS before recording settlement evidence.
 from __future__ import annotations
 
 from contextlib import contextmanager, closing, nullcontext
+import hashlib
 import json
 import math
 import os
@@ -778,6 +779,42 @@ def _check_copy_destination(destination_path: Path) -> None:
         raise FileExistsError('settlement destination or sidecar exists; outcome requires host reconciliation')
 
 
+def _stream_sha256(handle: Any) -> bytes:
+    """Compute SHA-256 over the full contents of an open binary file handle."""
+    handle.seek(0)
+    digest = hashlib.sha256()
+    while True:
+        chunk = handle.read(65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.digest()
+
+
+def _sync_and_fingerprint_stage(path: Path, identity: tuple[int, int], mismatch_message: str) -> tuple[int, bytes]:
+    """Fsync a staging journal, confirm its identity, and return its size and SHA-256 digest."""
+    with open(path, 'r+b') as artifact:
+        os.fsync(artifact.fileno())
+        stat_result = os.fstat(artifact.fileno())
+        if (stat_result.st_dev, stat_result.st_ino) != identity:
+            raise SettlementBusyError(mismatch_message)
+        return stat_result.st_size, _stream_sha256(artifact)
+
+
+def _verify_stage_fingerprint(path: Path, identity: tuple[int, int], expected_size: int,
+                              expected_digest: bytes, mismatch_message: str) -> None:
+    """Verify path still matches the exact synced identity, byte length, and SHA-256 digest."""
+    stat_result = os.lstat(path)
+    if (stat_result.st_dev, stat_result.st_ino) != identity or stat_result.st_size != expected_size:
+        raise SettlementBusyError(mismatch_message)
+    with open(path, 'rb') as artifact:
+        stat_open = os.fstat(artifact.fileno())
+        if (stat_open.st_dev, stat_open.st_ino) != identity or stat_open.st_size != expected_size:
+            raise SettlementBusyError(mismatch_message)
+        if _stream_sha256(artifact) != expected_digest:
+            raise SettlementBusyError(mismatch_message)
+
+
 class SettlementJournal:
     """Full-sync SQLite facts bound to ``source_id`` and resolved Kernel path.
 
@@ -1032,27 +1069,24 @@ class SettlementJournal:
                         raise SettlementBusyError('settlement creation budget elapsed')
                     if any(os.path.lexists(str(temporary) + suffix) for suffix in ('-wal', '-shm', '-journal')):
                         raise SettlementBusyError('settlement staging sidecar exists')
-                    with open(temporary, 'r+b') as artifact:
-                        os.fsync(artifact.fileno())
-                        info = os.fstat(artifact.fileno())
-                        if (info.st_dev, info.st_ino) != identity:
-                            raise SettlementBusyError('settlement staging identity changed')
-                        remaining()
-                        if any(os.path.lexists(journal.path + suffix) for suffix in ('', '-wal', '-shm', '-journal')):
-                            raise FileExistsError('settlement destination or sidecar exists')
-                        state['publication_attempted'] = True
-                        os.link(temporary, destination)
-                        info = os.lstat(destination)
-                        if (info.st_dev, info.st_ino) != identity:
-                            raise SettlementBusyError('settlement publication identity differs')
-                        if any(os.path.lexists(journal.path + suffix) for suffix in ('-wal', '-shm', '-journal')):
-                            raise SettlementBusyError('settlement destination sidecar appeared')
-                        if os.name == 'posix':
-                            directory = os.open(destination.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-                            try:
-                                os.fsync(directory)
-                            finally:
-                                os.close(directory)
+                    expected_size, expected_digest = _sync_and_fingerprint_stage(
+                        temporary, identity, 'settlement staging identity changed')
+                    remaining()
+                    if any(os.path.lexists(journal.path + suffix) for suffix in ('', '-wal', '-shm', '-journal')):
+                        raise FileExistsError('settlement destination or sidecar exists')
+                    state['publication_attempted'] = True
+                    os.link(temporary, destination)
+                    _verify_stage_fingerprint(
+                        destination, identity, expected_size, expected_digest,
+                        'settlement publication identity differs')
+                    if any(os.path.lexists(journal.path + suffix) for suffix in ('-wal', '-shm', '-journal')):
+                        raise SettlementBusyError('settlement destination sidecar appeared')
+                    if os.name == 'posix':
+                        directory = os.open(destination.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
                     os.unlink(temporary)
         finally:
             _close_intent_preserving_interrupt(kernel)
@@ -1282,34 +1316,31 @@ class SettlementJournal:
                         (kernel_store_id, source_id, str(destination_path), journal_incarnation_id))
                     target._validate(connection)
                 _settlement_single_file(temporary, deadline, intent=True, maintenance_owner=owner, expected_identity=identity)
-                with open(temporary, 'r+b') as artifact:
-                    os.fsync(artifact.fileno())
-                    artifact_stat = os.fstat(artifact.fileno())
-                    if (artifact_stat.st_dev, artifact_stat.st_ino) != identity:
-                        raise SettlementBusyError('settlement staging identity differs before publication')
-                    if time.monotonic() >= deadline:
-                        raise SettlementBusyError('settlement upgrade budget elapsed')
-                    _authorize_copy_preflight(verify_host, credential, claim, deadline)
-                    _check_copy_destination(destination_path)
-                    stage_stat = os.lstat(temporary)
-                    if (stage_stat.st_dev, stage_stat.st_ino) != identity:
-                        raise SettlementBusyError('settlement staging identity changed before publication')
-                    public_state['publication_attempted'] = True
-                    os.link(temporary, destination_path)
-                    public_stat = os.lstat(destination_path)
-                    if (public_stat.st_dev, public_stat.st_ino) != identity:
-                        raise SettlementBusyError('settlement published identity differs; outcome requires reconciliation')
-                    if any(os.path.lexists(str(destination_path) + suffix) for suffix in ('-wal', '-shm', '-journal')):
-                        raise SettlementBusyError('settlement destination sidecar appeared after publication; outcome requires reconciliation')
-                    if os.name == 'posix':
-                        directory = os.open(destination_path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-                        try:
-                            os.fsync(directory)
-                        finally:
-                            os.close(directory)
-                    stage_stat = os.lstat(temporary)
-                    if (stage_stat.st_dev, stage_stat.st_ino) != identity:
-                        raise SettlementBusyError('settlement staging identity changed after publication; outcome requires reconciliation')
+                expected_size, expected_digest = _sync_and_fingerprint_stage(
+                    temporary, identity, 'settlement staging identity differs before publication')
+                if time.monotonic() >= deadline:
+                    raise SettlementBusyError('settlement upgrade budget elapsed')
+                _authorize_copy_preflight(verify_host, credential, claim, deadline)
+                _check_copy_destination(destination_path)
+                _verify_stage_fingerprint(
+                    temporary, identity, expected_size, expected_digest,
+                    'settlement staging identity changed before publication')
+                public_state['publication_attempted'] = True
+                os.link(temporary, destination_path)
+                _verify_stage_fingerprint(
+                    destination_path, identity, expected_size, expected_digest,
+                    'settlement published identity differs; outcome requires reconciliation')
+                if any(os.path.lexists(str(destination_path) + suffix) for suffix in ('-wal', '-shm', '-journal')):
+                    raise SettlementBusyError('settlement destination sidecar appeared after publication; outcome requires reconciliation')
+                if os.name == 'posix':
+                    directory = os.open(destination_path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                _verify_stage_fingerprint(
+                    temporary, identity, expected_size, expected_digest,
+                    'settlement staging identity changed after publication; outcome requires reconciliation')
                 os.unlink(temporary)
         return MappingProxyType({'path': str(destination_path), 'source_id': source_id,
                 'kernel_path': reader.kernel_path, 'kernel_store_id': kernel_store_id,
@@ -2089,8 +2120,11 @@ class SettlementJournal:
                     if not prepared or prepared[0][0] == 'lookup':
                         raise SettlementBusyError('settlement journal operation budget elapsed')
                 else:
-                    authorities = SQLiteKernel._get_completion_delivery_authorities(
-                        kernel, lookup_ids, timeout_seconds=remaining)
+                    try:
+                        authorities = SQLiteKernel._get_completion_delivery_authorities(
+                            kernel, lookup_ids, timeout_seconds=remaining)
+                    except Exception as error:
+                        authorities = {intent_id: error for intent_id in lookup_ids}
             for kind, value in prepared:
                 if kind == 'outcome':
                     outcomes.append(value)
