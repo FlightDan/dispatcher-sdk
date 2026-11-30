@@ -398,8 +398,11 @@ def _capture_serialized_completion_observation(context: Any, *, timeout_seconds:
         if _check_authority is not None:
             _check_authority(deadline)
         tighten_deadline()
+        # Check after sampling the interval so expiry stays an inspection
+        # timeout and a zero-length slice never reaches SQLite admission.
+        interval = min(control_window, deadline - time.monotonic())
         budget.check()
-        return min(control_window, max(0., deadline-time.monotonic()))
+        return interval
     lifetime = _CompletionReaderLifetime(context)
     return_lock_owned = context._return_capture_lock._is_owned()
     budget_lock_owned = context._budget_lock._is_owned()

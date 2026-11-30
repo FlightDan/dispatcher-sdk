@@ -13,7 +13,7 @@ import select
 import shutil
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 PATH = Path(__file__).resolve().parents[1] / 'scripts' / 'verify_agent_groups_negatives_native.py'
@@ -188,7 +188,8 @@ open(sys.argv[4],"w").write("verified")
 
     def test_fd_close_failure_is_reported_without_retry(self):
         failure = KeyboardInterrupt('close handoff')
-        with patch.object(verifier.os, 'close', side_effect=failure) as close:
+        close = Mock(side_effect=failure)
+        with patch.object(verifier, 'os', SimpleNamespace(close=close)):
             with self.assertRaises(KeyboardInterrupt) as caught:
                 verifier._close_controller_fd(42)
         self.assertIs(caught.exception, failure)
@@ -199,15 +200,15 @@ open(sys.argv[4],"w").write("verified")
     def test_timeout_cleanup_interrupt_reaches_caller(self):
         interrupt = KeyboardInterrupt('containment')
         created = []
-        def init(process, *args, **kwargs):
-            process._child_created = False
-            process.pid = 123
-            process.communicate = lambda **_: (_ for _ in ()).throw(subprocess.TimeoutExpired('worker', 1))
-            created.append(process)
+        class Process(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                self._child_created = False
+                self.pid = 123
+                self.communicate = lambda **_: (_ for _ in ()).throw(subprocess.TimeoutExpired('worker', 1))
+                created.append(self)
         try:
-            with patch.object(subprocess.Popen, '__init__', init), \
-                 patch.object(verifier.os, 'pidfd_open', return_value=42, create=True), \
-                 patch.object(verifier.os, 'close'), \
+            with patch.object(verifier, 'subprocess', Popen=Process, TimeoutExpired=subprocess.TimeoutExpired), \
+                 patch.object(verifier, 'os', getpid=os.getpid, pidfd_open=Mock(return_value=42)), \
                  patch.object(verifier, '_contain_owned', return_value=(None, (interrupt,))):
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     verifier.supervise(['worker'], timeout=1)
@@ -221,14 +222,15 @@ open(sys.argv[4],"w").write("verified")
     def test_final_fd_close_interrupt_promoted_and_original_preserved(self):
         primary, close_error = RuntimeError('construction'), KeyboardInterrupt('close')
         created = []
-        def init(process, *args, **kwargs):
-            process._child_created = False
-            created.append(process)
-            raise primary
+        class Process(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                self._child_created = False
+                created.append(self)
+                raise primary
+        close = Mock(side_effect=close_error)
         try:
-            with patch.object(verifier.os, 'pidfd_open', return_value=42, create=True), \
-                 patch.object(verifier.os, 'close', side_effect=close_error) as close, \
-                 patch.object(subprocess.Popen, '__init__', init), \
+            with patch.object(verifier, 'os', getpid=os.getpid, pidfd_open=Mock(return_value=42), close=close), \
+                 patch.object(verifier, 'subprocess', Popen=Process), \
                  patch.object(verifier, '_contain_owned', return_value=(None, ())):
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     verifier.supervise(['worker'], timeout=1)

@@ -884,21 +884,22 @@ class NativeObservabilityAcceptanceTests(unittest.TestCase):
                     isolation_mode="process", worker_count=1, child_capacity=1, max_child_depth=1,
                     observation_options=self.options)
                 parent = app.submit("parent", payload, request_id="capacity-parent", timeout_seconds=20)
-                successor = app.submit("successor", {"root": str(root)}, request_id="capacity-successor",
-                    timeout_seconds=20)
                 try:
                     app.start()
                     wait_file(root / "capacity-parent-entered.json", seconds=12)
                     wait_file(root / "capacity-child-entered.json", seconds=12)
+                    successor = app.submit("successor", {"root": str(root)}, request_id="capacity-successor",
+                        timeout_seconds=20)
                     entered = json.loads((root / "capacity-parent-entered.json").read_text())
                     child_entered = json.loads((root / "capacity-child-entered.json").read_text())
                     deadline = time.monotonic() + 3
                     while True:
                         waiting = parent.observe(timeout=.5)
-                        if any(wait["state"] == "open" for wait in waiting.get("child_waits", [])):
+                        if (any(wait["state"] == "open" for wait in waiting.get("child_waits", []))
+                                and successor.snapshot["state"] == "queued"):
                             break
                         if time.monotonic() >= deadline:
-                            self.fail(waiting)
+                            self.fail((waiting, successor.snapshot))
                         time.sleep(.02)
                     memory = {"parent": resident_memory(entered["pid"]),
                         "child": resident_memory(child_entered["pid"])}
