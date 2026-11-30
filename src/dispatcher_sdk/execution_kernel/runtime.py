@@ -2898,12 +2898,27 @@ class InProcessRuntime:
     def watch_stall(self, execution_id: str, policy: StallPolicy, *, target: dict[str, Any] | None = None):
         if self._stall_supervisor is None:
             raise RuntimeError("durable observation storage is unavailable")
-        snapshot = self.kernel.get(execution_id)
         metadata = target or {}
-        identity = ObservationIdentity(execution_id, snapshot.attempt, snapshot.fence,
-            run_id=metadata.get("run_id"), task_id=metadata.get("task_id"),
-            generation=metadata.get("generation", 0), task_attempt=metadata.get("task_attempt"))
-        result = self._stall_supervisor.watch(identity, policy, target=metadata)
+        previous_pair = None
+        for attempt_idx in range(4):
+            snapshot = self.kernel.get(execution_id)
+            pair = (snapshot.attempt, snapshot.fence)
+            identity = ObservationIdentity(execution_id, snapshot.attempt, snapshot.fence,
+                run_id=metadata.get("run_id"), task_id=metadata.get("task_id"),
+                generation=metadata.get("generation", 0), task_attempt=metadata.get("task_attempt"))
+            try:
+                result = self._stall_supervisor.watch(identity, policy, target=metadata)
+                break
+            except Exception as exc:
+                if (
+                    attempt_idx < 3
+                    and type(exc).__name__ == "ObservationError"
+                    and str(exc) == "subscription identity is stale"
+                    and pair != previous_pair
+                ):
+                    previous_pair = pair
+                    continue
+                raise
         self._start_services()
         return result
 

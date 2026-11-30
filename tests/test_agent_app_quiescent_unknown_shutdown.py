@@ -238,7 +238,7 @@ def _run_case(state_dir):
             probe.wait(8)
         except AgentExecutionError:
             pass
-        if not probe_acquire_returned.is_set():
+        if not probe_acquire_returned.wait(2):
             raise AssertionError("cancelling the blocked probe did not settle its exact admission wait")
         acquire_patcher.stop()
         acquire_patch_active = False

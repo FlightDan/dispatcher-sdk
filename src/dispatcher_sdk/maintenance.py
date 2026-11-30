@@ -344,19 +344,19 @@ def _ensure_lock_anchor(path: Path, anchor: Path) -> None:
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
             flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
             try:
-                descriptor = os.open(path, flags, 0o600)
+                descriptor = os.open(anchor, flags, 0o600)
             except FileExistsError:
                 continue
             except OSError as error:
                 if error.errno in (errno.ELOOP, errno.EMLINK):
                     raise MaintenanceMetadataError(
-                        f"refusing symbolic-link maintenance lock path: {path}"
+                        f"refusing symbolic-link maintenance lock anchor: {anchor}"
                     ) from error
                 raise
             else:
                 os.close(descriptor)
                 try:
-                    os.link(path, anchor, follow_symlinks=False)
+                    os.link(anchor, path, follow_symlinks=False)
                 except FileExistsError:
                     _sync_directory(path.parent, close_on_exec=True)
                     continue

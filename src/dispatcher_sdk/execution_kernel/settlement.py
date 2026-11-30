@@ -1679,9 +1679,14 @@ class SettlementJournal:
                                                  expected_identity=self._legacy_identity, evidence=_evidence) if use_intent else
                           sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None))
             def admit(operation, *, commit=False):
-                return retry_sqlite_admission(operation, deadline=deadline,
-                    expired=SettlementBusyError("settlement journal operation budget elapsed"),
-                    transaction_retained=(lambda: connection.in_transaction) if commit else None)
+                try:
+                    return retry_sqlite_admission(operation, deadline=deadline,
+                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
+                        transaction_retained=(lambda: connection.in_transaction) if commit else None)
+                except sqlite3.OperationalError as exc:
+                    if not commit and time.monotonic() >= deadline and "interrupted" in str(exc).lower():
+                        raise SettlementBusyError("settlement journal operation budget elapsed") from exc
+                    raise
             try:
                 connection.row_factory = sqlite3.Row
                 admit(lambda: connection.execute("PRAGMA trusted_schema=OFF"))

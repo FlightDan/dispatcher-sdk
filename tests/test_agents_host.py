@@ -443,7 +443,15 @@ class AgentHostTests(unittest.TestCase):
             self.assertNotEqual(first['run_id'], second['run_id'])
             self.assertEqual(client.wait(second['invocation_id'], timeout=30), {'invocation_id': second['invocation_id'], 'run_id': second['run_id'], 'state': 'succeeded', 'output': ['one', 'two']})
         finally:
-            restarted.send_signal(signal.SIGTERM)
+            if os.name == 'nt':
+                if restarted.poll() is None:
+                    try:
+                        client.stop(timeout=10)
+                    except Exception:
+                        restarted.terminate()
+                        raise
+            else:
+                restarted.send_signal(signal.SIGTERM)
             self.assertEqual(restarted.wait(30), 0)
 
 

@@ -1219,7 +1219,7 @@ class ManagedStallSupervisorTests(unittest.TestCase):
                 self.assertEqual(retained.constraints, original.constraints)
                 self.assertEqual(evidence["actual_preparation_error"]["kind"], "timeout")
                 self.assertEqual(evidence["actual_preparation_error"]["phase"], "entry_authority")
-                managed._collect()
+                self.wait(lambda: (managed._collect(), app.stall_supervisor_status()["budget_checkpoint_state"])[1] == "pending")
                 blocked = app.stall_supervisor_status()
                 evidence.update(original_control=control, returned_snapshot=snapshot.to_dict(),
                     claimed_control=claimed_control, cleanup_receipts=receipts,

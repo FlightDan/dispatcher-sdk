@@ -166,7 +166,8 @@ class RuntimeSettlementTests(unittest.TestCase):
         lease = runtime.kernel.claim_and_start('unprotected-fixture-owner', execution_id=name)
         envelope = runtime.kernel.prepare_execution_budget(lease)
         context = HandlerContext(command, lease,
-            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope)
+            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope,
+            service_spec={"_entry_startup_deadline": time.monotonic() + 2})
         self.addCleanup(context.close)
         outcome = runtime_module.invoke_handler(settlement_success, command, context)
         self.assertEqual('ok', outcome['kind'])
@@ -448,7 +449,8 @@ class RuntimeSettlementTests(unittest.TestCase):
         lease = runtime.kernel.claim_and_start("actual-handler-owner", execution_id=name)
         envelope = runtime.kernel.prepare_execution_budget(lease)
         context = HandlerContext(command, lease,
-            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope)
+            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope,
+            service_spec={"_entry_startup_deadline": time.monotonic() + 2})
         self.addCleanup(context.close)
         outcome = runtime_module.invoke_handler(
             settlement_failure if failure else settlement_success, command, context)
@@ -1122,7 +1124,8 @@ class RuntimeSettlementTests(unittest.TestCase):
         lease = runtime.kernel.claim_and_start("unprotected-clock-owner", execution_id=name)
         envelope = runtime.kernel.prepare_execution_budget(lease)
         context = HandlerContext(command, lease,
-            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope)
+            HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope,
+            service_spec={"_entry_startup_deadline": time.monotonic() + 2})
         self.addCleanup(context.close)
         outcome = runtime_module.invoke_handler(settlement_success, command, context)
         self.assertEqual("ok", outcome["kind"])

@@ -125,6 +125,9 @@ class CompletionProofBudgetWrapTests(unittest.TestCase):
                 driver.join(4)
                 self.assertFalse(driver.is_alive())
                 self.assertEqual(owner['errors'], [])
+                flush_deadline = time.monotonic() + 2
+                while runtime._pending_settlements.entries(1) and time.monotonic() < flush_deadline:
+                    runtime._persist_pending_settlements(flush_deadline)
                 records = runtime._settlement_journal.inspect(name, timeout_seconds=.5)
                 self.assertEqual(len(records), 1)
                 self.assertEqual(records[0]['identity'], {'execution_id': name, 'attempt': lease.attempt, 'fence': lease.fence})

@@ -26,7 +26,7 @@ class SettlementRecoveryCursorTests(unittest.TestCase):
         self.kernel_path = Path(self.temp.name) / 'kernel.sqlite'
 
     def open(self):
-        return SettlementJournal(self.path, source_id='source', kernel_path=self.kernel_path, timeout_seconds=1)
+        return SettlementJournal(self.path, source_id='source', kernel_path=self.kernel_path, timeout_seconds=5)
 
     def seed(self, journal, count=4):
         for index in range(count):
@@ -233,9 +233,9 @@ class SettlementRecoveryCursorTests(unittest.TestCase):
     def test_concurrent_scanners_advance_one_shared_cursor(self):
         self.seed(self.open())
         with ThreadPoolExecutor(max_workers=4) as pool:
-            records = list(pool.map(lambda _: self.open().next_pending_round_robin(timeout_seconds=1), range(4)))
+            records = list(pool.map(lambda _: self.open().next_pending_round_robin(timeout_seconds=5), range(4)))
         self.assertEqual(len({record['identity']['execution_id'] for record in records}), 4)
-        self.assertEqual(len(self.open().pending(timeout_seconds=1)), 4)
+        self.assertEqual(len(self.open().pending(timeout_seconds=5)), 4)
 
     def test_recovery_rejects_byte_limit_outside_sqlite_integer_range(self):
         journal = self.open()

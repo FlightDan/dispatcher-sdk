@@ -19,10 +19,12 @@ class LinuxPipeSnapshotTests(unittest.TestCase):
         children = []
         try:
             for inherited in (write_fd, read_fd):
-                children.append(subprocess.Popen(
-                    [sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'],
-                    stdin=subprocess.PIPE, pass_fds=(inherited,), stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL))
+                child = subprocess.Popen(
+                    [sys.executable, '-c', 'import sys; print("ready", flush=True); sys.stdin.buffer.read(1)'],
+                    stdin=subprocess.PIPE, pass_fds=(inherited,), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL)
+                children.append(child)
+                self.assertEqual(child.stdout.readline(), b'ready\n')
             identities = [(p.pid, _identity(Path('/proc') / str(p.pid))[1]) for p in children]
             result = snapshot_pipe_writers(identities, [inode], max_pids=2, max_fds=100, max_inodes=1)
             self.assertFalse(result['incomplete'], result)

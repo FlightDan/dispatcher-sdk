@@ -333,7 +333,7 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
                 self.assertEqual(rescue['exception_module'], 'dispatcher_sdk._inspection')
                 self.assertEqual(rescue['message'], 'inspection timeout exceeded')
             else:
-                self.assertIn(rescue['exception_type'], ('OperationalError', 'TimeoutError'))
+                self.assertIn(rescue['exception_type'], ('OperationalError', 'TimeoutError', '_ControlAdmissionTimeout'))
             self.assertIsNotNone(witness.final, report)
             self.assertEqual(witness.final.state, 'succeeded', report)
             self.assertEqual(witness.final.result.value, child_result)

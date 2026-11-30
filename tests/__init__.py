@@ -10,6 +10,24 @@ import tempfile
 import time
 
 
+def _raw_attr(obj: object, name: str) -> object:
+    """Read an attribute from ``__dict__`` or C slots without triggering ``__getattr__``."""
+    try:
+        namespace = object.__getattribute__(obj, "__dict__")
+        if isinstance(namespace, dict) and name in namespace:
+            return namespace[name]
+    except Exception:
+        pass
+    for cls in type(obj).__mro__:
+        descriptor = cls.__dict__.get(name)
+        if descriptor is not None and type(descriptor).__name__ == "member_descriptor":
+            try:
+                return descriptor.__get__(obj, type(obj))
+            except Exception:
+                return None
+    return None
+
+
 def _path_under(candidate: object, resolved_root: Path) -> bool:
     if not candidate:
         return False
@@ -30,13 +48,14 @@ def _close_app(app: object) -> None:
     except Exception:
         pass
     for attr in ("_initialization_orchestrator", "orchestrator", "store", "budget", "workspace_ownership"):
-        resource = getattr(app, attr, None)
+        resource = _raw_attr(app, attr)
         if resource is not None and hasattr(resource, "close"):
             try:
                 resource.close()
             except Exception:
                 pass
-    if hasattr(app, "_release_host_lock"):
+    release_host_lock = _raw_attr(app, "_release_host_lock") or getattr(type(app), "_release_host_lock", None)
+    if callable(release_host_lock):
         try:
             app._release_host_lock()
         except Exception:
@@ -72,106 +91,130 @@ def _close_leaked_resources_under(root: str | os.PathLike[str]) -> None:
     runtimes: list[object] = []
     kernels: list[object] = []
 
-    if app_mod is not None:
-        for mapping_name in ("_HOSTS", "_INITIALIZING_APPS"):
-            mapping = getattr(app_mod, mapping_name, None)
-            if mapping is not None:
-                try:
-                    for app in list(mapping.values()):
-                        if _path_under(getattr(app, "state_dir", None), resolved_root):
-                            apps[id(app)] = app
-                except Exception:
-                    pass
-
-    if any(cls is not None for cls in (app_cls, host_cls, orch_cls, inbox_cls, runtime_cls, kernel_cls)):
-        for obj in gc.get_objects():
-            if app_cls is not None and isinstance(obj, app_cls):
-                if _path_under(getattr(obj, "state_dir", None), resolved_root):
-                    apps[id(obj)] = obj
-            elif host_cls is not None and isinstance(obj, host_cls):
-                orch = getattr(obj, "orchestrator", None)
-                if _path_under(getattr(orch, "db_path", None), resolved_root):
-                    hosts.append(obj)
-            elif orch_cls is not None and isinstance(obj, orch_cls):
-                if _path_under(getattr(obj, "db_path", None), resolved_root):
-                    orchestrators.append(obj)
-            elif inbox_cls is not None and isinstance(obj, inbox_cls):
-                if _path_under(getattr(obj, "db_path", None), resolved_root):
-                    inboxes.append(obj)
-            elif runtime_cls is not None and isinstance(obj, runtime_cls):
-                kernel = getattr(obj, "kernel", None)
-                if _path_under(getattr(kernel, "db_path", None), resolved_root):
-                    runtimes.append(obj)
-            elif kernel_cls is not None and isinstance(obj, kernel_cls):
-                if _path_under(getattr(obj, "db_path", None), resolved_root):
-                    kernels.append(obj)
-
-    # 1. AgentApp owners first so shared hosts, orchestrators, and stores quiesce together.
-    for app in apps.values():
-        _close_app(app)
-
-    # 2. OrchestratorHost, Orchestrator, and NotificationInbox before kernel/pool teardown.
-    for host in hosts:
-        try:
-            host.stop(timeout=2.0)
-        except Exception:
-            pass
-    for orch in orchestrators:
-        try:
-            orch.close()
-        except Exception:
-            pass
-    for inbox in inboxes:
-        try:
-            inbox.close()
-        except Exception:
-            pass
-
-    # 3. Runtime before settlement activations and raw SQLiteKernel handles.
-    for rt in runtimes:
-        try:
-            rt.close(deadline=time.monotonic() + 2.0)
-        except Exception:
-            pass
-
-    # 4. SettlementIntentActivation instances under root.
-    if settlement_mod is not None:
-        activations = getattr(settlement_mod, "_INTENT_ACTIVATIONS", None)
-        if activations is not None:
-            for activation in list(activations):
-                journal = getattr(activation, "_journal", None)
-                if _path_under(getattr(journal, "path", None), resolved_root) or _path_under(
-                    getattr(journal, "kernel_path", None), resolved_root
-                ):
+    try:
+        if app_mod is not None:
+            for mapping_name in ("_HOSTS", "_INITIALIZING_APPS"):
+                mapping = getattr(app_mod, mapping_name, None)
+                if mapping is not None:
                     try:
-                        activation.close(deadline_at=time.monotonic() + 2.0)
+                        for app in list(mapping.values()):
+                            if _path_under(_raw_attr(app, "state_dir"), resolved_root):
+                                apps[id(app)] = app
                     except Exception:
                         pass
+    except Exception:
+        pass
 
-    # 5. SQLiteKernel instances (including failed initializations).
-    for kernel in kernels:
-        try:
-            kernel.close()
-        except Exception:
-            pass
-    if sqlite_base_mod is not None:
-        failed = getattr(sqlite_base_mod, "_FAILED_SQLITE_INITIALIZATIONS", None)
-        if isinstance(failed, dict):
-            for kernel in list(failed.values()):
-                if _path_under(getattr(kernel, "db_path", None), resolved_root):
-                    conn = getattr(kernel, "_connection", None)
-                    if conn is not None:
+    try:
+        if any(cls is not None for cls in (app_cls, host_cls, orch_cls, inbox_cls, runtime_cls, kernel_cls)):
+            for obj in gc.get_objects():
+                try:
+                    if app_cls is not None and isinstance(obj, app_cls):
+                        if _path_under(_raw_attr(obj, "state_dir"), resolved_root):
+                            apps[id(obj)] = obj
+                    elif host_cls is not None and isinstance(obj, host_cls):
+                        orch = _raw_attr(obj, "orchestrator")
+                        if _path_under(_raw_attr(orch, "db_path"), resolved_root):
+                            hosts.append(obj)
+                    elif orch_cls is not None and isinstance(obj, orch_cls):
+                        if _path_under(_raw_attr(obj, "db_path"), resolved_root):
+                            orchestrators.append(obj)
+                    elif inbox_cls is not None and isinstance(obj, inbox_cls):
+                        if _path_under(_raw_attr(obj, "db_path"), resolved_root):
+                            inboxes.append(obj)
+                    elif runtime_cls is not None and isinstance(obj, runtime_cls):
+                        kernel = _raw_attr(obj, "kernel")
+                        if _path_under(_raw_attr(kernel, "db_path"), resolved_root):
+                            runtimes.append(obj)
+                    elif kernel_cls is not None and isinstance(obj, kernel_cls):
+                        if _path_under(_raw_attr(obj, "db_path"), resolved_root):
+                            kernels.append(obj)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 1. AgentApp owners first so shared hosts, orchestrators, and stores quiesce together.
+    try:
+        for app in list(apps.values()):
+            _close_app(app)
+    except Exception:
+        pass
+
+    # 2. OrchestratorHost, Orchestrator, and NotificationInbox before kernel/pool teardown.
+    try:
+        for host in hosts:
+            try:
+                host.stop(timeout=2.0)
+            except Exception:
+                pass
+        for orch in orchestrators:
+            try:
+                orch.close()
+            except Exception:
+                pass
+        for inbox in inboxes:
+            try:
+                inbox.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Runtime before settlement activations and raw SQLiteKernel handles.
+    try:
+        for rt in runtimes:
+            try:
+                rt.close(deadline=time.monotonic() + 2.0)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 4. SettlementIntentActivation instances under root.
+    try:
+        if settlement_mod is not None:
+            activations = getattr(settlement_mod, "_INTENT_ACTIVATIONS", None)
+            if activations is not None:
+                for activation in list(activations):
+                    journal = _raw_attr(activation, "_journal")
+                    if _path_under(_raw_attr(journal, "path"), resolved_root) or _path_under(
+                        _raw_attr(journal, "kernel_path"), resolved_root
+                    ):
                         try:
-                            conn.close()
+                            activation.close(deadline_at=time.monotonic() + 2.0)
                         except Exception:
                             pass
+    except Exception:
+        pass
+
+    # 5. SQLiteKernel instances (including failed initializations).
+    try:
+        for kernel in kernels:
+            try:
+                kernel.close()
+            except Exception:
+                pass
+        if sqlite_base_mod is not None:
+            failed = getattr(sqlite_base_mod, "_FAILED_SQLITE_INITIALIZATIONS", None)
+            if isinstance(failed, dict):
+                for kernel in list(failed.values()):
+                    if _path_under(_raw_attr(kernel, "db_path"), resolved_root):
+                        conn = _raw_attr(kernel, "_connection")
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+    except Exception:
+        pass
 
     # 6. Close remaining live WAL pools last, then run a final GC pass.
-    if storage_mod is not None and hasattr(storage_mod, "close_wal_pools_under"):
-        try:
+    try:
+        if storage_mod is not None and hasattr(storage_mod, "close_wal_pools_under"):
             storage_mod.close_wal_pools_under(resolved_root)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     gc.collect()
 

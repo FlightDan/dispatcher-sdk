@@ -114,6 +114,9 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
                 snapshot = runtime.kernel.get('original')
                 self.assertEqual('running', snapshot.state)
                 self.assertIsNone(snapshot.result)
+                flush_deadline = time.monotonic() + 2
+                while runtime._pending_settlements.entries(1) and time.monotonic() < flush_deadline:
+                    runtime._persist_pending_settlements(flush_deadline)
                 records = runtime._settlement_journal.inspect('original', timeout_seconds=.5)
                 self.assertEqual(1, len(records))
                 self.assertEqual('pending', records[0]['state'])

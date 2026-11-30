@@ -95,21 +95,23 @@ _CACHED_LINUX_BOOT_ID: tuple[int, Any, str] | None = None
 
 
 def _windows_boot_elapsed_seconds() -> float:
-    """Return suspend-inclusive Windows uptime seconds, preferring QPC interrupt time."""
+    """Return suspend-inclusive Windows uptime seconds matched to ``time.monotonic()`` precision."""
     import ctypes
 
     win_dll = getattr(ctypes, "WinDLL")
-    try:
-        interrupt_time = ctypes.c_ulonglong()
-        query_precise = win_dll("kernelbase").QueryInterruptTimePrecise
-        query_precise.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
-        query_precise.restype = None
-        query_precise(ctypes.byref(interrupt_time))
-        return interrupt_time.value / 10_000_000.0
-    except (AttributeError, OSError):
-        ticks = win_dll("kernel32").GetTickCount64
-        ticks.argtypes, ticks.restype = [], ctypes.c_ulonglong
-        return ticks() / 1000.0
+    if time.get_clock_info("monotonic").resolution <= 1e-4:
+        try:
+            interrupt_time = ctypes.c_ulonglong()
+            query_precise = win_dll("kernelbase").QueryInterruptTimePrecise
+            query_precise.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+            query_precise.restype = None
+            query_precise(ctypes.byref(interrupt_time))
+            return interrupt_time.value / 10_000_000.0
+        except (AttributeError, OSError):
+            pass
+    ticks = win_dll("kernel32").GetTickCount64
+    ticks.argtypes, ticks.restype = [], ctypes.c_ulonglong
+    return ticks() / 1000.0
 
 
 def _windows_boot_sample() -> tuple[str, float] | None:
