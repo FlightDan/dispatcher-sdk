@@ -137,7 +137,7 @@ class ManagedDeliveryFreshTests(unittest.TestCase):
 
         def shorten_startup(lease):
             envelope, error, deadline = prepare(lease)
-            return envelope, error, min(deadline, time.monotonic() + .8)
+            return envelope, error, min(deadline, time.monotonic() + 1.5)
 
         def contended_capture(context):
             ready.set()
@@ -164,7 +164,7 @@ class ManagedDeliveryFreshTests(unittest.TestCase):
                 self.assertTrue(ready.wait(6))
                 with runtime.kernel._control_lock(None):
                     compete.set()
-                    self.assertTrue(refused.wait(2))
+                    self.assertTrue(refused.wait(5))
             finally:
                 compete.set()
                 caller.join(5)

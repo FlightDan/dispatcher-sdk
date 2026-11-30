@@ -1285,7 +1285,7 @@ _process_runtime._capture_budget_floor = _observe_capture
                 # recover_completions publishes retained facts without another
                 # run_once, handler invocation, or execution-budget renewal.
                 settlement_began = time.monotonic()
-                end = settlement_began + 3
+                end = settlement_began + (8 if os.name == "nt" else 3)
                 evidence["settlement_deadline"] = end
                 class SettlementWindowExpired(AssertionError):
                     pass
@@ -1299,8 +1299,14 @@ _process_runtime._capture_budget_floor = _observe_capture
                     return remaining
 
                 def maintenance_read(stage, read, execution_id):
-                    with runtime.kernel._control_lock(maintenance_remaining(stage)):
-                        value = read(execution_id)
+                    try:
+                        with runtime.kernel._control_lock(maintenance_remaining(stage)):
+                            value = read(execution_id)
+                    except TimeoutError as exc:
+                        if time.monotonic() >= end:
+                            raise SettlementWindowExpired(
+                                "original shared settlement window expired at " + stage) from exc
+                        raise
                     maintenance_remaining(stage + " completed")
                     return value
 

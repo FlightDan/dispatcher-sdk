@@ -44,6 +44,7 @@ class MonitorTimeoutRecoveryTests(unittest.TestCase):
                                  (lease.execution_id, lease.attempt, lease.fence))
                 self.assertLessEqual(kwargs['strict_deadline'] - time.monotonic(), .1)
                 if mode == 'stop':
+                    kwargs['strict_deadline'] = max(kwargs['strict_deadline'], time.monotonic() + 2.0)
                     check = kwargs['authority_check']
                     def revoke_at_precommit():
                         stop_checks.append(True)

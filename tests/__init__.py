@@ -194,7 +194,12 @@ def _close_leaked_resources_under(root: str | os.PathLike[str]) -> None:
             try:
                 kernel.close()
             except Exception:
-                pass
+                conn = _raw_attr(kernel, "_connection")
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         if sqlite_base_mod is not None:
             failed = getattr(sqlite_base_mod, "_FAILED_SQLITE_INITIALIZATIONS", None)
             if isinstance(failed, dict):
@@ -225,12 +230,12 @@ if os.name == "nt" and not getattr(tempfile.TemporaryDirectory.cleanup, "_sdk_wi
     def _windows_td_cleanup(self):
         try:
             return _orig_td_cleanup(self)
-        except PermissionError:
+        except (PermissionError, NotADirectoryError):
             for attempt in range(3):
                 _close_leaked_resources_under(self.name)
                 try:
                     return _orig_td_cleanup(self)
-                except PermissionError:
+                except (PermissionError, NotADirectoryError):
                     if attempt == 2:
                         raise
                     time.sleep(0.05)

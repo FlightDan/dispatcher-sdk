@@ -648,10 +648,12 @@ class InProcessRuntime:
                         self._lifecycle_condition.wait(rem)
                     else:
                         self._lifecycle_condition.wait()
+            if hasattr(self, "_late_thread_lock") and self._late_thread_pending():
+                self._retry_late_thread_handoffs(deadline=time.monotonic() + budget(2.0 if os.name == "nt" else 0.5))
             if hasattr(self, "_pending_settlements"):
-                self._persist_pending_settlements(time.monotonic() + budget(1.0), limit=64)
+                self._persist_pending_settlements(time.monotonic() + budget(3.0 if os.name == "nt" else 1.0), limit=64)
             if hasattr(self, "_settlement_inflight_lock"):
-                self._persist_parent_budget_handoffs(time.monotonic() + budget(1.0))
+                self._persist_parent_budget_handoffs(time.monotonic() + budget(3.0 if os.name == "nt" else 1.0))
             if hasattr(self, "_diagnostic_pending_lock"):
                 self._drain_diagnostic_notes(time.monotonic() + budget(1.0))
             observation_pending = self._drain_observation_workers(time.monotonic() + budget(1.0))
@@ -775,8 +777,11 @@ class InProcessRuntime:
                 if self._temporary_observation is not None:
                     self._temporary_observation.cleanup()
         if isinstance(self._close_error, _UnpersistedSettlementsError):
-            self._persist_pending_settlements(time.monotonic() + 1, limit=64)
-            self._persist_parent_budget_handoffs(time.monotonic() + 1)
+            if hasattr(self, "_late_thread_lock") and self._late_thread_pending():
+                self._retry_late_thread_handoffs(deadline=time.monotonic() + 1.0)
+            persist_window = 3.0 if os.name == "nt" else 1.0
+            self._persist_pending_settlements(time.monotonic() + persist_window, limit=64)
+            self._persist_parent_budget_handoffs(time.monotonic() + persist_window)
             if not self._unpersisted_settlement_facts():
                 self._close_error = None
         # Resolving the original settlement obligation does not release a
@@ -1379,37 +1384,52 @@ class InProcessRuntime:
         if self._settlement_journal is None:
             return reports
         for entry in self._pending_settlements.entries(limit):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                payload = entry.payload
-                original = payload if set(payload) == {"kind", "outcome"} else ExecutionResultV2.from_dict(payload)
-                self._settlement_journal.record(entry.lease, original, evidence=entry.evidence,
-                    timeout_seconds=min(.1, remaining))
-                self._pending_settlements.persisted(entry.key, expected=entry)
-                reports.append({**entry.identity, "state": "persisted"})
-            except Exception as exc:
-                self._settlement_error = f"{type(exc).__name__}: {exc}"
-                reports.append({**entry.identity, "state": "unpersisted", "error": self._settlement_error})
-                break
+            payload = entry.payload
+            original = payload if set(payload) == {"kind", "outcome"} else ExecutionResultV2.from_dict(payload)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return reports
+                step_timeout = min(1.0, remaining) if os.name == "nt" else min(0.1, remaining)
+                try:
+                    self._settlement_journal.record(entry.lease, original, evidence=entry.evidence,
+                        timeout_seconds=step_timeout)
+                    self._pending_settlements.persisted(entry.key, expected=entry)
+                    reports.append({**entry.identity, "state": "persisted"})
+                    break
+                except SettlementBusyError as exc:
+                    if deadline - time.monotonic() > 0.05:
+                        time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                        continue
+                    self._settlement_error = f"{type(exc).__name__}: {exc}"
+                    reports.append({**entry.identity, "state": "unpersisted", "error": self._settlement_error})
+                    return reports
+                except Exception as exc:
+                    self._settlement_error = f"{type(exc).__name__}: {exc}"
+                    reports.append({**entry.identity, "state": "unpersisted", "error": self._settlement_error})
+                    return reports
         return reports
 
     def _late_thread_pending(self) -> bool:
         with self._late_thread_lock:
             return bool(self._late_thread_owners)
 
-    def _retry_late_thread_handoffs(self) -> None:
+    def _retry_late_thread_handoffs(self, *, deadline: float | None = None) -> None:
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             with self._late_thread_lock:
                 owners = tuple(self._late_thread_owners.values())
             if not owners:
                 return
             waited = False
             for owner in owners:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
                 idle_event = owner.get('idle_event')
                 if owner.get('processing') and idle_event is not None:
-                    idle_event.wait(2.0)
+                    wait_timeout = 2.0 if deadline is None else max(0.0, min(2.0, deadline - time.monotonic()))
+                    idle_event.wait(wait_timeout)
                     waited = True
                 retry = owner.get('retry')
                 if retry is not None:
@@ -1522,7 +1542,7 @@ class InProcessRuntime:
                     break
                 try:
                     record = self._settlement_journal._checkpoint_handoff_record(
-                        key, timeout_seconds=min(.1, remaining),
+                        key, timeout_seconds=min(1.0, remaining) if os.name == "nt" else min(.1, remaining),
                         max_bytes=self._settlement_recovery_max_record_bytes)
                     if record is None:
                         continue
@@ -1532,7 +1552,7 @@ class InProcessRuntime:
                             if self._pending_parent_budget_owners.get(key) is binding:
                                 del self._pending_parent_budget_owners[key]
                     else:
-                        self._retain_late_parent_budget(record, min(deadline, time.monotonic() + .1))
+                        self._retain_late_parent_budget(record, min(deadline, time.monotonic() + (1.0 if os.name == "nt" else .1)))
                 except Exception as error:
                     self._settlement_error = f"{type(error).__name__}: {error}"
         finally:

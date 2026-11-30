@@ -129,6 +129,10 @@ class AgentInitializationCleanupTests(unittest.TestCase):
                 self.fail('fixture owner remains dispatchable; owner and state retained')
         if owner.workspace_ownership is not None:
             self.fail('unexpected workspace ownership; owner and state retained')
+        if getattr(owner, 'store', None) is not None:
+            self.bounded_close(owner.store.close)
+        if getattr(owner, 'budget', None) is not None:
+            self.bounded_close(owner.budget.close)
         if not entry['release_started']:
             entry['release_started'] = True
             self.bounded_close(entry['real_release'])

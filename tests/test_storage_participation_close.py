@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 import weakref
 from unittest.mock import patch
@@ -221,8 +222,11 @@ class ParticipationCloseTests(unittest.TestCase):
                 with contextlib.closing(sqlite3.connect(path)) as db, db:
                     db.execute('CREATE TABLE data(value INTEGER)')
                 real_connect = sqlite3.connect
+                caller_thread = threading.current_thread()
                 observed = []
                 def interrupted(*args, **kwargs):
+                    if threading.current_thread() is not caller_thread:
+                        return real_connect(*args, **kwargs)
                     db = real_connect(*args, **kwargs)
                     observed.append(db)
                     with self.assertRaises(MaintenanceBusyError):
@@ -248,8 +252,11 @@ class ParticipationCloseTests(unittest.TestCase):
                 with contextlib.closing(sqlite3.connect(path)) as db, db:
                     db.execute('CREATE TABLE data(value INTEGER)')
                 real_connect = sqlite3.connect
+                caller_thread = threading.current_thread()
                 observed = []
                 def interrupted(*args, **kwargs):
+                    if threading.current_thread() is not caller_thread:
+                        return real_connect(*args, **kwargs)
                     observed.append(real_connect(*args, **kwargs))
                     raise KeyboardInterrupt('after sqlite opened')
                 with patch.object(storage_connection.sqlite3, 'connect', interrupted), \

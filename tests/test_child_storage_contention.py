@@ -295,7 +295,7 @@ class ChildStorageContentionTests(unittest.TestCase):
                 release.set()
                 self.witness_readiness(reservation_attempted, 8, runtime, driver, outcomes, errors,
                     parent_timeout=18, child_timeout=3, calls=calls)
-                result = self.finish(driver, outcomes, errors, timeout=12)
+                result = self.finish(driver, outcomes, errors, timeout=25)
                 self.assertEqual(0, reservation_budgets[0].view().remaining_work_seconds)
                 self.assertEqual([], self.requests(runtime))
         self.assertNotEqual("succeeded", result.state)

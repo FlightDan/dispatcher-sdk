@@ -139,11 +139,11 @@ class GuardedBudgetLocalProjectionTests(unittest.TestCase):
         error.budget_sample_token = 'original-token'
         error.budget_sample_envelope = self.envelope
         def capture(_envelope, *, timeout_seconds):
-            time.sleep(.03)
+            time.sleep(.05)
             raise error
         tracker = runtime._BudgetTracker(self.envelope, None, capture)
         with self.assertRaises(BudgetClockUnknownError) as raised:
-            tracker.bound(time.monotonic() + .01)
+            tracker.bound(time.monotonic() + .025)
         self.assertIs(raised.exception, error)
         self.assertEqual(raised.exception.budget_sample_token, 'original-token')
         self.assertEqual(raised.exception.budget_native_cutoff.envelope, self.envelope)

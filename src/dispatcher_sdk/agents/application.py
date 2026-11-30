@@ -3622,7 +3622,7 @@ class AgentApp:
         finally:
             self._lock.release()
 
-    def close(self, timeout=10):
+    def close(self, timeout=25 if os.name == "nt" else 10):
         if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
             raise ValueError("timeout must be finite and non-negative")
         close_deadline = time.monotonic() + timeout
