@@ -93,6 +93,17 @@ def _owned_capture(context: Any, kernel: Any, execution_id: str) -> tuple[str, B
     captured = _owned_capture_owner(owner, kernel, execution_id)
     if captured is not None:
         return captured
+    proof = _child_capture_handoff(context, kernel, execution_id)
+    if proof is None:
+        return None
+    owner, pending = proof
+    return _owned_capture_owner(owner, kernel, execution_id, pending=pending)
+
+
+def _child_capture_handoff(
+    context: Any, kernel: Any, execution_id: str,
+) -> tuple[_KernelBudgetCapture, tuple[str, BudgetEnvelope]] | None:
+    """Find the exact captured fact handed off by this Context's child call."""
     from .children import HandlerChildren
 
     children = getattr(context, "children", None)
@@ -102,12 +113,24 @@ def _owned_capture(context: Any, kernel: Any, execution_id: str) -> tuple[str, B
             or children.parent_lease is not getattr(context, "lease", None)):
         return None
     proof = children._completion_capture
-    if proof is None:
+    if type(proof) is not tuple or len(proof) != 2:
         return None
     owner, pending = proof
-    # Child delivery and handler return share this exact captured fact, but
-    # neither reader owns its ACK. Retirement or replacement removes proof.
-    return _owned_capture_owner(owner, kernel, execution_id, pending=pending)
+    if (type(owner) is not _KernelBudgetCapture or owner.kernel is not kernel
+            or owner.execution_id != execution_id or type(pending) is not tuple
+            or len(pending) != 2 or type(pending[0]) is not str or type(pending[1]) is not BudgetEnvelope):
+        return None
+    if (_owned_capture_owner(owner, kernel, execution_id, pending=pending) is None
+            and not _child_capture_acknowledged(owner, pending)):
+        return None
+    return owner, pending
+
+
+def _child_capture_acknowledged(owner: _KernelBudgetCapture, pending: tuple[str, BudgetEnvelope]) -> bool:
+    captured = owner._captured_fact
+    return (owner._pending is None and owner._published_token == pending[0]
+            and type(owner._published) is BudgetEnvelope and captured is not None
+            and captured[0] == pending[0] and captured[1] is pending[1])
 
 
 def _owned_capture_owner(owner: Any, kernel: Any,
@@ -402,24 +425,32 @@ def _capture_serialized_completion_observation(context: Any, *, timeout_seconds:
                 (_boundary_owner is None or _boundary_owner is not context._owned_return_capture_owner))
                 or (_boundary_owner is not None and not context._owned_return_capture_started)):
             raise StorageIsolationError('serialized return belongs to another boundary')
-        # A monitor may have retained a guarded observation before returning
-        # control. Publish only that exact fact before arming our return;
-        # holding the Context lock prevents a fresh monitor from interleaving.
-        capture = context._budget_capture
-        if capture is not None:
+
+        def finish_capture(capture, expected_pending=None):
+            if capture is None:
+                return
             if (type(capture) is not _KernelBudgetCapture or capture.kernel is not kernel
                     or capture.execution_id != context.lease.execution_id):
                 raise StorageIsolationError('return budget capture belongs to another execution')
             capture_lock_owned = capture._lock._is_owned()
             try:
-                if (not capture_lock_owned and
-                        not capture._lock.acquire(timeout=remaining())):
-                    raise TimeoutError('return pending budget ownership admission elapsed')
-                if capture._pending is not None:
-                    token, fact = capture._pending
+                if not capture_lock_owned:
+                    acquire_until(capture._lock, 'return pending budget ownership admission elapsed')
+                pending = capture._pending
+                if expected_pending is not None:
+                    if (_owned_capture_owner(capture, kernel, context.lease.execution_id,
+                                             pending=expected_pending) is None
+                            and not _child_capture_acknowledged(capture, expected_pending)):
+                        return
+                    # The child wait can already have an ACK from maintenance.
+                    # Its original floor still limits the parent return.
+                    context._budget_envelope = context._budget_envelope.with_clock_floor(
+                        expected_pending[1].checkpoint)
+                    remaining()
+                if pending is not None:
+                    token, fact = pending
                     if type(fact) is not BudgetEnvelope:
                         raise BudgetClockUnknownError('budget_clock_sample_unresolved:sampling')
-                    pending = capture._pending
                     while capture._pending is not None:
                         try:
                             budget.check()
@@ -439,6 +470,13 @@ def _capture_serialized_completion_observation(context: Any, *, timeout_seconds:
             finally:
                 if not capture_lock_owned and capture._lock._is_owned():
                     capture._lock.release()
+
+        # The monitor and completed child wait can leave a captured floor.
+        # Publish their exact facts before arming the separate return sample.
+        finish_capture(context._budget_capture)
+        child_capture = _child_capture_handoff(context, kernel, context.lease.execution_id)
+        if child_capture is not None:
+            finish_capture(*child_capture)
         owner = context._return_budget_capture
         if owner is None:
             owner = context._return_budget_capture = _KernelBudgetCapture(

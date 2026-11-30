@@ -343,6 +343,7 @@ class AgentHostTests(unittest.TestCase):
         self.assert_drain_waits('task')
 
     def assert_drain_waits(self, agent):
+        started = time.monotonic()
         process = self.launch()
         client = AgentClient(self.directory.name)
         receipt = client.submit(agent, 'hold', session_key='A' if agent == 'worker' else None)
@@ -363,13 +364,22 @@ class AgentHostTests(unittest.TestCase):
         self.assertEqual(status['request_id'], receipt['request_id'])
         self.assertEqual(status['run_id'], receipt['run_id'])
         self.assertIn('usage', status['run'])
+        entered = time.monotonic()
         try:
             self.assertEqual(client.stop(timeout=2), {'stopping': True})
+            acknowledged = time.monotonic()
             time.sleep(2.5)
             self.assertIsNone(process.poll(), 'cleanup timeout must not cut off drain')
         finally:
             (workspace / 'release').touch()
-        self.assertEqual(process.wait(30), 0)
+        released = time.monotonic()
+        returncode = process.wait(30)
+        if returncode != 0:
+            self.fail({'returncode': returncode, 'stderr': process.stderr.read().decode(errors='replace'),
+                'invocation_id': receipt['invocation_id'], 'run_id': receipt['run_id'],
+                'seconds_to_entry': entered - started, 'seconds_to_stop_ack': acknowledged - entered,
+                'seconds_after_release': time.monotonic() - released,
+                'adapter_history_present': (workspace / 'history.json').exists()})
         self.assertEqual(json.loads((workspace / 'history.json').read_text()), ['hold'])
 
     def test_cancel_queued_invocation_preserves_owner_and_other_session(self):

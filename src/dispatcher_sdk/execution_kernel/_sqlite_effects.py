@@ -10,6 +10,7 @@ import uuid
 from ._sqlite_base import encode_json
 from .contracts import EffectRecord, ExecutionError, ExecutionLease, ExecutionSnapshot
 from .errors import (
+    CASConflictError,
     EffectClaimConflictError,
     EffectConflictError,
     EffectIndeterminateError,
@@ -23,6 +24,18 @@ UNFINISHED_EFFECT_STATES = frozenset({"prepared", "performing", "indeterminate"}
 
 
 class EffectStoreMixin:
+    def _authorize_effect_command_deadline(self, connection, execution, timestamp: float) -> None:
+        deadline_at = self._command(execution["command_json"]).deadline_at
+        if deadline_at is None:
+            return
+
+        def check(observed_at: float) -> None:
+            if observed_at >= deadline_at:
+                raise CASConflictError("execution command deadline has elapsed for effect admission")
+
+        check(timestamp)
+        self._precommit_authority_checks.append(lambda: check(self._advance_clock(connection)))
+
     @staticmethod
     def _effect(row: sqlite3.Row) -> EffectRecord:
         return EffectRecord(
@@ -409,6 +422,7 @@ class EffectStoreMixin:
                     timestamp=timestamp,
                     operation="effect preparation",
                 )
+                self._authorize_effect_command_deadline(connection, execution, timestamp)
                 cursor = connection.execute(
                     """INSERT INTO kernel_effects
                        (effect_id, execution_id, name, request_json, state, response_json,
@@ -458,6 +472,7 @@ class EffectStoreMixin:
                         timestamp=timestamp,
                         operation="effect preparation",
                     )
+                    self._authorize_effect_command_deadline(connection, execution, timestamp)
                     # A new perform cycle has its own preparation/uncertainty
                     # timestamps and claim. Prior recovery remains immutable in
                     # effect_events, rather than leaking into this attempt.
@@ -544,7 +559,7 @@ class EffectStoreMixin:
         if type(effect_id) is not str or not effect_id.strip():
             raise ValueError("effect_id must be a non-empty string")
         with self._transaction() as (connection, timestamp):
-            self._assert_lease(connection, lease, timestamp=timestamp, states={"running"})
+            execution = self._assert_lease(connection, lease, timestamp=timestamp, states={"running"})
             row = connection.execute(
                 "SELECT * FROM kernel_effects WHERE effect_id = ?", (effect_id,)
             ).fetchone()
@@ -564,6 +579,7 @@ class EffectStoreMixin:
                 timestamp=timestamp,
                 operation="external effect claim",
             )
+            self._authorize_effect_command_deadline(connection, execution, timestamp)
             claim_id = uuid.uuid4().hex
             cursor = connection.execute(
                 """UPDATE kernel_effects SET state = 'performing', claim_id = ?, revision = ?

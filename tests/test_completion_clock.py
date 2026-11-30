@@ -665,9 +665,10 @@ class CompletionClockTests(unittest.TestCase):
                 raise sqlite3.OperationalError('database is locked')
             return encode(envelope, deadline)
         outcome = {'kind': 'ok', 'value': 'same fact'}
+        deadline = context.budget_envelope.deadline_monotonic(sample=context._sample())
         with patch.object(supervision, '_encode_budget_receipt', side_effect=once), \
                 patch.object(supervision, 'sample_clock', wraps=supervision.sample_clock) as sample:
-            _capture_completion_time(outcome, context, serialized=True)
+            _capture_completion_time(outcome, context, serialized=True, work_deadline=deadline)
         self.assertTrue(outcome['completion_time_known'], outcome)
         self.assertEqual(sample.call_count, 1)
         self.assertGreaterEqual(len(facts), 2)

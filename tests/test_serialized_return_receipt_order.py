@@ -42,8 +42,9 @@ class SerializedReturnReceiptOrderTests(unittest.TestCase):
         self.addCleanup(self.kernel._release_handler_completion_owner, self.owner)
 
     def returned_result(self):
+        deadline = self.context.budget_envelope.deadline_monotonic(sample=self.context._sample())
         capability, observation = self.kernel._capture_owned_return(self.owner, self.lease,
-            self.context, {'kind': 'ok', 'value': {'original': True}})
+            self.context, {'kind': 'ok', 'value': {'original': True}}, _work_deadline=deadline)
         started = self.kernel.get('job').started_at
         result = ExecutionResultV2('result', 'job', 'succeeded', self.lease.attempt, self.lease.fence,
             [], started, max(started, observation.completed_at), 'corr', None, {'original': True}, None)

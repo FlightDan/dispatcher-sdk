@@ -1,4 +1,5 @@
 """Control tools exercised through authenticated loopback and the real SDK."""
+import faulthandler
 import json
 import socket
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 from dispatcher_sdk.agents.application import AgentExecutionError
 from dispatcher_sdk.agents.opencode import OpenCodeUnknownResultError
+from tests._acceptance_evidence import retained_directory
 from tests.test_agents_coordination import tool
 
 
@@ -80,14 +82,30 @@ class ControlToolsTests(unittest.TestCase):
             'worker': {'trigger': {'mode': 'call'}, 'access': {'send': ['root'], 'cancel': ['root', 'actor']}},
         }, defaults={'runtime': {'model': 'synthetic/model'}, 'concurrency': {'application': 4},
                      'budget': {'seconds': 90, 'agent_calls': 10, 'model_turns': 10}})
-        with tempfile.TemporaryDirectory() as directory, AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
+        directory = retained_directory('sdk-agent-control-cancel-')
+        with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
             host[0] = app
             other = app.independent('other', request_id='other')
             try:
                 self.assertTrue(independent_started.wait(45))
                 independent_id[0] = other.invocation_id
                 root = app.root('work', request_id='root')
-                self.assertEqual(root.wait(75), 'root-ok')
+                try:
+                    output = root.wait(75)
+                except TimeoutError:
+                    try:
+                        with (directory / 'wait-threads.txt').open('w') as stacks:
+                            faulthandler.dump_traceback(file=stacks)
+                        (directory / 'wait-evidence.json').write_text(json.dumps({
+                            'root_invocation_id': root.invocation_id, 'independent_invocation_id': other.invocation_id,
+                            'sibling_ready': sibling_ready.is_set(), 'actor_done': actor_done.is_set(),
+                            'worker_started': worker_started.is_set(),
+                            'worker_cancel_observed': worker_cancel_observed.is_set(), 'observed': observed.copy()}, indent=2))
+                        print('control_wait_evidence=' + str(directory / 'wait-evidence.json'))
+                    except OSError as evidence_error:
+                        print(f'control_wait_evidence_error={evidence_error!r}')
+                    raise
+                self.assertEqual(output, 'root-ok')
                 for key in ('self', 'cross', 'forged', 'sibling_denied'):
                     self.assertTrue(observed[key].get('isError'), (key, observed[key]))
                 for caller, request_id in ((root.invocation_id, 'self'), (root.invocation_id, 'cross'),

@@ -50,6 +50,7 @@ def make_command(
     registry: str = "registry-1",
     attempts: int = 1,
     retry_timeouts: bool = False,
+    deadline_at: float | None = None,
 ) -> ExecutionCommandV2:
     return ExecutionCommandV2(
         execution_id=execution_id,
@@ -68,6 +69,7 @@ def make_command(
         ),
         timeout_seconds=2,
         payload={"execution": execution_id},
+        deadline_at=deadline_at,
     )
 
 
@@ -128,6 +130,51 @@ class SQLiteKernelTests(unittest.TestCase):
         lease = self.kernel.claim("owner", registry_revision=options.get("registry", "registry-1"))
         self.assertIsNotNone(lease)
         return self.kernel.start(lease)
+
+    def test_command_deadline_denies_new_effect_authority_but_allows_settlement(self) -> None:
+        deadline = self.clock() + 1
+        lease = self.running("job", deadline_at=deadline)
+        for effect_id in ("prepared", "performing"):
+            self.kernel.prepare_effect(lease, effect_id=effect_id, name="send", request={})
+        claim = self.kernel.claim_effect(lease, "performing")
+        self.clock.advance(1)
+
+        with self.assertRaisesRegex(CASConflictError, "command deadline has elapsed"):
+            self.kernel.prepare_effect(lease, effect_id="late", name="send", request={})
+        with self.assertRaisesRegex(CASConflictError, "command deadline has elapsed"):
+            self.kernel.claim_effect(lease, "prepared")
+
+        self.assertEqual([], self.kernel.effect_events("late"))
+        with self.assertRaises(KeyError):
+            self.kernel.get_effect("late")
+        self.assertEqual("prepared", self.kernel.get_effect("prepared").state)
+        self.assertEqual(["prepared"], [event["event_type"] for event in self.kernel.effect_events("prepared")])
+        committed = self.kernel.commit_effect("performing", {"sent": True}, lease, claim.claim_id)
+        self.assertEqual(committed, self.kernel.prepare_effect(lease, effect_id="performing", name="send", request={}))
+
+    def test_effect_admission_rolls_back_if_command_deadline_crosses_during_transaction(self) -> None:
+        for operation in ("prepare", "claim"):
+            with self.subTest(operation=operation):
+                lease = self.running(operation, deadline_at=self.clock() + 1)
+                if operation == "claim":
+                    self.kernel.prepare_effect(lease, effect_id=operation, name="send", request={})
+                append_event = self.kernel._effect_event
+
+                def cross_deadline(*args, **kwargs):
+                    append_event(*args, **kwargs)
+                    self.clock.advance(1)
+
+                with patch.object(self.kernel, "_effect_event", side_effect=cross_deadline):
+                    with self.assertRaisesRegex(CASConflictError, "command deadline has elapsed"):
+                        if operation == "prepare":
+                            self.kernel.prepare_effect(lease, effect_id=operation, name="send", request={})
+                        else:
+                            self.kernel.claim_effect(lease, operation)
+
+                effects = self.kernel.list_effects(operation)
+                self.assertEqual(["prepared"] if operation == "claim" else [], [effect.state for effect in effects])
+                self.assertEqual(["prepared"] if operation == "claim" else [],
+                                 [event["event_type"] for event in self.kernel.effect_events(operation)])
 
     def test_concurrent_idempotent_submit_and_conflicts_fail_closed(self) -> None:
         second = SQLiteKernel(self.path, now=self.clock)

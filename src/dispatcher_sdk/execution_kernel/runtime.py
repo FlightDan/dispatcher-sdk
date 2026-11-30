@@ -5097,6 +5097,22 @@ class InProcessRuntime:
                                 finally:
                                     context._budget_lock.release()
                                 view = context._project_budget()
+                                # The control timer can reach its cutoff one native
+                                # clock tick before this projection proves expiry.
+                                # Work authority is already revoked. Only observe
+                                # the retained clock during the same decision window.
+                                while (view.clock_status == 'trusted' and view.observed_at is not None
+                                        and view.remaining_work_seconds is not None
+                                        and view.remaining_work_seconds > 0):
+                                    left = control_deadline - time.monotonic()
+                                    if left <= 0:
+                                        break
+                                    check_timeout_authority()
+                                    time.sleep(min(.005, left))
+                                    check_timeout_authority()
+                                    if time.monotonic() >= control_deadline:
+                                        break
+                                    view = context._project_budget()
                                 if (view.clock_status != 'trusted' or view.observed_at is None
                                         or view.remaining_work_seconds is None
                                         or view.remaining_work_seconds > 0):

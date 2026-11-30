@@ -51,7 +51,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             return original(*args, **kwargs)
         try:
             with patch.object(runtime, '_complete_live_owned_candidate', side_effect=complete):
-                result = runtime.run_once(execution_id='job')
+                result = runtime.run_once()
+            self.assertEqual(result.execution_id, 'job')
             if mode == 'success':
                 self.assertEqual(result.state, 'succeeded')
                 self.assertEqual(result.result.value, 'done')

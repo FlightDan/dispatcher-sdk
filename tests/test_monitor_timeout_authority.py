@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel.budget_capture import _KernelBudgetCapture
+from dispatcher_sdk.execution_kernel.context import HandlerContext
 from dispatcher_sdk.execution_kernel.contracts import RetryPolicy
 from tests import test_runtime_delivery_v8_integration as fixture
 
@@ -24,6 +25,49 @@ _deadline_handler.__execution_kernel_revision__ = 'monitor-command-deadline-retr
 
 
 class MonitorTimeoutAuthorityTests(unittest.TestCase):
+    def test_monitor_rechecks_live_projection_before_timeout_commit(self):
+        self.exercise_coarse_projection(advances=True)
+
+    def test_monitor_preserves_running_when_projection_stays_live(self):
+        self.exercise_coarse_projection(advances=False)
+
+    def exercise_coarse_projection(self, *, advances):
+        release = threading.Event()
+        live_views = []
+        decision_views = []
+        def handler(payload, context):
+            live_views.append(context._project_budget())
+            release.wait(5)
+            return 'late'
+        handler.__execution_kernel_revision__ = 'monitor-coarse-elapsed-clock-v1'
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+                Path(directory), handler, timeout_seconds=1)
+            project = HandlerContext._project_budget
+            def coarse_projection(context):
+                if threading.get_ident() == context._handler_thread_id or not live_views:
+                    return project(context)
+                # The first decision read sees the previous native clock tick.
+                view = project(context) if advances and decision_views else live_views[0]
+                decision_views.append(view)
+                return view
+            try:
+                with patch.object(HandlerContext, '_project_budget', coarse_projection):
+                    snapshot = runtime.run_once()
+                self.assertGreater(decision_views[0].remaining_work_seconds, 0)
+                if advances:
+                    self.assertEqual(snapshot.state, 'timed_out', decision_views)
+                    self.assertEqual(decision_views[-1].remaining_work_seconds, 0)
+                    self.assertEqual(snapshot.result.to_dict(), runtime.kernel.get('job').result.to_dict())
+                else:
+                    self.assertGreater(decision_views[-1].remaining_work_seconds, 0)
+                    self.assertEqual(snapshot.state, 'running')
+                    self.assertIsNone(runtime.kernel.get('job').result)
+            finally:
+                release.set()
+                runtime.close()
+                activation.close(deadline_at=time.monotonic() + 2)
+
     def test_effect_preparation_races_monitor_decision(self):
         entered, release = threading.Event(), threading.Event()
         performed = []

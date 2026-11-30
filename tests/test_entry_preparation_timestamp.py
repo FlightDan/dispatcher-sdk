@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
-from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError, BudgetEnvelope
+from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError, BudgetEnvelope, sample_clock
 from dispatcher_sdk.execution_kernel.budget_capture import _KernelBudgetCapture
 from dispatcher_sdk.execution_kernel._process_runtime import _invoke_handler
 from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, RetryPolicy
@@ -59,6 +59,20 @@ class FirstCaptureProcessProbe:
 
 
 class EntryPreparationTimestampTests(unittest.TestCase):
+    def wait_for_parent_expiry(self, envelope, control_cutoff):
+        # The control timer may expire before the native elapsed clock can
+        # prove that the parent's work deadline has actually passed.
+        observation_deadline = time.monotonic() + 2
+        while True:
+            view = envelope.view(sample=sample_clock(wall_time=envelope.checkpoint.wall_at))
+            self.assertEqual('trusted', view.clock_status, view.to_dict())
+            self.assertEqual('parent', view.limiting_source, view.to_dict())
+            now = time.monotonic()
+            if now >= control_cutoff and view.remaining_work_seconds == 0:
+                return
+            self.assertLess(now, observation_deadline, view.to_dict())
+            time.sleep(.005)
+
     def test_first_capture_contention_expires_original_parent_budget(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'kernel'
@@ -69,18 +83,34 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                     'work', 1, RetryPolicy(), 10, {})
                 kernel.submit(command)
                 lease = kernel.claim_and_start('owner', execution_id='entry')
-                pending = kernel._prepare_handler_entry(lease).derive(
-                    source='parent', origin_id='parent', timeout_seconds=.25)
-                context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
-                    budget_envelope=pending, service_spec={'entry_protocol': True, 'guard_budget': True,
-                        '_entry_startup_deadline': time.monotonic() + 3})
+                admitted = kernel._prepare_handler_entry(lease)
+                begin = kernel._begin_budget_sample
+                errors, refusals = [], []
+
+                def blocked_begin(*args, **kwargs):
+                    try:
+                        return begin(*args, **kwargs)
+                    except sqlite3.OperationalError as error:
+                        errors.append(error)
+                        self.wait_for_parent_expiry(pending, control_cutoff)
+                        raise
+
                 with contextlib.closing(sqlite3.connect(path, timeout=1)) as writer, writer:
                     writer.execute('BEGIN IMMEDIATE')
-                    outcome = _invoke_handler(lambda payload, ctx: self.fail('handler ran'), command, context)
+                    pending = admitted.derive(source='parent', origin_id='parent', timeout_seconds=.25)
+                    control_cutoff = time.monotonic() + .25
+                    context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
+                        budget_envelope=pending, service_spec={'entry_protocol': True, 'guard_budget': True,
+                            '_entry_startup_deadline': time.monotonic() + 3})
+                    with patch.object(kernel, '_begin_budget_sample', side_effect=blocked_begin):
+                        outcome = _invoke_handler(lambda payload, ctx: self.fail('handler ran'), command, context,
+                            on_entry_failed=lambda error, _: refusals.append(error))
                     writer.rollback()
-                self.assertEqual(outcome['code'], 'execution_deadline_exhausted')
+                self.assertEqual(outcome['code'], 'execution_deadline_exhausted', outcome)
                 self.assertEqual(outcome['limiting_source'], 'parent')
                 self.assertEqual(outcome['details']['storage_error']['cause'], 'OperationalError')
+                self.assertEqual(len(errors), 1)
+                self.assertIs(refusals[0].__cause__, errors[0])
                 self.assertIsNone(context._budget_capture._pending)
             finally:
                 if context is not None:
@@ -360,6 +390,7 @@ class EntryPreparationTimestampTests(unittest.TestCase):
             path = Path(directory) / 'kernel'
             kernel = SQLiteKernel(path)
             context, writers, calls = None, [], []
+            errors, refusals = [], []
             try:
                 command = ExecutionCommandV2('entry', 'entry', 'run', 'run', None,
                     'work', 1, RetryPolicy(), 10, {})
@@ -367,24 +398,36 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                 lease = kernel.claim_and_start('owner', execution_id='entry')
                 pending = kernel._prepare_handler_entry(lease).derive(
                     source='parent', origin_id='parent', timeout_seconds=.25)
+                control_cutoff = time.monotonic() + .25
                 context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                     budget_envelope=pending, service_spec={'entry_protocol': True, 'guard_budget': True})
                 finish = kernel._finish_budget_sample
                 def blocked_ack(token, execution_id, envelope, **kwargs):
-                    if any(c.origin_id == 'execution:entry' for c in envelope.constraints):
-                        if not writers:
-                            db = sqlite3.connect(path, timeout=1)
-                            db.execute('BEGIN IMMEDIATE')
-                            writers.append(db)
-                        calls.append(token)
-                    return finish(token, execution_id, envelope, **kwargs)
+                    if not any(c.origin_id == 'execution:entry' for c in envelope.constraints):
+                        return finish(token, execution_id, envelope, **kwargs)
+                    if not writers:
+                        db = sqlite3.connect(path, timeout=1)
+                        writers.append(db)
+                        db.execute('BEGIN IMMEDIATE')
+                    calls.append((token, envelope))
+                    try:
+                        return finish(token, execution_id, envelope, **kwargs)
+                    except sqlite3.OperationalError as error:
+                        errors.append(error)
+                        self.wait_for_parent_expiry(envelope, control_cutoff)
+                        raise
                 with patch.object(kernel, '_finish_budget_sample', side_effect=blocked_ack):
-                    outcome = _invoke_handler(lambda payload, ctx: self.fail('handler ran'), command, context)
-                self.assertTrue(calls)
-                self.assertEqual(outcome['code'], 'execution_deadline_exhausted')
+                    outcome = _invoke_handler(lambda payload, ctx: self.fail('handler ran'), command, context,
+                        on_entry_failed=lambda error, _: refusals.append(error))
+                self.assertEqual(outcome['code'], 'execution_deadline_exhausted', outcome)
                 self.assertEqual(outcome['limiting_source'], 'parent')
                 self.assertEqual(outcome['details']['storage_error']['cause'], 'OperationalError')
-                self.assertIsNotNone(context._budget_capture._pending[1])
+                self.assertEqual(len(errors), 1)
+                self.assertIs(refusals[0].__cause__, errors[0])
+                self.assertEqual(len(calls), 1)
+                token, retained = context._budget_capture._pending
+                self.assertEqual(calls[0][0], token)
+                self.assertIs(calls[0][1], retained)
             finally:
                 for db in writers:
                     db.rollback()

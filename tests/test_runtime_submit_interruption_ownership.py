@@ -12,12 +12,14 @@ import dispatcher_sdk.execution_kernel.runtime as runtime_module
 
 
 class SubmitInterruptionOwnershipTests(unittest.TestCase):
-    def _check_interruption(self, marker):
-        source = Path(runtime_module.__file__).read_text().splitlines()
-        line = next(i for i, text in enumerate(source, 1) if marker in text)
+    def _check_interruption(self, *, during_registration):
         worker_started, release = threading.Event(), threading.Event()
         handler_entered = threading.Event()
         errors = []
+        interruption = KeyboardInterrupt('injected submit interruption')
+
+        def interrupt(*args):
+            raise interruption
 
         def handler(payload, context):
             handler_entered.set()
@@ -36,22 +38,19 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
                 future = original_submit(worker)
                 if not worker_started.wait(3):
                     raise TimeoutError('worker did not start')
+                if during_registration:
+                    future.add_done_callback = interrupt
                 return future
             runtime._thread_executor.submit = submit_blocked
+            if not during_registration:
+                runtime._wait_for_thread_start = interrupt
             runtime.submit(runtime.command('work', execution_id='submit-owner', idempotency_key='submit-owner',
                 correlation_id='submit-owner', timeout_seconds=3, payload={}))
-            def trace(frame, event, arg):
-                if event == 'line' and frame.f_code.co_name == '_invoke_thread_owned' and frame.f_lineno == line:
-                    raise KeyboardInterrupt('injected submit interruption')
-                return trace
             def drive():
                 try:
-                    sys.settrace(trace)
                     runtime.run_once(execution_id='submit-owner')
                 except BaseException as error:
                     errors.append(error)
-                finally:
-                    sys.settrace(None)
             driver = threading.Thread(target=drive)
             close_error = None
             try:
@@ -60,7 +59,7 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
                 driver.join(3)
                 self.assertFalse(driver.is_alive())
                 self.assertEqual(len(errors), 1)
-                self.assertIsInstance(errors[0], KeyboardInterrupt)
+                self.assertIs(errors[0], interruption)
                 slots_before_close = runtime._thread_slots._value
                 registered_before_close = bool(runtime._thread_authorities)
                 try:
@@ -180,11 +179,11 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             self.assertFalse(driver.is_alive())
             self.assertEqual(errors, [])
 
-    def test_interrupt_immediately_after_submit(self):
-        self._check_interruption('future.add_done_callback(worker_finished)')
-
     def test_interrupt_before_callback_registration(self):
-        self._check_interruption('startup = max(0, startup_deadline - time.monotonic())')
+        self._check_interruption(during_registration=True)
+
+    def test_interrupt_waiting_for_start_after_callback_registration(self):
+        self._check_interruption(during_registration=False)
 
 
 if __name__ == '__main__':
