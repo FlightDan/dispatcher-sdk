@@ -23,8 +23,8 @@ class NativeWindowsGuardTests(unittest.TestCase):
             child = "import pathlib,sys,time;time.sleep(2);pathlib.Path(sys.argv[1]).write_text('escaped')"
             server = ("import pathlib,subprocess,sys,time;"
                 "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[3]]);"
-                "pathlib.Path(sys.argv[2]).write_text('ready');"
-                "print('server-ready',flush=True);time.sleep(30)")
+                "print('server-ready',flush=True);"
+                "pathlib.Path(sys.argv[2]).write_text('ready');time.sleep(30)")
             capability = secrets.token_hex(32)
             operation = {'operation_id': 'test-operation', 'invocation_id': 'invocation',
                 'execution_id': 'execution', 'lease_id': 'lease', 'attempt': 1, 'fence': 1,

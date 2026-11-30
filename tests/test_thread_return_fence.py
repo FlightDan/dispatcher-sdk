@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import Kernel
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
+from dispatcher_sdk.execution_kernel.budget import sample_clock
 
 
 class ThreadReturnFenceTests(unittest.TestCase):
@@ -41,6 +42,9 @@ class ThreadReturnFenceTests(unittest.TestCase):
                 capture_entered.set()
                 original_capture(outcome, context, **kwargs)
                 captures[-1]['outcome'] = dict(outcome)
+                envelope = context.budget_envelope
+                elapsed = sample_clock(wall_time=envelope.checkpoint.wall_at)
+                captures[-1]['remaining_work'] = envelope.view(sample=elapsed).remaining_work_seconds
                 captures[-1]['finished'] = time.monotonic()
                 capture_finished.set()
                 if cancel and not release_callback.wait(5):
@@ -74,7 +78,10 @@ class ThreadReturnFenceTests(unittest.TestCase):
                     self.assertEqual(generation, captures[0]['identity'])
                     self.assertTrue(capture_finished.wait(4), 'capture exceeded original work window')
                     self.assertFalse(captures[0]['outcome']['completion_time_known'], captures)
-                    self.assertGreaterEqual(time.monotonic(), deadline)
+                    # Return capture also enforces the original envelope when
+                    # elapsed-clock evidence tightens the local entry projection.
+                    if captures[0]['finished'] < deadline:
+                        self.assertEqual(captures[0]['remaining_work'], 0, captures)
                     self.assertTrue(writer.in_transaction)
                     writer.rollback()
                     if cancel:

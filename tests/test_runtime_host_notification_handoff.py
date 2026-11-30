@@ -19,12 +19,20 @@ original = (host._coordinator_start_resolved.wait if mode == "wait" else
              host._coordinator_entered.set))
 marker = RuntimeError("notification failure")
 def inject(*args, **kwargs):
-    if mode == "wait" and threading.current_thread().name != "runtime-host-coordinator":
-        return original(*args, **kwargs)
+    if mode == "wait":
+        if threading.current_thread().name != "runtime-host-coordinator":
+            return original(*args, **kwargs)
+        wait_entered.set()
     if mode.endswith("after"):
         original(*args, **kwargs)
     raise marker
 if mode == "wait":
+    wait_entered = threading.Event()
+    publish_start = host._coordinator_start_resolved.set
+    def publish_after_wait():
+        assert wait_entered.wait(3), "coordinator did not reach the injected wait"
+        publish_start()
+    host._coordinator_start_resolved.set = publish_after_wait
     host._coordinator_start_resolved.wait = inject
 elif mode.startswith("start"):
     host._coordinator_start_resolved.set = inject

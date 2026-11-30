@@ -4,6 +4,9 @@
 
 - Make the process admission cutoff regression advance a controlled timer so
   its assertions hold under runner scheduling delays.
+- Synchronize the Windows guard and coordinator fault-injection tests with their
+  readiness signals. Check thread return against its original elapsed-clock
+  budget when it expires before the local timer projection.
 
 ## 0.8.0
 
