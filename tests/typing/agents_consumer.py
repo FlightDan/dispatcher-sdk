@@ -110,6 +110,7 @@ def consume_dx_and_preflight(spec: ApplicationSpec) -> None:
 
     inv = app_simple.invoke("summarize this")
     assert_type(inv, Invocation)
+    default_result = app_simple.run_once("summarize this")
     result = app_simple.run_once("summarize this", timeout=15.0, request_id="req-1")
     assert_type(app_simple.run("run-1"), AgentRun)
 
@@ -124,4 +125,4 @@ def consume_dx_and_preflight(spec: ApplicationSpec) -> None:
         assert_type(exc, AgentExecutionError)
 
     app_simple.run_once(bad_kw=1)  # type: ignore[call-arg]
-    print(result, preflight_err)
+    print(default_result, result, preflight_err)

@@ -112,24 +112,36 @@ class KnowledgeStore:
             self._initialized = True
 
     def _validate_path_security(self, *, create: bool = False, write: bool = True) -> None:
-        if os.path.islink(self.path):
+        # Never os.open()+os.close() an existing SQLite database file: on POSIX,
+        # closing any fd to the same inode releases all fcntl locks held by this process.
+        try:
+            info = os.lstat(self.path)
+        except FileNotFoundError:
+            if not create:
+                raise
+            if os.name == "posix":
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                try:
+                    fd = os.open(self.path, flags, 0o600)
+                except FileExistsError:
+                    info = os.lstat(self.path)
+                else:
+                    os.close(fd)
+                    return
+            else:
+                return
+        if stat.S_ISLNK(info.st_mode):
             raise PermissionError("knowledge store path cannot be a symlink")
-        if os.name == "posix":
-            flags = (os.O_RDWR if write else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            if create:
-                flags |= os.O_CREAT
-            try:
-                fd = os.open(self.path, flags, 0o600)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                fd = os.open(self.path, flags | os.O_CREAT, 0o600)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise PermissionError("knowledge store path must be a regular file")
-            finally:
-                os.close(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("knowledge store path must be a regular file")
+        if os.name == "posix" and write and not os.access(self.path, os.W_OK):
+            raise PermissionError("knowledge store path is not writable")
 
     def _bootstrap_schema(self):
         self._validate_path_security(create=True)

@@ -481,6 +481,55 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     KnowledgeStore(link)
 
+    def test_posix_reads_preserve_inprocess_sqlite_write_locks(self):
+        # Closing a separate os.open() fd on a live SQLite DB drops all POSIX
+        # fcntl record locks held in the process. Prove SettlementJournal and
+        # KnowledgeStore reads never break an active write lock.
+        probe = (
+            "import sqlite3, sys\n"
+            "conn = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+            "try:\n"
+            "    conn.execute('BEGIN IMMEDIATE')\n"
+            "    conn.rollback()\n"
+            "    sys.exit(0)\n"
+            "except sqlite3.OperationalError:\n"
+            "    sys.exit(42)\n"
+            "finally:\n"
+            "    conn.close()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. SettlementJournal read must preserve an active BEGIN IMMEDIATE lock.
+            journal_path = root / "settlement.db"
+            kernel_path = root / "kernel.db"
+            journal = SettlementJournal(journal_path, source_id="s1", kernel_path=kernel_path, timeout_seconds=2)
+            holder = sqlite3.connect(journal_path, timeout=5, isolation_level=None)
+            try:
+                holder.execute("BEGIN IMMEDIATE")
+                self.assertEqual(journal.inspect("missing-exec", timeout_seconds=2), [])
+                res = subprocess.run([sys.executable, "-c", probe, str(journal_path)], timeout=10)
+                self.assertEqual(res.returncode, 42, "SettlementJournal read dropped POSIX SQLite write lock")
+            finally:
+                if holder.in_transaction:
+                    holder.rollback()
+                holder.close()
+
+            # 2. KnowledgeStore read must preserve an active BEGIN IMMEDIATE lock.
+            kpath = root / "knowledge.sqlite3"
+            ks = KnowledgeStore(kpath)
+            ks.commit("ns", {"k": "v"}, None)
+            kholder = sqlite3.connect(kpath, timeout=5, isolation_level=None)
+            try:
+                kholder.execute("BEGIN IMMEDIATE")
+                self.assertEqual(ks.read("ns")["value"], {"k": "v"})
+                res = subprocess.run([sys.executable, "-c", probe, str(kpath)], timeout=10)
+                self.assertEqual(res.returncode, 42, "KnowledgeStore read dropped POSIX SQLite write lock")
+            finally:
+                if kholder.in_transaction:
+                    kholder.rollback()
+                kholder.close()
+
     def test_retention_preserves_event_sdk_application_state_ref_and_prunes_standalone_inbox(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

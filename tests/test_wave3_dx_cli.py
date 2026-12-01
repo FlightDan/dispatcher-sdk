@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import inspect
 import io
 import json
 import os
@@ -38,6 +40,8 @@ from dispatcher_sdk.agents.application import AgentExecutionError as AppExecutio
 from dispatcher_sdk.agents.cli import _execute_doctor, _execute_run, main as cli_main
 from dispatcher_sdk.agents.host import AgentServer
 from dispatcher_sdk.agents.opencode import OpenCodeAdapter as DirectOpenCodeAdapter
+
+_HAS_YAML = importlib.util.find_spec("yaml") is not None
 
 
 def _call_mcp_tool(context, tool_name: str, **arguments):
@@ -256,6 +260,10 @@ class Wave3ExportsAndPreflightTests(unittest.TestCase):
                 with self.assertRaises(PreflightError):
                     app.preflight()
 
+    @unittest.skipUnless(_HAS_YAML, "optional PyYAML not installed")
+    def test_preflight_default_on_for_from_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             # AgentApp.from_file runs preflight by default before touching disk.
             bad_yaml = root / "bad.yaml"
             bad_yaml.write_text("schema_version: 1\nagents:\n  worker: {}\n", encoding="utf-8")
@@ -274,6 +282,7 @@ class Wave3PolymorphicAppAndAclSugarTests(unittest.TestCase):
             (repo / ".git").mkdir()
 
             # 1. Default ./.dispatcher-state inside git repo + .gitignore idempotence + run_once + run(run_id).
+            self.assertEqual(inspect.signature(AgentApp.run_once).parameters["timeout"].default, 120.0)
             old_cwd = os.getcwd()
             os.chdir(repo)
             try:
@@ -285,8 +294,14 @@ class Wave3PolymorphicAppAndAclSugarTests(unittest.TestCase):
                     gi = (repo / ".gitignore").read_text(encoding="utf-8")
                     self.assertIn(".dispatcher-state/", gi)
 
-                    out = app.run_once("hello world", timeout=15)
+                    out = app.run_once("hello world")
                     self.assertEqual(out, "agent:hello world")
+
+                    calls_before = len(adapter.calls)
+                    for bad_timeout in (0, -1, float("nan"), float("inf"), True):
+                        with self.assertRaises(ValueError):
+                            app.run_once("should not run", timeout=bad_timeout)  # type: ignore[arg-type]
+                    self.assertEqual(len(adapter.calls), calls_before)
 
                     inv = app.invoke("second prompt", request_id="req-2")
                     self.assertEqual(inv.wait(15), "agent:second prompt")
@@ -328,7 +343,37 @@ class Wave3PolymorphicAppAndAclSugarTests(unittest.TestCase):
             ) as app:
                 self.assertEqual(app.run_once("hi2", timeout=15), "worker:hi2")
 
-            # 3. Single-role invoke("worker") backward compatibility when role has prompt file.
+            # 3. Single-role invoke("worker") backward compatibility without YAML.
+            prompt_dir = root / "prompts"
+            prompt_dir.mkdir()
+            (prompt_dir / "worker.md").write_text("Follow the system instructions.", encoding="utf-8")
+            echo = _EchoAdapter()
+            with AgentApp(
+                {"worker": {"prompt": "worker.md"}},
+                model="local/test",
+                base_dir=prompt_dir,
+                state_dir=root / "s_single_role",
+                adapter=echo,
+            ) as app:
+                # Role name with no input -> invokes role "worker" with input=None.
+                self.assertEqual(app.run_once("worker", timeout=15), "worker:None")
+                # Prompt string not matching role name -> shorthand input to "worker".
+                self.assertEqual(app.run_once("actual prompt text", timeout=15), "worker:actual prompt text")
+
+            # 4. Invalid spec inputs.
+            with self.assertRaises(AgentConfigurationError):
+                AgentApp([], model="local/test", state_dir=root / "bad1", adapter=_EchoAdapter())
+            with self.assertRaises(AgentConfigurationError):
+                AgentApp(["a", "a"], model="local/test", state_dir=root / "bad2", adapter=_EchoAdapter())
+            with self.assertRaises(AgentConfigurationError):
+                AgentApp(model="", state_dir=root / "bad3", adapter=_EchoAdapter())
+            with self.assertRaises(TypeError):
+                AgentApp(123, state_dir=root / "bad4", adapter=_EchoAdapter())  # type: ignore[arg-type]
+
+    @unittest.skipUnless(_HAS_YAML, "optional PyYAML not installed")
+    def test_from_file_relative_prompt_and_single_role_shorthand(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             prompt_dir = root / "prompts"
             prompt_dir.mkdir()
             (prompt_dir / "worker.md").write_text("Follow the system instructions.", encoding="utf-8")
@@ -349,16 +394,6 @@ class Wave3PolymorphicAppAndAclSugarTests(unittest.TestCase):
                 self.assertEqual(app.run_once("worker", timeout=15), "worker:None")
                 # Prompt string not matching role name -> shorthand input to "worker".
                 self.assertEqual(app.run_once("actual prompt text", timeout=15), "worker:actual prompt text")
-
-            # 4. Invalid spec inputs.
-            with self.assertRaises(AgentConfigurationError):
-                AgentApp([], model="local/test", state_dir=root / "bad1", adapter=_EchoAdapter())
-            with self.assertRaises(AgentConfigurationError):
-                AgentApp(["a", "a"], model="local/test", state_dir=root / "bad2", adapter=_EchoAdapter())
-            with self.assertRaises(AgentConfigurationError):
-                AgentApp(model="", state_dir=root / "bad3", adapter=_EchoAdapter())
-            with self.assertRaises(TypeError):
-                AgentApp(123, state_dir=root / "bad4", adapter=_EchoAdapter())  # type: ignore[arg-type]
 
     def test_acl_sugar_compilation_and_schema1_purity(self):
         # Default-deny remains intact.
@@ -525,6 +560,20 @@ class Wave3CliTests(unittest.TestCase):
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
 
+    def test_cli_doctor_model_without_yaml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state-never-created"
+            out, err = io.StringIO(), io.StringIO()
+            with patch("dispatcher_sdk.agents.preflight.shutil.which", return_value=None):
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cli_main(["doctor", "-m", "openai/gpt-4o", "--state-dir", str(state_dir), "--json"])
+            self.assertEqual(rc, 2)
+            payload = json.loads(out.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertIn("ENV_BINARY_MISSING", [d["code"] for d in payload["diagnostics"]])
+            self.assertFalse(state_dir.exists())
+
+    @unittest.skipUnless(_HAS_YAML, "optional PyYAML not installed")
     def test_cli_doctor_and_validate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -587,16 +636,6 @@ class Wave3CliTests(unittest.TestCase):
             self.assertEqual(payload["diagnostics"], [])
             self.assertFalse(state_dir.exists())
 
-            out, err = io.StringIO(), io.StringIO()
-            with patch("dispatcher_sdk.agents.preflight.shutil.which", return_value=None):
-                with redirect_stdout(out), redirect_stderr(err):
-                    rc = cli_main(["doctor", "-m", "openai/gpt-4o", "--state-dir", str(state_dir), "--json"])
-            self.assertEqual(rc, 2)
-            payload = json.loads(out.getvalue())
-            self.assertFalse(payload["ok"])
-            self.assertIn("ENV_BINARY_MISSING", [d["code"] for d in payload["diagnostics"]])
-            self.assertFalse(state_dir.exists())
-
     def test_cli_run_exit_codes_stdin_ephemeral_and_cancel_before_close(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -646,16 +685,6 @@ class Wave3CliTests(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
                 rc = _execute_run(self._run_args(timeout=0), adapter=_EchoAdapter())
-            self.assertEqual(rc, 2)
-
-            multi_yaml = root / "multi.yaml"
-            multi_yaml.write_text(
-                "schema_version: 1\ndefaults:\n  runtime:\n    model: local/test\nagents:\n  a: {}\n  b: {}\n",
-                encoding="utf-8",
-            )
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                rc = _execute_run(self._run_args(file=str(multi_yaml), agent=None, model=None), adapter=_EchoAdapter())
             self.assertEqual(rc, 2)
 
             # 4. Exit 3: AgentExecutionError.
@@ -728,6 +757,23 @@ class Wave3CliTests(unittest.TestCase):
             self.assertIn("cancel", events)
             self.assertIn("close", events)
             self.assertLess(events.index("cancel"), events.index("close"))
+
+    @unittest.skipUnless(_HAS_YAML, "optional PyYAML not installed")
+    def test_cli_run_multi_agent_yaml_requires_agent_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            multi_yaml = Path(tmp) / "multi.yaml"
+            multi_yaml.write_text(
+                "schema_version: 1\ndefaults:\n  runtime:\n    model: local/test\nagents:\n  a: {}\n  b: {}\n",
+                encoding="utf-8",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = _execute_run(
+                    self._run_args(file=str(multi_yaml), agent=None, model=None, json=True),
+                    adapter=_EchoAdapter(),
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(out.getvalue())["code"], "AGENT_REQUIRED")
 
     def test_cli_status_invocation_id_cancel_and_upgrade_agent_store(self):
         _require_loopback(self)

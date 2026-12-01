@@ -7,7 +7,6 @@ CAS before recording settlement evidence.
 from __future__ import annotations
 
 from contextlib import contextmanager, closing, nullcontext
-import errno
 import hashlib
 import json
 import math
@@ -1654,15 +1653,11 @@ class SettlementJournal:
         if self._readonly and (write or initialize or _write_profile):
             raise SettlementBindingError("settlement inspector is read-only")
         deadline = min(time.monotonic() + _positive(timeout_seconds, "timeout_seconds"), deadline_at) if deadline_at is not None else time.monotonic() + _positive(timeout_seconds, "timeout_seconds")
+        # Never os.open()+os.close() self.path here: on POSIX, closing any fd
+        # to the same inode releases all fcntl SQLite locks held in this process.
         try_rw_for_read = not write and not initialize and not self._readonly
-        if try_rw_for_read and os.path.exists(self.path):
-            try:
-                probe_fd = os.open(self.path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
-            except OSError as exc:
-                if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
-                    try_rw_for_read = False
-            else:
-                os.close(probe_fd)
+        if try_rw_for_read and os.path.exists(self.path) and not os.access(self.path, os.W_OK):
+            try_rw_for_read = False
         mode = "rwc" if initialize else ("rw" if (write or try_rw_for_read) else "ro")
         use_intent = self._intent_connection
         if (

@@ -362,7 +362,7 @@ The default is allowed with generation `0`, still subject to the configured inco
 `AgentApp` accepts an `ApplicationSpec`, a mapping (either a full schema-1 mapping with `agents` or a role map), a sequence of `AgentSpec` or role-name strings, or `None` (creating a single `"agent"` role with `model=...`). `state_dir` defaults to `./.dispatcher-state` (created with mode `0700`; when newly created inside a git repository or alongside an existing `.gitignore`, `.dispatcher-state/` is appended once if absent).
 
 - `AgentApp.from_file(path, *, model=None, state_dir="./.dispatcher-state", allow_internal_calls=False, preflight=True, ...)` loads a YAML spec via `ApplicationSpec.from_yaml` and resolves relative `prompt`/`soul` paths against the YAML file's parent directory.
-- For single-agent applications, `app.invoke("prompt")` and `app.run_once("prompt", timeout=30)` omit the role name cleanly while preserving `app.invoke("worker")` when the first argument matches the declared role name. `app.run_once(...)` equals `app.invoke(...).wait(timeout=timeout)` and leaves `app.run(run_id)` untouched.
+- For single-agent applications, `app.invoke("prompt")` and `app.run_once("prompt", timeout=120)` (default `timeout=120.0`) omit the role name cleanly while preserving `app.invoke("worker")` when the first argument matches the declared role name. `app.run_once(...)` equals `app.invoke(...).wait(timeout=timeout)` and leaves `app.run(run_id)` untouched.
 
 ### Side-effect-free preflight diagnostics
 

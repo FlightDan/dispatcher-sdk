@@ -12,3 +12,4 @@ htmlcov/
 *.db-*
 *.log
 script-logs/
+.dispatcher-state/

@@ -1995,12 +1995,14 @@ class AgentApp:
         name: Any = None,
         input: Any = None,
         *,
-        timeout: float = 30,
+        timeout: float = 120.0,
         request_id: str | None = None,
         session_key: str | None = None,
         resume_from: str | None = None,
     ) -> Any:
         """Invoke an agent once and synchronously wait for its output."""
+        if type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
+            raise ValueError("timeout must be finite and positive")
         return self.invoke(
             name,
             input,
