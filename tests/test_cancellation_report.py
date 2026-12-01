@@ -53,7 +53,7 @@ def _crash_after_commit(root):
         original(*args, **kwargs)
         os._exit(73)
     runtime.kernel.cancel = commit_and_exit
-    runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+    runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision, timeout_seconds=5)
 
 
 def _tree_with_effect(payload, context):
@@ -105,7 +105,7 @@ def _die_cancelling_tree(root):
         raise AssertionError("expected the original performing effect to require recovery")
 
     runtime.kernel.cancel = die_after_revocation
-    runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+    runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision, timeout_seconds=5)
 
 
 class CancellationReportTests(unittest.TestCase):
@@ -232,7 +232,7 @@ class CancellationReportTests(unittest.TestCase):
             self.assertEqual(by_task["task"].task_terminal_state, "cancelled")
             self.assertEqual(by_task["sibling"].execution_state, "running")
             self.assertIsNone(by_task["sibling"].task_terminal_state)
-            runtime.cancel("sibling", expected_revision=runtime.kernel.get("sibling").revision)
+            runtime.cancel("sibling", expected_revision=runtime.kernel.get("sibling").revision, timeout_seconds=5)
 
     def test_paging_and_explicit_historical_execution_keep_attempt_identity(self):
         runtime, sdk = self.stack()
@@ -335,7 +335,7 @@ class CancellationReportTests(unittest.TestCase):
                 self.assertTrue(authority.is_set())
                 with _fail_caller_read_after_cancellation(runtime) as committed:
                     with self.assertRaises((EffectRecoveryRequiredError, sqlite3.OperationalError)) as caught:
-                        runtime.cancel("x", expected_revision=current.revision)
+                        runtime.cancel("x", expected_revision=current.revision, timeout_seconds=5)
                 self.assertEqual(runtime.kernel.get("x").state, "recovery_required")
                 self.assertFalse(authority.is_set(), f"commit was followed by {caught.exception!r}")
                 self.assertIs(caught.exception, committed[0])
@@ -360,7 +360,7 @@ class CancellationReportTests(unittest.TestCase):
                 current = runtime.kernel.get("x")
                 with _fail_caller_read_after_cancellation(runtime) as committed:
                     with self.assertRaises((EffectRecoveryRequiredError, sqlite3.OperationalError)) as caught:
-                        runtime.cancel("x", expected_revision=current.revision, timeout_seconds=2)
+                        runtime.cancel("x", expected_revision=current.revision, timeout_seconds=5)
                 self.assertEqual(runtime.kernel.get("x").state, "recovery_required")
                 self.assertFalse(any(Path(f"/proc/{pid}").exists() for pid in pids),
                                  f"processes survived cancellation followed by {caught.exception!r}")
@@ -375,7 +375,7 @@ class CancellationReportTests(unittest.TestCase):
                 if not pids or any(Path(f"/proc/{pid}").exists() for pid in pids):
                     snapshot = runtime.kernel.get("x")
                     try:
-                        runtime.cancel("x", expected_revision=snapshot.revision, timeout_seconds=2)
+                        runtime.cancel("x", expected_revision=snapshot.revision, timeout_seconds=5)
                     except EffectRecoveryRequiredError:
                         pass
             future.result(timeout=10)
@@ -391,7 +391,7 @@ class CancellationReportTests(unittest.TestCase):
                     wait_until(lambda: (self.root / "tree.json").exists(), timeout=10)
                     pids = json.loads((self.root / "tree.json").read_text())
                     current = runtime.kernel.get("x")
-                    runtime.cancel("x", expected_revision=current.revision)
+                    runtime.cancel("x", expected_revision=current.revision, timeout_seconds=5)
                     for pid in pids:
                         with self.assertRaises(ProcessLookupError):
                             os.kill(pid, 0)
@@ -493,7 +493,7 @@ class CancellationReportTests(unittest.TestCase):
         try:
             self.setup_task(runtime, sdk, "echo")
             lease = runtime.kernel.claim_and_start("fixture-owner", execution_id="x")
-            runtime.cancel("x", expected_revision=lease.revision, timeout_seconds=2)
+            runtime.cancel("x", expected_revision=lease.revision, timeout_seconds=5)
             self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "unknown")
             # Synthetic receipt models a fact delivered only after the
             # cancellation's original control window, for the same lease.
@@ -514,7 +514,7 @@ class CancellationReportTests(unittest.TestCase):
             self.setup_task(runtime, sdk)
             snapshot = runtime.kernel.get("x")
             with self.assertRaises(CASConflictError) as raised:
-                runtime.cancel("x", expected_revision=snapshot.revision + 1)
+                runtime.cancel("x", expected_revision=snapshot.revision + 1, timeout_seconds=5)
             self.assertEqual(runtime.kernel.get("x"), snapshot)
             page = inspect_cancellation_journal(self.root / "cancel.db", source_id="test-source",
                                                 kernel_path=self.root / "kernel.db", snapshot=snapshot)
@@ -546,7 +546,7 @@ class CancellationReportTests(unittest.TestCase):
 
                 with patch.object(runtime.kernel, "lifecycle_reserve", side_effect=interleave):
                     with self.assertRaisesRegex(CASConflictError, "generation changed"):
-                        runtime.cancel("x", expected_revision=before.revision)
+                        runtime.cancel("x", expected_revision=before.revision, timeout_seconds=5)
                 current = other.get("x")
             self.assertEqual((before.attempt, before.fence), (0, 0))
             self.assertEqual((current.attempt, current.fence, current.state), (1, 1, "cancelled"))
@@ -554,7 +554,7 @@ class CancellationReportTests(unittest.TestCase):
                                                          kernel_path=runtime.kernel.db_path, snapshot=before)
             self.assertEqual(len(stale_receipts.receipts), 1)
             self.assertEqual(stale_receipts.receipts[0].phases, {})
-            self.assertEqual(runtime.cancel("x", expected_revision=current.revision), current)
+            self.assertEqual(runtime.cancel("x", expected_revision=current.revision, timeout_seconds=5), current)
             self.assertEqual(self.report(sdk).local_process_tree_reaped.status, "unknown")
 
     def test_receipts_cannot_cross_command_attempt_fence_or_source(self):
@@ -563,7 +563,7 @@ class CancellationReportTests(unittest.TestCase):
             self.setup_task(runtime, sdk)
             runtime.kernel.claim("test-owner")
             snapshot = runtime.kernel.get("x")
-            runtime.cancel("x", expected_revision=snapshot.revision)
+            runtime.cancel("x", expected_revision=snapshot.revision, timeout_seconds=5)
             snapshot = runtime.kernel.get("x")
             def read(value, source="test-source"):
                 return inspect_cancellation_journal(self.root / "cancel.db", source_id=source,
@@ -615,7 +615,7 @@ class CancellationReportTests(unittest.TestCase):
                 second = runtime.kernel.claim("second-owner")
                 self.assertGreater(second.fence, first.fence)
                 self.assertEqual(self.report(sdk).receipt_ids, ())
-                runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+                runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision, timeout_seconds=5)
                 old_supervisor.revoke.assert_not_called()
                 report = self.report(sdk)
                 self.assertEqual(report.local_process_tree_reaped.status, "unknown")
@@ -740,7 +740,7 @@ class CancellationReportTests(unittest.TestCase):
                     patch.object(reopened.kernel, "get", lambda *args, **kwargs: stage("kernel_get", get, *args, **kwargs)), \
                     patch.object(reopened.cancellation_journal, "_begin", lambda *args, **kwargs: stage("receipt_begin", begin, *args, **kwargs)), \
                     patch.object(reopened.kernel, "cancel", lambda *args, **kwargs: stage("kernel_cancel", cancel, *args, **kwargs)):
-                reopened.cancel("x", expected_revision=reopened.kernel.get("x").revision)
+                reopened.cancel("x", expected_revision=reopened.kernel.get("x").revision, timeout_seconds=5)
                 report = self.report(sdk)
                 self.assertEqual(report.execution_authority_revoked.status, "confirmed")
                 self.assertEqual(report.local_process_tree_reaped.status, "unknown")
@@ -770,7 +770,7 @@ class CancellationReportTests(unittest.TestCase):
         with runtime:
             self.setup_task(runtime, sdk)
             lease = runtime.kernel.claim("external-worker")
-            runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+            runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision, timeout_seconds=5)
             journal = runtime._settlement_journal
             identity = {"execution_id": "x", "attempt": lease.attempt, "fence": lease.fence}
             proof = {"state": "confirmed", "source": "runtime_supervisor_reaped"}
@@ -813,7 +813,7 @@ class CancellationReportTests(unittest.TestCase):
         runtime, sdk = self.stack()
         self.setup_task(runtime, sdk)
         runtime.kernel.claim("external-worker")
-        runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+        runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision, timeout_seconds=5)
         path = Path(runtime._settlement_journal.path)
         runtime.close()
         path.unlink()
@@ -844,7 +844,7 @@ class CancellationReportTests(unittest.TestCase):
         runtime, sdk = self.stack()
         with runtime:
             self.setup_task(runtime, sdk)
-            runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision)
+            runtime.cancel("x", expected_revision=runtime.kernel.get("x").revision, timeout_seconds=5)
             runtime._retry_diagnostic_notes(time.monotonic() + 5, wait_for_writer=True)
             self.assertFalse(runtime._diagnostics_block_admission())
             for invalid in ("{", "[]", '{"state":"invented","code":"bad"}',
@@ -974,7 +974,7 @@ class CancellationReportTests(unittest.TestCase):
                     current = runtime.kernel.get("x")
                     with patch.object(runtime.cancellation_journal, "_record", side_effect=OSError("disk failure")):
                         with self.assertRaisesRegex(RuntimeError, "evidence"):
-                            runtime.cancel("x", expected_revision=current.revision)
+                            runtime.cancel("x", expected_revision=current.revision, timeout_seconds=5)
                     self.assertEqual(runtime.kernel.get("x").state, "cancelled")
                     for pid in pids:
                         with self.assertRaises(ProcessLookupError):

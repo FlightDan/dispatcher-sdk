@@ -81,7 +81,11 @@ class HandlerEntryContentionTests(unittest.TestCase):
                         if exhaust:
                             cutoff = min(item['deadline_at'] - item['reserve_seconds']
                                          for item in calls[0]['budget']['constraints'])
-                            time.sleep(max(0, cutoff - time.time()) + .03)
+                            time.sleep(max(0, cutoff - time.time()) + .005)
+                            if writer is not None:
+                                writer.rollback()
+                                writer.close()
+                                writer = None
                 finally:
                     release.set()
                     if control_lock is not None:

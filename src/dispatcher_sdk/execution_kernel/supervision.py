@@ -20,7 +20,7 @@ from ._sqlite_base import encode_json
 from .budget import BudgetClockUnknownError, BudgetEnvelope, ClockCheckpoint, DeadlineConstraint, sample_clock
 from .contracts import ExecutionCommandV2, ExecutionLease
 from .budget_capture import _EntryPublicationSamplingBlocked
-from .errors import _BudgetSamplingAdmissionTimeout, _ControlAdmissionTimeout, CASConflictError, ExecutionNotFoundError, StaleFenceError, StorageIsolationError
+from .errors import _BudgetSamplingAdmissionTimeout, _ControlAdmissionTimeout, _TransactionAdmissionDeadlineExceeded, CASConflictError, ExecutionNotFoundError, StaleFenceError, StorageIsolationError
 
 
 def _encode_budget_receipt(envelope: BudgetEnvelope, deadline: float) -> str:
@@ -277,9 +277,21 @@ class SupervisionMixin:
             return value
         captured_json = (_encode_budget_receipt(envelope, deadline)
                          if _capture_lease is None else None)
+        @contextmanager
+        def finish_transaction():
+            entered = False
+            try:
+                with self._transaction(timeout_seconds=remaining(), strict_deadline=deadline,
+                                       _observe_clock=False) as handle:
+                    entered = True
+                    yield handle
+            except _TransactionAdmissionDeadlineExceeded as exc:
+                if not entered and exc.__cause__ is None:
+                    raise TimeoutError('budget receipt exhausted its original window') from None
+                raise
+
         with self._control_lock(remaining()), self._entry_publication_rollback_guard():
-            with self._transaction(timeout_seconds=remaining(), strict_deadline=deadline,
-                                   _observe_clock=False) as (connection, _):
+            with finish_transaction() as (connection, _):
                 if _capture_lease is not None:
                     # This mode is a new observation, never a replay. Its
                     # already committed marker survives an interrupted sample
@@ -514,9 +526,20 @@ class SupervisionMixin:
                     # later clock floor. Register before sampling so a sibling
                     # return cannot pass that observation before its floor is
                     # published (or the unresolved marker remains visible).
-                    token = self._begin_budget_sample(execution_id, timeout_seconds=remaining,
-                                                      _owner=_owner, _lease=_lease,
-                                                      _begin_failure=begin_failure)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _BudgetSamplingAdmissionTimeout("Kernel control admission budget elapsed")
+                    try:
+                        token = self._begin_budget_sample(execution_id, timeout_seconds=remaining,
+                                                          _owner=_owner, _lease=_lease,
+                                                          _begin_failure=begin_failure)
+                    except _TransactionAdmissionDeadlineExceeded as exc:
+                        if (type(exc) is _TransactionAdmissionDeadlineExceeded
+                                and exc.__cause__ is None
+                                and not hasattr(exc, 'budget_sample_token')
+                                and _owner._pending is None):
+                            raise _BudgetSamplingAdmissionTimeout("Kernel control admission budget elapsed") from None
+                        raise
                     clock = self._connection.execute(
                         "SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
                     if clock is None:

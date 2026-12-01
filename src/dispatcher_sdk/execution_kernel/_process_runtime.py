@@ -1629,6 +1629,7 @@ def _worker_entry(
             startup_deadline = (service_spec or {}).get("_entry_startup_deadline")
             if startup_deadline is not None and startup_deadline - time.monotonic() > .1:
                 completion_work_deadline = startup_deadline - .1
+        outcome = json.loads(_serialize_handler_outcome(outcome, effects))
         _capture_completion_time(outcome, context, serialized=True,
                                  work_deadline=completion_work_deadline)
         outcome_json = _serialize_handler_outcome(outcome, effects)

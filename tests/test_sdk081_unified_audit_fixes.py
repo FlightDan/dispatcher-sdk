@@ -57,6 +57,7 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
                 Path(str(kernel_path) + ".settlements.sqlite3"),
                 source_id="source-1",
                 kernel_path=kernel_path,
+                timeout_seconds=2.0,
             )
             base_env = BudgetEnvelope((), sample_clock()).derive(
                 source="tool", origin_id="orig", timeout_seconds=30.0

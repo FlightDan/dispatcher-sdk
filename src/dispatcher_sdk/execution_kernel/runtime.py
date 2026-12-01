@@ -118,6 +118,14 @@ def _close_conn_quietly(conn: Any) -> None:
         pass
 
 
+def _monotonic_deadline(duration: float, *, now: float | None = None) -> float:
+    base = time.monotonic() if now is None else now
+    deadline = base + duration
+    if deadline - base > duration:
+        deadline = math.nextafter(deadline, -math.inf)
+    return deadline
+
+
 class _ProcessRegistration(threading.Event):
     """Completion alone is not a cleanup proof when invocation raises."""
 
@@ -656,7 +664,7 @@ class InProcessRuntime:
             if hasattr(self, "_settlement_inflight_lock"):
                 self._persist_parent_budget_handoffs(time.monotonic() + budget(3.0 if os.name == "nt" else 1.0))
             if hasattr(self, "_diagnostic_pending_lock"):
-                self._drain_diagnostic_notes(time.monotonic() + budget(1.0))
+                self._drain_diagnostic_notes(time.monotonic() + budget(3.0 if os.name == "nt" else 1.0))
             observation_pending = self._drain_observation_workers(time.monotonic() + budget(1.0))
             with self._thread_lock:
                 thread_owners_pending = self._thread_storage_cleanup_pending()
@@ -793,7 +801,7 @@ class InProcessRuntime:
         if isinstance(self._close_error, _ProcessCleanupPendingError):
             self._close_error = None
         if hasattr(self, "_diagnostic_pending_lock") and not self._kernel_storage_closed:
-            self._drain_diagnostic_notes(time.monotonic() + 1)
+            self._drain_diagnostic_notes(time.monotonic() + (3.0 if os.name == "nt" else 1.0))
             if self._diagnostic_close_pending():
                 if (self._close_error is None
                         or (isinstance(self._close_error, _ObservationCleanupPendingError)
@@ -2158,6 +2166,9 @@ class InProcessRuntime:
                 raise TimeoutError('lifecycle diagnostic admission deadline elapsed')
             return value
 
+        def op_timeout():
+            return min(1.0, remaining())
+
         retry_lock = getattr(self, "_diagnostic_retry_lock", None)
         if retry_lock is None:
             acquired = True
@@ -2204,7 +2215,7 @@ class InProcessRuntime:
                         batch_items.append((token, note_id, phase, evidence, generation))
                 if len(batch_items) > 1:
                     try:
-                        appended = self.kernel.lifecycle_append_batch(batch_items, timeout_seconds=remaining())
+                        appended = self.kernel.lifecycle_append_batch(batch_items, timeout_seconds=op_timeout())
                     except Exception:
                         appended = None
                     if appended is not None:
@@ -2238,12 +2249,12 @@ class InProcessRuntime:
                         continue
                     if standalone:
                         if self.kernel.lifecycle_reserve(*generation, token, slots=1,
-                                timeout_seconds=remaining()) is None:
+                                timeout_seconds=op_timeout()) is None:
                             raise RuntimeError('lifecycle outbox capacity exhausted')
                     operation = 'append'
                     _, delivered = self.kernel.lifecycle_append(token, note_id, phase, evidence,
                         identity=generation, include_status=True,
-                        timeout_seconds=remaining())
+                        timeout_seconds=op_timeout())
                     with self._diagnostic_pending_lock:
                         self._lifecycle_enqueued.add(note_id)
                     if standalone:
@@ -2270,7 +2281,7 @@ class InProcessRuntime:
                     event = peek(execution_id=priority_execution_id,
                         exclude_execution_ids=tuple(failed_receivers),
                         after_sequence=0 if priority_execution_id is not None else self._lifecycle_scan_cursor,
-                        timeout_seconds=remaining())
+                        timeout_seconds=op_timeout())
                     self._lifecycle_delivery_error = None
                     if event is None:
                         if priority_execution_id is None and self._lifecycle_scan_cursor and not wrapped:
@@ -2296,7 +2307,7 @@ class InProcessRuntime:
                     identity = {key: event[key] for key in ('execution_id', 'attempt', 'fence')}
                     operation = 'journal note'
                     receiver_store_id = event.get('receiver_store_id') or self.kernel.kernel_store_identity(
-                        timeout_seconds=remaining())
+                        timeout_seconds=op_timeout())
                     if event['phase'] == _COMMITTED_SETTLEMENT_PHASE:
                         operation = 'settlement receipt'
                         self._deliver_committed_settlement(event, remaining)
@@ -2335,7 +2346,7 @@ class InProcessRuntime:
                                            for eid, tok in self._lifecycle_note_tokens.items())
                             )
                     if use_batch:
-                        ack_kw: dict[str, Any] = {'timeout_seconds': remaining()}
+                        ack_kw: dict[str, Any] = {'timeout_seconds': op_timeout()}
                         if batch_finish_tokens:
                             ack_kw['finish_tokens'] = batch_finish_tokens
                         acknowledged = self.kernel.lifecycle_ack_batch(
@@ -2344,7 +2355,7 @@ class InProcessRuntime:
                     else:
                         acknowledged = self.kernel.lifecycle_ack(
                             event['sequence'], event['event_id'],
-                            timeout_seconds=remaining())
+                            timeout_seconds=op_timeout())
                     if not acknowledged:
                         break
                     with self._diagnostic_pending_lock:
@@ -2388,7 +2399,7 @@ class InProcessRuntime:
                         generation = self._lifecycle_token_generations.get(token) if token is not None else None
                     if self.kernel.lifecycle_event_delivered(note_id,
                             identity=generation,
-                            timeout_seconds=remaining()):
+                            timeout_seconds=op_timeout()):
                         with self._diagnostic_pending_lock:
                             self._diagnostic_pending.pop(note_id, None)
                             self._lifecycle_note_tokens.pop(note_id, None)
@@ -2406,7 +2417,7 @@ class InProcessRuntime:
                     with self._diagnostic_pending_lock:
                         generation = self._lifecycle_token_generations.get(token)
                     self.kernel.lifecycle_finish(token, identity=generation,
-                        timeout_seconds=remaining())
+                        timeout_seconds=op_timeout())
                     with self._diagnostic_pending_lock:
                         self._lifecycle_finished.discard(token)
                         self._lifecycle_active_tokens.discard(token)
@@ -4640,7 +4651,7 @@ class InProcessRuntime:
                     self._pending_parent_budget_owners[generation] = (parent_budget_owner, lease, checkpoint['token'])
         if (native_preentry_refusal and native_cleanup_confirmed and not entry_ack
                 and 'supervisor_cleanup' not in (outcome.get('budget_capture_error') or {})):
-            decision_deadline = time.monotonic() + .1
+            decision_deadline = _monotonic_deadline(.1)
             def decision_remaining():
                 remaining = decision_deadline - time.monotonic()
                 if remaining <= 0:
@@ -4843,7 +4854,7 @@ class InProcessRuntime:
         if (admission.clock_status != 'trusted' or admission.observed_at is None
                 or admission.remaining_work_seconds is None or admission.remaining_work_seconds > 0):
             return outcome
-        decision_deadline = time.monotonic() + .1
+        decision_deadline = _monotonic_deadline(.1)
         try:
             with self._bounded_lifecycle(.1), self._delivery_decision_guard():
                 def check_authority():
@@ -5056,7 +5067,7 @@ class InProcessRuntime:
                 # One control window belongs to this live monitor, including
                 # lock admission and the eventual timeout CAS. Re-entering to
                 # consume an exact publication cannot renew that window.
-                timeout_control_deadline = time.monotonic() + .1
+                timeout_control_deadline = _monotonic_deadline(.1)
             if not completion_gate.acquire(blocking=False):
                 if (not proven_legacy_expiry or not completion_gate.acquire(
                         timeout=max(0., timeout_control_deadline - time.monotonic()))):
@@ -5071,7 +5082,7 @@ class InProcessRuntime:
                 if self._stop_event.is_set():
                     return 'stopped', None
                 if bounded_lifecycle_admission:
-                    remaining = timeout_control_deadline - time.monotonic()
+                    remaining = min(.1, timeout_control_deadline - time.monotonic())
                     lifecycle_acquired = remaining > 0 and self._lifecycle_lock.acquire(timeout=remaining)
                 else:
                     lifecycle_acquired = self._lifecycle_lock.acquire(blocking=False)
@@ -5098,7 +5109,7 @@ class InProcessRuntime:
                         # this decision after excluding published completion.
                         control_deadline = timeout_control_deadline
                         if control_deadline is None:
-                            control_deadline = time.monotonic() + .1
+                            control_deadline = _monotonic_deadline(.1)
                         candidate = None
                         try:
                             with self._delivery_decision_guard(
@@ -5245,7 +5256,7 @@ class InProcessRuntime:
         def monitor_published_outcome(outcome):
             if entered.get('startup_refusal') is outcome:
                 try:
-                    deadline = min(preentry_decision_deadline, time.monotonic() + _CLEANUP_GRACE_SECONDS)
+                    deadline = min(preentry_decision_deadline, _monotonic_deadline(_CLEANUP_GRACE_SECONDS))
 
                     def remaining():
                         left = deadline - time.monotonic()
@@ -5729,7 +5740,7 @@ class InProcessRuntime:
                                     self.kernel._require_effect_recovery(
                                         lease, result.get('effect_id'), timeout_seconds=.1,
                                         authority_check=check_recovery_authority,
-                                        strict_deadline=min(time.monotonic() + .1,
+                                        strict_deadline=min(_monotonic_deadline(.1),
                                             context.budget_envelope.deadline_monotonic(
                                                 sample=context._sample()) or time.monotonic()),
                                         exact_effect_generation=True)
@@ -6020,14 +6031,40 @@ class InProcessRuntime:
                 try:
                     _confirm_handler_entry(context)
                 except Exception as exc:
-                    active.clear()
-                    cancelled = future.cancel()
                     typed = isinstance(exc, HandlerExecutionError)
                     code = exc.code if typed else "entry_confirmation_unknown"
                     details = exc.details if typed else _control_error_details(exc)
                     expired = code == "execution_deadline_exhausted"
                     if expired and details.get("limiting_source") == "execution":
                         code = "handler_timeout"
+                    if (expired and delivery_managed
+                            and entered.get('preentry_refusal') is None
+                            and not completion.done()):
+                        wait_until = min(preentry_decision_deadline, time.monotonic() + .15)
+                        while (entered.get('preentry_refusal') is None
+                               and not completion.done()
+                               and not self._stop_event.is_set()
+                               and not self._stop_requested.is_set()):
+                            rem = wait_until - time.monotonic()
+                            if rem <= 0:
+                                break
+                            try:
+                                completion.result(timeout=min(.005, rem))
+                                break
+                            except BaseException:
+                                pass
+                    if (expired and delivery_managed
+                            and entered.get('preentry_refusal') is not None
+                            and not completion.done()):
+                        wait_pub = min(preentry_decision_deadline, time.monotonic() + .05)
+                        rem = wait_pub - time.monotonic()
+                        if rem > 0:
+                            try:
+                                completion.result(timeout=rem)
+                            except BaseException:
+                                pass
+                    active.clear()
+                    cancelled = future.cancel()
                     if expired:
                         entered['preentry_confirmation_details'] = details
                         state, published = revoke_for_monitor(park_timeout=True)

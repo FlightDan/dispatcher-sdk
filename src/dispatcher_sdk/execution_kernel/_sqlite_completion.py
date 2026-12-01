@@ -854,8 +854,15 @@ class ExecutionCompletionMixin:
                         or _runtime_owner_revoked(owner)):
                     raise StorageIsolationError('completion capture owner unavailable')
 
+        effective_work_deadline = _work_deadline
+        if effective_work_deadline is None:
+            envelope = context._budget_envelope
+            projected = envelope.deadline_monotonic(
+                sample=sample_clock(wall_time=envelope.checkpoint.wall_at))
+            if projected is not None and projected > time.monotonic() + .1:
+                effective_work_deadline = projected
         observation = _capture_serialized_completion_observation(context,
-            _boundary_owner=owner, _work_deadline=_work_deadline,
+            _boundary_owner=owner, _work_deadline=effective_work_deadline,
             _check_authority=check_authority)
         if (observation.lease != lease or observation.sample is None or observation.envelope is None):
             raise StorageIsolationError('completion return observation unavailable')
