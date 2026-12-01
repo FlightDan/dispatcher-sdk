@@ -17,7 +17,16 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+_STDLIB_URLOPEN = urlopen
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
+
+
+def _open_local_url(req, *, timeout):
+    if urlopen is _STDLIB_URLOPEN:
+        return _LOOPBACK_OPENER.open(req, timeout=timeout)
+    return urlopen(req, timeout=timeout)
 
 from .application import AgentApp, AgentExecutionError, Invocation, _AgentWaitExpired
 from .permissions import PermissionRevokedError
@@ -630,7 +639,7 @@ class AgentClient:
         request = Request('http://127.0.0.1:' + str(descriptor['port']) + '/v1', data=data,
             headers={'Authorization': 'Bearer ' + descriptor['token'], 'Content-Type': 'application/json'})
         try:
-            with urlopen(request, timeout=_timeout(arguments.get('timeout', 10)) + 5) as response:
+            with _open_local_url(request, timeout=_timeout(arguments.get('timeout', 10)) + 5) as response:
                 result = json.load(response)
         except HTTPError as exc:
             try:

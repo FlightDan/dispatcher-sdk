@@ -112,7 +112,12 @@ class SQLiteBase:
         self.durability = validate_durability(durability)
         self._default_control_timeout = (None if control_timeout_seconds is None else
             self._positive_duration(control_timeout_seconds, "control_timeout_seconds"))
-        self.db_path = str(db_path)
+        raw_db_path = db_path if type(db_path) is str else os.fspath(db_path)
+        if not isinstance(raw_db_path, str):
+            raise TypeError("db_path must be a str or os.PathLike[str]")
+        if not raw_db_path:
+            raise ValueError("db_path must be non-empty")
+        self.db_path = raw_db_path
         # Keep the same canonical path for the connection and later local
         # completion proof, even if the public db_path attribute changes.
         self._completion_clock_connection_path = (None if self.db_path == ':memory:'
@@ -128,7 +133,8 @@ class SQLiteBase:
             self._completion_clock_connection_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._readonly_pool_lock = threading.Lock()
-        self._readonly_connections: dict[int, tuple[sqlite3.Connection, threading.Lock]] = {}
+        self._readonly_connections: dict[int, tuple[sqlite3.Connection, threading.RLock]] = {}
+        self._readonly_depths: dict[int, int] = {}
         self._readonly_threads: dict[int, weakref.ref[threading.Thread]] = {}
         self._precommit_sync_boundary = False
         self._budget_sample_owners: dict[str, Any] = {}
@@ -276,11 +282,16 @@ class SQLiteBase:
             raise
         del _FAILED_SQLITE_INITIALIZATIONS[id(self)]
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         if self._connection_closed:
             return
         self._assert_connection_usable()
-        deadline = time.monotonic() + .1
+        caller_deadlines = [d for kernel, d in _CALLER_CONTROL_DEADLINES.get() if kernel is self]
+        if deadline is not None:
+            if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                raise ValueError("close deadline must be finite")
+            caller_deadlines.append(float(deadline))
+        deadline = min(caller_deadlines) if caller_deadlines else time.monotonic() + .1
         drain = getattr(self, "_drain_budget_samples", None)
         if drain is not None:
             drain(deadline)
@@ -333,6 +344,7 @@ class SQLiteBase:
                 with self._readonly_pool_lock:
                     if self._readonly_connections.get(ident) == (conn, reader_lock):
                         self._readonly_connections.pop(ident, None)
+                        self._readonly_depths.pop(ident, None)
                         self._readonly_threads.pop(ident, None)
             finally:
                 reader_lock.release()
@@ -408,9 +420,10 @@ class SQLiteBase:
                             continue
                         if old_lock.acquire(blocking=False):
                             try:
-                                if not old_conn.in_transaction:
+                                if self._readonly_depths.get(old_id, 0) == 0 and not old_conn.in_transaction:
                                     old_conn.close()
                                     self._readonly_connections.pop(old_id, None)
+                                    self._readonly_depths.pop(old_id, None)
                                     self._readonly_threads.pop(old_id, None)
                                     evicted = True
                                     break
@@ -420,9 +433,10 @@ class SQLiteBase:
                         for old_id, (old_conn, old_lock) in list(self._readonly_connections.items()):
                             if old_lock.acquire(blocking=False):
                                 try:
-                                    if not old_conn.in_transaction:
+                                    if self._readonly_depths.get(old_id, 0) == 0 and not old_conn.in_transaction:
                                         old_conn.close()
                                         self._readonly_connections.pop(old_id, None)
+                                        self._readonly_depths.pop(old_id, None)
                                         self._readonly_threads.pop(old_id, None)
                                         break
                                 finally:
@@ -435,8 +449,9 @@ class SQLiteBase:
                 except BaseException:
                     conn.close()
                     raise
-                entry = (conn, threading.Lock())
+                entry = (conn, threading.RLock())
                 self._readonly_connections[ident] = entry
+                self._readonly_depths[ident] = 0
                 self._readonly_threads[ident] = weakref.ref(threading.current_thread())
         conn, reader_lock = entry
         wait_timeout = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
@@ -446,14 +461,19 @@ class SQLiteBase:
         try:
             if self._connection_closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
-            self._assert_connection_usable()
-            expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
-            check_deadline = time.monotonic() + 30.0 if deadline is None else deadline
-            retry_sqlite_admission(lambda: conn.execute("BEGIN"), deadline=check_deadline, expired=expired)
+            depth = self._readonly_depths.get(ident, 0)
+            if depth == 0:
+                self._assert_connection_usable()
+                expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
+                check_deadline = time.monotonic() + 30.0 if deadline is None else deadline
+                retry_sqlite_admission(lambda: conn.execute("BEGIN"), deadline=check_deadline, expired=expired)
+            self._readonly_depths[ident] = depth + 1
             try:
                 yield conn
             finally:
-                if conn.in_transaction:
+                new_depth = self._readonly_depths.get(ident, 1) - 1
+                self._readonly_depths[ident] = new_depth
+                if new_depth == 0 and conn.in_transaction:
                     conn.rollback()
         finally:
             reader_lock.release()

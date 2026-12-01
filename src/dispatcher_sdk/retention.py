@@ -7,6 +7,7 @@ transaction it recomputes the complete plan before deleting anything.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -20,7 +21,7 @@ from .content import (CONTENT_PREFIX, ContentIntegrityError, decode_value,
                       MAX_DEPTH, MAX_LOGICAL_BYTES, _Decoder, _object_digest)
 from .durability import sync_wal_boundary
 from .execution_kernel._sqlite_schema import existing_table_names
-from .maintenance import Lease
+from .maintenance import Lease, storage_participant
 from .orchestrator.store import ORCHESTRATOR_SCHEMA_VERSION
 
 
@@ -395,12 +396,45 @@ def _node_depth(node: Any, child_refs: list[tuple[str, int]]) -> int:
     return h
 
 
+def _extract_event_ast_app_refs(
+    node: Any,
+    validator: _Decoder,
+    refs: list[tuple[str, int]],
+    ref_string_digests: set[str] | None = None,
+) -> None:
+    """Inspect a parsed sdk-content-v1 AST of an event payload for _sdk_application_state_ref."""
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, list) or not cur:
+            continue
+        tag = cur[0]
+        if tag == "dict":
+            for entry in cur[1]:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    continue
+                k, v = entry
+                if k == "_sdk_application_state_ref" and isinstance(v, list) and v:
+                    if v[0] == "string" and isinstance(v[1], str) and v[1].startswith(CONTENT_PREFIX):
+                        sub = validator.parse(v[1][len(CONTENT_PREFIX):], "event application_state ref")
+                        if validator.measure(sub) > MAX_LOGICAL_BYTES:
+                            raise ContentIntegrityError("content exceeds logical byte bound")
+                        _node_depth(sub, refs)
+                    elif v[0] == "ref" and len(v) == 3 and type(v[1]) is str:
+                        if ref_string_digests is not None:
+                            ref_string_digests.add(v[1])
+                stack.append(v)
+        elif tag == "list":
+            stack.extend(cur[1])
+
+
 def _extract_root_refs(
     connection: sqlite3.Connection,
     raw: str,
     validator: _Decoder,
     *,
     is_event_payload: bool = False,
+    ref_string_digests: set[str] | None = None,
 ) -> list[tuple[str, int]]:
     if raw.startswith(CONTENT_PREFIX):
         node = validator.parse(raw[len(CONTENT_PREFIX):], "content root")
@@ -408,16 +442,29 @@ def _extract_root_refs(
             raise ContentIntegrityError("content exceeds logical byte bound")
         refs: list[tuple[str, int]] = []
         _node_depth(node, refs)
+        if is_event_payload and "_sdk_application_state_ref" in raw:
+            _extract_event_ast_app_refs(node, validator, refs, ref_string_digests)
         return refs
-    if is_event_payload and "_sdk_application_state_ref" in raw:
+    if is_event_payload and CONTENT_PREFIX in raw:
         try:
             decoded = json.loads(raw)
         except (TypeError, ValueError):
             decoded = None
-        if isinstance(decoded, dict):
-            app_ref = decoded.get("_sdk_application_state_ref")
-            if isinstance(app_ref, str) and app_ref.startswith(CONTENT_PREFIX):
-                return _extract_root_refs(connection, app_ref, validator, is_event_payload=False)
+        if isinstance(decoded, (dict, list)):
+            refs = []
+            stack: list[Any] = [decoded]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    for k, v in cur.items():
+                        if k == "_sdk_application_state_ref" and isinstance(v, str) and v.startswith(CONTENT_PREFIX):
+                            refs.extend(_extract_root_refs(connection, v, validator, is_event_payload=False))
+                        elif isinstance(v, (dict, list)):
+                            stack.append(v)
+                elif isinstance(cur, list):
+                    stack.extend(x for x in cur if isinstance(x, (dict, list)))
+            if refs:
+                return refs
     # Fallback validate legacy inline records do not hide refs
     if CONTENT_PREFIX in raw:
         decode_value(connection, raw)
@@ -701,6 +748,9 @@ def _build_plan(
     meta: dict[str, tuple[int, int]] = {}
     edges: dict[str, tuple[tuple[str, int], ...]] = {}
     local_heights: dict[str, int] = {}
+    app_state_ref_digests: set[str] = set()
+    app_ref_object_digests: set[str] = set()
+    prefix_string_digests: set[str] = set()
     validator = _Decoder(connection, MAX_LOGICAL_BYTES, MAX_DEPTH)
     try:
         for row in connection.execute(
@@ -728,6 +778,16 @@ def _build_plan(
             meta[digest_val] = (encoded_bytes, logical_bytes)
             edges[digest_val] = tuple(child_refs)
             local_heights[digest_val] = h
+            if isinstance(node, list) and node:
+                if (
+                    node[0] == "string"
+                    and len(node) == 2
+                    and isinstance(node[1], str)
+                    and node[1].startswith(CONTENT_PREFIX)
+                ):
+                    prefix_string_digests.add(digest_val)
+                elif "_sdk_application_state_ref" in encoded:
+                    app_ref_object_digests.add(digest_val)
 
         # Validate full DAG invariants cleanly without caching encoded strings in memory
         heights: dict[str, tuple[int, int]] = {}
@@ -762,6 +822,7 @@ def _build_plan(
                     heights[cid] = (max_logical_h, ref_h)
 
         root_refs: list[tuple[str, int]] = []
+        event_root_refs: list[tuple[str, int]] = []
         for row in connection.execute(
             "SELECT value FROM sdk_run_items WHERE instr(value, ?) > 0", (CONTENT_PREFIX,)
         ):
@@ -779,7 +840,15 @@ def _build_plan(
         ):
             if int(row[0]) in candidate_event_sequences:
                 continue
-            root_refs.extend(_extract_root_refs(connection, str(row[1]), validator, is_event_payload=True))
+            evt_refs = _extract_root_refs(
+                connection,
+                str(row[1]),
+                validator,
+                is_event_payload=True,
+                ref_string_digests=app_state_ref_digests,
+            )
+            root_refs.extend(evt_refs)
+            event_root_refs.extend(evt_refs)
         for row in connection.execute(
             "SELECT decision,manifest,application_state FROM sdk_recoveries"
         ):
@@ -795,6 +864,71 @@ def _build_plan(
             if ref_digest not in reachable:
                 reachable.add(ref_digest)
                 dfs.append(ref_digest)
+
+        event_reachable: set[str] = set()
+        event_dfs: list[str] = []
+        resolved_app_state_refs: set[str] = set()
+        for ref_digest, _ in event_root_refs:
+            if ref_digest not in event_reachable:
+                event_reachable.add(ref_digest)
+                event_dfs.append(ref_digest)
+
+        while event_dfs:
+            cur = event_dfs.pop()
+            if cur in app_ref_object_digests:
+                enc_row = connection.execute(
+                    "SELECT encoded FROM sdk_content_objects WHERE digest=?", (cur,)
+                ).fetchone()
+                if enc_row is not None:
+                    obj_node = validator.parse(str(enc_row[0]), f"content object {cur}")
+                    extra_refs: list[tuple[str, int]] = []
+                    new_ref_digests: set[str] = set()
+                    _extract_event_ast_app_refs(obj_node, validator, extra_refs, new_ref_digests)
+                    for target_digest in new_ref_digests:
+                        app_state_ref_digests.add(target_digest)
+                        if (
+                            target_digest in event_reachable
+                            and target_digest in prefix_string_digests
+                            and target_digest not in resolved_app_state_refs
+                        ):
+                            event_dfs.append(target_digest)
+                    for sub_id, sub_len in extra_refs:
+                        if sub_id not in meta or meta[sub_id][1] != sub_len:
+                            raise ContentIntegrityError("content reference is missing or has an invalid length")
+                        if sub_id not in reachable:
+                            reachable.add(sub_id)
+                            dfs.append(sub_id)
+            if (
+                cur in app_state_ref_digests
+                and cur in prefix_string_digests
+                and cur not in resolved_app_state_refs
+            ):
+                resolved_app_state_refs.add(cur)
+                enc_row = connection.execute(
+                    "SELECT encoded FROM sdk_content_objects WHERE digest=?", (cur,)
+                ).fetchone()
+                if enc_row is not None:
+                    str_node = validator.parse(str(enc_row[0]), f"content object {cur}")
+                    if (
+                        isinstance(str_node, list)
+                        and len(str_node) == 2
+                        and str_node[0] == "string"
+                        and isinstance(str_node[1], str)
+                    ):
+                        for sub_id, sub_len in _extract_root_refs(connection, str_node[1], validator):
+                            if sub_id not in meta or meta[sub_id][1] != sub_len:
+                                raise ContentIntegrityError("content reference is missing or has an invalid length")
+                            if sub_id not in reachable:
+                                reachable.add(sub_id)
+                                dfs.append(sub_id)
+            for child_id, _ in edges[cur]:
+                if child_id not in reachable:
+                    reachable.add(child_id)
+                    dfs.append(child_id)
+                if child_id not in event_reachable:
+                    event_reachable.add(child_id)
+                    event_dfs.append(child_id)
+
         while dfs:
             cur = dfs.pop()
             for child_id, _ in edges[cur]:
@@ -1293,12 +1427,15 @@ def prune_internal_transport_ledgers_with_status(
                                     is not None
                                 ):
                                     all_clean = False
-                            except Exception:
+                            except BaseException as exc:
                                 all_clean = False
                                 if conn.in_transaction:
                                     conn.rollback()
+                                if not isinstance(exc, Exception):
+                                    raise
             finally:
                 lock.release()
+    share_inbox = False
     if orchestrator is not None and getattr(orchestrator, "_pool", None) is not None:
         pool = orchestrator._pool
         try:
@@ -1424,13 +1561,15 @@ def prune_internal_transport_ledgers_with_status(
                         ):
                             all_clean = False
                         conn.commit()
-                    except Exception:
+                    except BaseException as exc:
                         all_clean = False
                         if conn.in_transaction:
                             conn.rollback()
+                        if not isinstance(exc, Exception):
+                            raise
         except Exception:
             all_clean = False
-    elif inbox is not None:
+    if inbox is not None and not share_inbox:
         try:
             with inbox._transaction() as (conn, _clock):
                 cur_i = conn.execute(
@@ -1467,6 +1606,20 @@ def _maybe_compact(conn: sqlite3.Connection, db_path: Path, *, vacuum_pages: int
     return {"incremental_vacuum": reclaimed, "wal_checkpoint": wal_checkpointed}
 
 
+def _command_execution_id(raw_cmd: Any) -> str | None:
+    if not isinstance(raw_cmd, str) or not raw_cmd:
+        return None
+    try:
+        parsed = json.loads(raw_cmd)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, dict):
+        eid = parsed.get("execution_id")
+        if isinstance(eid, str) and eid:
+            return eid
+    return None
+
+
 def prune_storage_lifecycle(
     kernel_path: str | os.PathLike[str],
     *,
@@ -1476,16 +1629,27 @@ def prune_storage_lifecycle(
     settlement_path: str | os.PathLike[str] | None = None,
     orchestrator_path: str | os.PathLike[str] | None = None,
     orchestrator_lease: Lease | None = None,
+    inbox_path: str | os.PathLike[str] | None = None,
+    inbox_lease: Lease | None = None,
     agent_control_path: str | os.PathLike[str] | None = None,
+    agent_control_lease: Lease | None = None,
     retention_policy: RetentionPolicy | None = None,
     keep_recent_executions: int = 32,
     vacuum_pages: int = 256,
     checkpoint_wal: bool = True,
     prune_terminal_executions: bool = True,
 ) -> dict[str, Any]:
-    """Tier 2 multi-store lifecycle pruning across Kernel, Observations, Settlements, Orchestrator & AgentControl."""
+    """Tier 2 multi-store lifecycle pruning across Kernel, Observations, Settlements, Orchestrator, Inbox & AgentControl."""
     if not isinstance(lease, Lease):
         raise TypeError("lease must be a maintenance Lease")
+    if observation_lease is not None and not isinstance(observation_lease, Lease):
+        raise TypeError("observation_lease must be a maintenance Lease")
+    if orchestrator_lease is not None and not isinstance(orchestrator_lease, Lease):
+        raise TypeError("orchestrator_lease must be a maintenance Lease")
+    if inbox_lease is not None and not isinstance(inbox_lease, Lease):
+        raise TypeError("inbox_lease must be a maintenance Lease")
+    if agent_control_lease is not None and not isinstance(agent_control_lease, Lease):
+        raise TypeError("agent_control_lease must be a maintenance Lease")
     if type(keep_recent_executions) is not int or keep_recent_executions < 0:
         raise ValueError("keep_recent_executions must be a nonnegative integer")
     if type(vacuum_pages) is not int or vacuum_pages < 0:
@@ -1509,144 +1673,264 @@ def prune_storage_lifecycle(
         "compaction": {},
     }
     settled_ids: list[str] = []
-    connection = sqlite3.connect(k_db, timeout=30)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("BEGIN IMMEDIATE")
-        lease.check(k_db)
-        tables = existing_table_names(connection)
-        has_sdk_executions = "sdk_executions" in tables
-        settled_outbox_clause = (
-            "AND ((NOT EXISTS (SELECT 1 FROM kernel_result_outbox o WHERE o.execution_id=e.execution_id AND o.state!='delivered')) "
-            "OR (EXISTS (SELECT 1 FROM sdk_executions s WHERE s.execution_id=e.execution_id AND s.active=0) "
-            "AND NOT EXISTS (SELECT 1 FROM kernel_result_outbox o WHERE o.execution_id=e.execution_id AND o.state='delivering'))) "
-            if has_sdk_executions else
-            "AND NOT EXISTS (SELECT 1 FROM kernel_result_outbox o WHERE o.execution_id=e.execution_id AND o.state!='delivered') "
-        )
-        rows = connection.execute(
-            "SELECT e.execution_id FROM kernel_executions e "
-            "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
-            "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
-            + settled_outbox_clause +
-            "ORDER BY e.updated_at ASC, e.execution_id ASC"
-        ).fetchall()
-        eligible = [str(r[0]) for r in rows]
-        if keep_recent_executions > 0:
-            eligible = eligible[:-keep_recent_executions]
-        settled_ids = eligible
-        if eligible:
-            if "kernel_budget_sample_receipts" in tables:
-                for start in range(0, len(eligible), 256):
-                    chunk = eligible[start : start + 256]
-                    placeholders = ",".join("?" for _ in chunk)
-                    cur = connection.execute(
-                        f"DELETE FROM kernel_budget_sample_receipts WHERE execution_id IN ({placeholders})",
-                        chunk,
-                    )
-                    removed["budget_sample_receipts"] += max(0, cur.rowcount)
-            if "kernel_result_outbox" in tables:
-                for start in range(0, len(eligible), 256):
-                    chunk = eligible[start : start + 256]
-                    placeholders = ",".join("?" for _ in chunk)
-                    outbox_pred = "state!='delivering'" if prune_terminal_executions else "state='delivered'"
-                    cur = connection.execute(
-                        f"DELETE FROM kernel_result_outbox WHERE execution_id IN ({placeholders}) AND {outbox_pred}",
-                        chunk,
-                    )
-                    removed["kernel_result_outbox"] += max(0, cur.rowcount)
-            if prune_terminal_executions:
-                anchor_row = connection.execute(
+    protected_agent_execution_ids: set[str] = set()
+    a_db = Path(agent_control_path).expanduser().resolve() if agent_control_path is not None else None
+    o_db_resolved = Path(observation_path).expanduser().resolve() if observation_path is not None else None
+    orch_db_resolved = Path(orchestrator_path).expanduser().resolve() if orchestrator_path is not None else None
+    inbox_db_resolved = Path(inbox_path).expanduser().resolve() if inbox_path is not None else None
+
+    with ExitStack() as stack:
+        if a_db is not None and a_db.is_file():
+            if agent_control_lease is not None:
+                agent_control_lease.check(a_db)
+            else:
+                from .agents._host_lock import acquire_host_lock
+
+                host_lock_fd = acquire_host_lock(a_db.parent)
+                stack.callback(os.close, host_lock_fd)
+            stack.enter_context(storage_participant(a_db, timeout=5.0, lease=agent_control_lease))
+            a_read = sqlite3.connect(a_db, timeout=30)
+            a_read.row_factory = sqlite3.Row
+            try:
+                a_read.execute("PRAGMA query_only = ON")
+                a_tables = existing_table_names(a_read)
+                unsettled_invocations: set[str] = set()
+                inv_to_exec: dict[str, str] = {}
+                for tbl in ("agent_requests", "agent_nodes"):
+                    if tbl in a_tables:
+                        for row in a_read.execute(
+                            f"SELECT invocation_id, state, command FROM {tbl}"
+                        ):
+                            eid = _command_execution_id(row["command"])
+                            inv_id = str(row["invocation_id"])
+                            if eid is not None:
+                                inv_to_exec[inv_id] = eid
+                            if str(row["state"]) not in ("succeeded", "failed", "cancelled", "recovery_required"):
+                                unsettled_invocations.add(inv_id)
+                                if eid is not None:
+                                    protected_agent_execution_ids.add(eid)
+                if "agent_controllers" in a_tables:
+                    for row in a_read.execute(
+                        "SELECT state, command FROM agent_controllers "
+                        "WHERE state NOT IN ('succeeded','failed','cancelled','recovery_required','closed')"
+                    ):
+                        eid = _command_execution_id(row["command"])
+                        if eid is not None:
+                            protected_agent_execution_ids.add(eid)
+                for tbl, states in (
+                    ("agent_service_messages", ("settled", "cancelled")),
+                    ("agent_task_messages", ("settled", "cancelled")),
+                    ("agent_native_ownership", ("cleaned", "not_launched")),
+                ):
+                    if tbl in a_tables:
+                        ph = ",".join("?" for _ in states)
+                        for row in a_read.execute(
+                            f"SELECT invocation_id FROM {tbl} WHERE state NOT IN ({ph})",
+                            states,
+                        ):
+                            unsettled_invocations.add(str(row[0]))
+                if "agent_resource_ownership" in a_tables:
+                    for row in a_read.execute(
+                        "SELECT invocation_id FROM agent_resource_ownership WHERE state!='released'"
+                    ):
+                        unsettled_invocations.add(str(row[0]))
+                for inv_id in unsettled_invocations:
+                    eid = inv_to_exec.get(inv_id)
+                    if eid is not None:
+                        protected_agent_execution_ids.add(eid)
+            finally:
+                a_read.close()
+
+        connection = sqlite3.connect(k_db, timeout=30)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN IMMEDIATE")
+            lease.check(k_db)
+            tables = existing_table_names(connection)
+            has_sdk_executions = "sdk_executions" in tables
+            settled_outbox_clause = (
+                "AND ((NOT EXISTS (SELECT 1 FROM kernel_result_outbox o WHERE o.execution_id=e.execution_id AND o.state!='delivered')) "
+                "OR (EXISTS (SELECT 1 FROM sdk_executions s WHERE s.execution_id=e.execution_id AND s.active=0) "
+                "AND NOT EXISTS (SELECT 1 FROM kernel_result_outbox o WHERE o.execution_id=e.execution_id AND o.state='delivering'))) "
+                if has_sdk_executions else
+                "AND NOT EXISTS (SELECT 1 FROM kernel_result_outbox o WHERE o.execution_id=e.execution_id AND o.state!='delivered') "
+            )
+            rows = connection.execute(
+                "SELECT e.execution_id FROM kernel_executions e "
+                "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
+                "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
+                + settled_outbox_clause +
+                "ORDER BY e.updated_at ASC, e.execution_id ASC"
+            ).fetchall()
+            anchor_row = (
+                connection.execute(
                     "SELECT execution_id, sequence FROM kernel_events ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
-                anchor_exec = str(anchor_row[0]) if anchor_row is not None else None
-                max_seq = int(anchor_row[1]) if anchor_row is not None else 0
-                for start in range(0, len(eligible), 256):
-                    chunk = eligible[start : start + 256]
-                    placeholders = ",".join("?" for _ in chunk)
-                    if "kernel_events" in tables:
-                        connection.execute(
-                            f"DELETE FROM kernel_events WHERE execution_id IN ({placeholders}) AND sequence < ?",
-                            (*chunk, max_seq),
+                if "kernel_events" in tables
+                else None
+            )
+            anchor_exec = str(anchor_row[0]) if anchor_row is not None else None
+            max_seq = int(anchor_row[1]) if anchor_row is not None else 0
+            eligible = [str(r[0]) for r in rows]
+            if keep_recent_executions > 0:
+                eligible = eligible[:-keep_recent_executions]
+            if protected_agent_execution_ids:
+                eligible = [eid for eid in eligible if eid not in protected_agent_execution_ids]
+            settled_ids = [eid for eid in eligible if eid != anchor_exec]
+            if eligible:
+                if "kernel_budget_sample_receipts" in tables:
+                    for start in range(0, len(eligible), 256):
+                        chunk = eligible[start : start + 256]
+                        placeholders = ",".join("?" for _ in chunk)
+                        cur = connection.execute(
+                            f"DELETE FROM kernel_budget_sample_receipts WHERE execution_id IN ({placeholders})",
+                            chunk,
                         )
-                    exec_delete = [eid for eid in chunk if eid != anchor_exec]
-                    if exec_delete:
-                        ep = ",".join("?" for _ in exec_delete)
-                        if "kernel_effect_claims" in tables and "kernel_effects" in tables:
-                            connection.execute(
-                                f"DELETE FROM kernel_effect_claims WHERE effect_id IN "
-                                f"(SELECT effect_id FROM kernel_effects WHERE execution_id IN ({ep}))",
-                                exec_delete,
-                            )
-                        for child_tbl in (
-                            "kernel_effects",
-                            "kernel_execution_limits",
-                            "kernel_supervisor_obligations",
-                            "kernel_lifecycle_outbox",
-                            "kernel_lifecycle_producers",
-                            "kernel_completion_admissions",
-                            "kernel_completion_intents",
-                            "kernel_completion_authority",
-                            "kernel_completion_delivery_authority",
-                            "kernel_completion_return_witness",
-                            "kernel_copied_legacy_witness",
-                            "kernel_managed_executions",
-                        ):
-                            if child_tbl in tables:
-                                if child_tbl == "kernel_lifecycle_outbox":
-                                    connection.execute(
-                                        f"DELETE FROM kernel_lifecycle_outbox WHERE delivered=1 "
-                                        f"AND token IN (SELECT token FROM kernel_lifecycle_producers WHERE execution_id IN ({ep}))",
-                                        exec_delete,
-                                    )
-                                elif child_tbl == "kernel_lifecycle_producers":
-                                    connection.execute(
-                                        f"DELETE FROM kernel_lifecycle_producers WHERE execution_id IN ({ep}) "
-                                        f"AND state='closed' AND NOT EXISTS ("
-                                        f"SELECT 1 FROM kernel_lifecycle_outbox o WHERE o.token=kernel_lifecycle_producers.token)",
-                                        exec_delete,
-                                    )
-                                else:
-                                    connection.execute(
-                                        f"DELETE FROM {child_tbl} WHERE execution_id IN ({ep})",
-                                        exec_delete,
-                                    )
+                        removed["budget_sample_receipts"] += max(0, cur.rowcount)
+                if "kernel_result_outbox" in tables:
+                    for start in range(0, len(eligible), 256):
+                        chunk = eligible[start : start + 256]
+                        placeholders = ",".join("?" for _ in chunk)
+                        outbox_pred = "state!='delivering'" if prune_terminal_executions else "state='delivered'"
+                        cur = connection.execute(
+                            f"DELETE FROM kernel_result_outbox WHERE execution_id IN ({placeholders}) AND {outbox_pred}",
+                            chunk,
+                        )
+                        removed["kernel_result_outbox"] += max(0, cur.rowcount)
+                if prune_terminal_executions:
+                    for start in range(0, len(eligible), 256):
+                        chunk = eligible[start : start + 256]
+                        placeholders = ",".join("?" for _ in chunk)
                         if "kernel_events" in tables:
                             connection.execute(
-                                f"DELETE FROM kernel_events WHERE execution_id IN ({ep}) AND sequence < ?",
-                                (*exec_delete, max_seq),
+                                f"DELETE FROM kernel_events WHERE execution_id IN ({placeholders}) AND sequence < ?",
+                                (*chunk, max_seq),
                             )
-                        cur_e = connection.execute(
-                            f"DELETE FROM kernel_executions WHERE execution_id IN ({ep}) "
-                            f"AND NOT EXISTS (SELECT 1 FROM kernel_events ev WHERE ev.execution_id=kernel_executions.execution_id) "
-                            f"AND NOT EXISTS (SELECT 1 FROM kernel_lifecycle_producers p WHERE p.execution_id=kernel_executions.execution_id)",
-                            exec_delete,
+                        exec_delete = [eid for eid in chunk if eid != anchor_exec]
+                        if exec_delete:
+                            ep = ",".join("?" for _ in exec_delete)
+                            if "kernel_lifecycle_outbox" in tables and "kernel_lifecycle_producers" in tables:
+                                connection.execute(
+                                    f"DELETE FROM kernel_lifecycle_outbox WHERE delivered=1 "
+                                    f"AND token IN (SELECT token FROM kernel_lifecycle_producers WHERE execution_id IN ({ep}))",
+                                    exec_delete,
+                                )
+                            if "kernel_lifecycle_producers" in tables:
+                                open_filter = (
+                                    "AND NOT EXISTS (SELECT 1 FROM kernel_lifecycle_outbox o "
+                                    "WHERE o.token=kernel_lifecycle_producers.token)"
+                                    if "kernel_lifecycle_outbox" in tables
+                                    else ""
+                                )
+                                connection.execute(
+                                    f"DELETE FROM kernel_lifecycle_producers WHERE execution_id IN ({ep}) "
+                                    f"AND state='closed' {open_filter}",
+                                    exec_delete,
+                                )
+                                blocked = {
+                                    str(r[0])
+                                    for r in connection.execute(
+                                        f"SELECT DISTINCT execution_id FROM kernel_lifecycle_producers WHERE execution_id IN ({ep})",
+                                        exec_delete,
+                                    ).fetchall()
+                                }
+                                if blocked:
+                                    exec_delete = [eid for eid in exec_delete if eid not in blocked]
+                            if exec_delete:
+                                ep = ",".join("?" for _ in exec_delete)
+                                if "kernel_effect_events" in tables:
+                                    if "kernel_effects" in tables:
+                                        connection.execute(
+                                            f"DELETE FROM kernel_effect_events WHERE execution_id IN ({ep}) "
+                                            f"OR effect_id IN (SELECT effect_id FROM kernel_effects WHERE execution_id IN ({ep}))",
+                                            (*exec_delete, *exec_delete),
+                                        )
+                                    else:
+                                        connection.execute(
+                                            f"DELETE FROM kernel_effect_events WHERE execution_id IN ({ep})",
+                                            exec_delete,
+                                        )
+                                for child_tbl in (
+                                    "kernel_effects",
+                                    "kernel_execution_limits",
+                                    "kernel_supervision",
+                                    "kernel_progress_keys",
+                                    "kernel_supervisor_obligations",
+                                    "kernel_lifecycle_retired",
+                                    "kernel_completion_admissions",
+                                    "kernel_completion_intents",
+                                    "kernel_completion_authority",
+                                    "kernel_completion_delivery_authority",
+                                    "kernel_completion_return_witness",
+                                    "kernel_copied_legacy_witness",
+                                    "kernel_legacy_pending_commands",
+                                    "kernel_projection_declarations",
+                                    "kernel_managed_executions",
+                                ):
+                                    if child_tbl in tables:
+                                        connection.execute(
+                                            f"DELETE FROM {child_tbl} WHERE execution_id IN ({ep})",
+                                            exec_delete,
+                                        )
+                                if "kernel_events" in tables:
+                                    connection.execute(
+                                        f"DELETE FROM kernel_events WHERE execution_id IN ({ep}) AND sequence < ?",
+                                        (*exec_delete, max_seq),
+                                    )
+                                cur_e = connection.execute(
+                                    f"DELETE FROM kernel_executions WHERE execution_id IN ({ep}) "
+                                    f"AND NOT EXISTS (SELECT 1 FROM kernel_events ev WHERE ev.execution_id=kernel_executions.execution_id)"
+                                    + (
+                                        " AND NOT EXISTS (SELECT 1 FROM kernel_lifecycle_producers p WHERE p.execution_id=kernel_executions.execution_id)"
+                                        if "kernel_lifecycle_producers" in tables
+                                        else ""
+                                    ),
+                                    exec_delete,
+                                )
+                                removed["kernel_executions"] += max(0, cur_e.rowcount)
+            if prune_terminal_executions:
+                if "kernel_initial_admission_bindings" in tables and "kernel_run_controls" in tables:
+                    connection.execute(
+                        "DELETE FROM kernel_initial_admission_bindings "
+                        "WHERE NOT EXISTS (SELECT 1 FROM kernel_run_controls c WHERE c.run_id=kernel_initial_admission_bindings.run_id)"
+                    )
+                if "kernel_projection_receipts" in tables:
+                    clauses: list[str] = []
+                    if "kernel_projection_requirements" in tables:
+                        clauses.append(
+                            "NOT EXISTS (SELECT 1 FROM kernel_projection_requirements r "
+                            "WHERE r.decision_id=kernel_projection_receipts.decision_id)"
                         )
-                        removed["kernel_executions"] += max(0, cur_e.rowcount)
-        lease.check(k_db)
-        connection.commit()
-        removed["compaction"]["kernel"] = _maybe_compact(
-            connection, k_db, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
-        )
-    except BaseException:
-        if connection.in_transaction:
-            connection.rollback()
-        raise
-    finally:
-        connection.close()
+                    if "kernel_revision_installs" in tables:
+                        clauses.append(
+                            "NOT EXISTS (SELECT 1 FROM kernel_revision_installs i "
+                            "WHERE i.decision_id=kernel_projection_receipts.decision_id)"
+                        )
+                    if clauses:
+                        connection.execute(
+                            "DELETE FROM kernel_projection_receipts WHERE " + " AND ".join(clauses)
+                        )
+            lease.check(k_db)
+            connection.commit()
+            removed["compaction"]["kernel"] = _maybe_compact(
+                connection, k_db, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
+            )
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
 
-    if observation_path is not None and settled_ids:
-        o_db = Path(observation_path).expanduser().resolve()
-        if o_db.is_file():
+        if o_db_resolved is not None and settled_ids and o_db_resolved.is_file():
             if observation_lease is not None:
-                if not isinstance(observation_lease, Lease):
-                    raise TypeError("observation_lease must be a maintenance Lease")
-                observation_lease.check(o_db)
-            obs_conn = sqlite3.connect(o_db, timeout=30)
+                observation_lease.check(o_db_resolved)
+            obs_conn = sqlite3.connect(o_db_resolved, timeout=30)
             try:
                 obs_conn.execute("BEGIN IMMEDIATE")
                 if observation_lease is not None:
-                    observation_lease.check(o_db)
+                    observation_lease.check(o_db_resolved)
                 obs_tables = existing_table_names(obs_conn)
                 if "obs_events" in obs_tables:
                     for start in range(0, len(settled_ids), 256):
@@ -1679,10 +1963,10 @@ def prune_storage_lifecycle(
                             chunk,
                         )
                 if observation_lease is not None:
-                    observation_lease.check(o_db)
+                    observation_lease.check(o_db_resolved)
                 obs_conn.commit()
                 removed["compaction"]["observation"] = _maybe_compact(
-                    obs_conn, o_db, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
+                    obs_conn, o_db_resolved, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
                 )
             except BaseException:
                 if obs_conn.in_transaction:
@@ -1691,46 +1975,51 @@ def prune_storage_lifecycle(
             finally:
                 obs_conn.close()
 
-    if settlement_path is not None and settled_ids:
-        s_db = Path(settlement_path).expanduser().resolve()
-        if s_db.is_file():
-            s_conn = sqlite3.connect(s_db, timeout=30)
-            try:
-                s_conn.execute("BEGIN IMMEDIATE")
-                s_tables = existing_table_names(s_conn)
-                if "settlement_records" in s_tables:
-                    for start in range(0, len(settled_ids), 256):
-                        chunk = settled_ids[start : start + 256]
-                        placeholders = ",".join("?" for _ in chunk)
-                        cur = s_conn.execute(
-                            f"DELETE FROM settlement_records WHERE execution_id IN ({placeholders}) AND state='recorded'",
-                            chunk,
-                        )
-                        removed["settlement_records"] += max(0, cur.rowcount)
-                        if "settlement_notes" in s_tables:
-                            s_conn.execute(
-                                f"DELETE FROM settlement_notes WHERE execution_id IN ({placeholders})",
+        if settlement_path is not None and settled_ids:
+            s_db = Path(settlement_path).expanduser().resolve()
+            if s_db.is_file():
+                s_conn = sqlite3.connect(s_db, timeout=30)
+                try:
+                    s_conn.execute("PRAGMA foreign_keys = ON")
+                    s_conn.execute("BEGIN IMMEDIATE")
+                    s_tables = existing_table_names(s_conn)
+                    if "settlement_records" in s_tables:
+                        for start in range(0, len(settled_ids), 256):
+                            chunk = settled_ids[start : start + 256]
+                            placeholders = ",".join("?" for _ in chunk)
+                            cur = s_conn.execute(
+                                f"DELETE FROM settlement_records WHERE execution_id IN ({placeholders}) AND state='recorded'",
                                 chunk,
                             )
-                s_conn.commit()
-                removed["compaction"]["settlement"] = _maybe_compact(
-                    s_conn, s_db, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
-                )
-            except BaseException:
-                if s_conn.in_transaction:
-                    s_conn.rollback()
-                raise
-            finally:
-                s_conn.close()
+                            removed["settlement_records"] += max(0, cur.rowcount)
+                            if prune_terminal_executions and "settlement_notes" in s_tables:
+                                receipt_clause = (
+                                    " AND sequence NOT IN (SELECT note_sequence FROM settlement_lifecycle_receipts)"
+                                    if "settlement_lifecycle_receipts" in s_tables
+                                    else ""
+                                )
+                                s_conn.execute(
+                                    f"DELETE FROM settlement_notes WHERE execution_id IN ({placeholders}) "
+                                    "AND phase NOT IN ('posix_supervisor_identity','posix_worker_containment_handoff','worker_tree_cleanup_observed') "
+                                    "AND NOT EXISTS (SELECT 1 FROM settlement_records r WHERE r.execution_id=settlement_notes.execution_id AND r.state!='recorded')"
+                                    + receipt_clause,
+                                    chunk,
+                                )
+                    s_conn.commit()
+                    removed["compaction"]["settlement"] = _maybe_compact(
+                        s_conn, s_db, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
+                    )
+                except BaseException:
+                    if s_conn.in_transaction:
+                        s_conn.rollback()
+                    raise
+                finally:
+                    s_conn.close()
 
-    if orchestrator_path is not None:
-        orch_db = Path(orchestrator_path).expanduser().resolve()
-        if orch_db.is_file():
+        if orch_db_resolved is not None and orch_db_resolved.is_file():
             if orchestrator_lease is not None:
-                if not isinstance(orchestrator_lease, Lease):
-                    raise TypeError("orchestrator_lease must be a maintenance Lease")
-                orchestrator_lease.check(orch_db)
-            o_conn = sqlite3.connect(orch_db, timeout=30)
+                orchestrator_lease.check(orch_db_resolved)
+            o_conn = sqlite3.connect(orch_db_resolved, timeout=30)
             o_conn.row_factory = sqlite3.Row
             try:
                 o_conn.execute("BEGIN IMMEDIATE")
@@ -1749,7 +2038,7 @@ def prune_storage_lifecycle(
                     removed["sdk_results"] = max(0, cur.rowcount)
                 if "notification_inbox_messages" in o_tables:
                     cur = o_conn.execute("DELETE FROM notification_inbox_messages WHERE state='consumed'")
-                    removed["notification_inbox_messages"] = max(0, cur.rowcount)
+                    removed["notification_inbox_messages"] += max(0, cur.rowcount)
                 o_conn.commit()
                 if retention_policy is not None and "sdk_runs" in o_tables:
                     run_ids = [
@@ -1763,21 +2052,21 @@ def prune_storage_lifecycle(
                         o_conn.close()
                         o_conn = None
                         for rid in run_ids:
-                            p = plan_retention(orch_db, rid, retention_policy)
+                            p = plan_retention(orch_db_resolved, rid, retention_policy)
                             if p.get("applicable"):
-                                res = apply_retention(orch_db, p, lease=orchestrator_lease)
+                                res = apply_retention(orch_db_resolved, p, lease=orchestrator_lease)
                                 removed["orchestrator_retention"][rid] = res["deleted"]
-                        o_conn = sqlite3.connect(orch_db, timeout=30)
+                        o_conn = sqlite3.connect(orch_db_resolved, timeout=30)
                     else:
                         o_conn.execute("BEGIN IMMEDIATE")
                         for rid in run_ids:
                             removed["orchestrator_retention"][rid] = apply_retention_in_process(
-                                o_conn, orch_db, rid, retention_policy
+                                o_conn, orch_db_resolved, rid, retention_policy
                             )
                         o_conn.commit()
                 if o_conn is not None:
                     removed["compaction"]["orchestrator"] = _maybe_compact(
-                        o_conn, orch_db, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
+                        o_conn, orch_db_resolved, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
                     )
             except BaseException:
                 if o_conn is not None and o_conn.in_transaction:
@@ -1787,23 +2076,69 @@ def prune_storage_lifecycle(
                 if o_conn is not None:
                     o_conn.close()
 
-    if agent_control_path is not None:
-        a_db = Path(agent_control_path).expanduser().resolve()
-        if a_db.is_file():
+        if inbox_db_resolved is not None and inbox_db_resolved != orch_db_resolved and inbox_db_resolved.is_file():
+            if inbox_lease is not None:
+                inbox_lease.check(inbox_db_resolved)
+            with storage_participant(inbox_db_resolved, timeout=5.0, lease=inbox_lease):
+                i_conn = sqlite3.connect(inbox_db_resolved, timeout=30)
+                try:
+                    i_conn.execute("BEGIN IMMEDIATE")
+                    i_tables = existing_table_names(i_conn)
+                    if "notification_inbox_messages" in i_tables:
+                        cur = i_conn.execute("DELETE FROM notification_inbox_messages WHERE state='consumed'")
+                        removed["notification_inbox_messages"] += max(0, cur.rowcount)
+                    i_conn.commit()
+                    removed["compaction"]["inbox"] = _maybe_compact(
+                        i_conn, inbox_db_resolved, vacuum_pages=vacuum_pages, checkpoint_wal=checkpoint_wal
+                    )
+                except BaseException:
+                    if i_conn.in_transaction:
+                        i_conn.rollback()
+                    raise
+                finally:
+                    i_conn.close()
+
+        if a_db is not None and a_db.is_file():
             a_conn = sqlite3.connect(a_db, timeout=30)
             try:
                 a_conn.execute("BEGIN IMMEDIATE")
                 a_tables = existing_table_names(a_conn)
+                active_inv_parts: list[str] = []
+                for tbl, states in (
+                    ("agent_requests", "('succeeded','failed','cancelled','recovery_required')"),
+                    ("agent_nodes", "('succeeded','failed','cancelled','recovery_required')"),
+                    ("agent_service_messages", "('settled','cancelled')"),
+                    ("agent_task_messages", "('settled','cancelled')"),
+                    ("agent_native_ownership", "('cleaned','not_launched')"),
+                ):
+                    if tbl in a_tables:
+                        active_inv_parts.append(f"SELECT invocation_id FROM {tbl} WHERE state NOT IN {states}")
+                if "agent_resource_ownership" in a_tables:
+                    active_inv_parts.append("SELECT invocation_id FROM agent_resource_ownership WHERE state!='released'")
+                active_inv_union = " UNION ".join(active_inv_parts)
                 if "agent_supervision_intents" in a_tables:
-                    cur = a_conn.execute(
-                        "DELETE FROM agent_supervision_intents WHERE state IN ('superseded','dispatched')"
-                    )
+                    intent_sql = "DELETE FROM agent_supervision_intents WHERE state IN ('superseded','dispatched')"
+                    if active_inv_union:
+                        intent_sql += f" AND invocation_id NOT IN ({active_inv_union})"
+                    cur = a_conn.execute(intent_sql)
                     removed["agent_supervision"] += max(0, cur.rowcount)
-                if "agent_supervision_observations" in a_tables and "agent_invocations" in a_tables:
-                    cur = a_conn.execute(
-                        "DELETE FROM agent_supervision_observations WHERE invocation_id IN "
-                        "(SELECT invocation_id FROM agent_invocations WHERE state IN ('completed','failed','cancelled','expired','rejected'))"
-                    )
+                term_inv_parts: list[str] = []
+                for tbl in ("agent_requests", "agent_nodes"):
+                    if tbl in a_tables:
+                        term_inv_parts.append(
+                            f"SELECT invocation_id FROM {tbl} WHERE state IN ('succeeded','failed','cancelled','recovery_required')"
+                        )
+                if "agent_supervision_observations" in a_tables and term_inv_parts:
+                    term_inv_union = " UNION ".join(term_inv_parts)
+                    obs_sql = f"DELETE FROM agent_supervision_observations WHERE invocation_id IN ({term_inv_union})"
+                    if active_inv_union:
+                        obs_sql += f" AND invocation_id NOT IN ({active_inv_union})"
+                    if "agent_supervision_intents" in a_tables:
+                        obs_sql += (
+                            " AND NOT EXISTS (SELECT 1 FROM agent_supervision_intents i "
+                            "WHERE i.identity=agent_supervision_observations.identity AND i.state='pending')"
+                        )
+                    cur = a_conn.execute(obs_sql)
                     removed["agent_supervision"] += max(0, cur.rowcount)
                 a_conn.commit()
                 removed["compaction"]["agent_control"] = _maybe_compact(

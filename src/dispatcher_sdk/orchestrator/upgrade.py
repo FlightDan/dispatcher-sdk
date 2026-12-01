@@ -10,8 +10,9 @@ from typing import Any, Mapping, Sequence
 
 from ..content import decode_value
 from ..execution_kernel._registry import handler_revision
+from ..execution_kernel._sqlite_execution import _sync_unentered_limits_envelope
 from ..execution_kernel.contracts import ExecutionCommandV2, RetryPolicy
-from ..execution_kernel.errors import ExecutionNotFoundError
+from ..execution_kernel.errors import CASConflictError, ExecutionNotFoundError
 from .contracts import (
     TERMINAL,
     CommandConflict,
@@ -232,13 +233,19 @@ class UpgradeRunMixin:
                             )
                         )
         if not same_store_kernel:
+            can_rebind_split = callable(getattr(self.kernel, "_rebind_unleased_queued_command", None))
             for tid, task in run_state["tasks"].items():
                 att = task["attempts"][-1]
                 if att["state"] == "queued":
                     eid = att["command"]["execution_id"]
                     try:
-                        self.kernel.get(eid)
-                        kernel_queued_unleased[tid] = False
+                        ks = self.kernel.get(eid)
+                        kernel_queued_unleased[tid] = (
+                            can_rebind_split
+                            and ks.state == "queued"
+                            and int(ks.attempt) == 0
+                            and ks.lease is None
+                        )
                     except ExecutionNotFoundError:
                         kernel_queued_unleased[tid] = True
         for tid in normalized_updates:
@@ -479,12 +486,15 @@ class UpgradeRunMixin:
                 if isinstance(parsed, dict) and parsed.get("kind") == "dispatch" and "execution_id" in parsed:
                     outbox_by_eid.setdefault(parsed["execution_id"], []).append((int(ob["sequence"]), parsed))
             changes: set[tuple[str, str]] = set()
+            split_kernel_rebinds: list[tuple[str, str, ExecutionCommandV2]] = []
+            can_rebind_split = callable(getattr(self.kernel, "_rebind_unleased_queued_command", None))
             for tid, task in state["tasks"].items():
                 idx = len(task["attempts"]) - 1
                 att = task["attempts"][idx]
                 eid = att["command"]["execution_id"]
                 update = normalized_updates.get(tid)
                 krow = None
+                split_needs_rebind = False
                 upgradeable = False
                 if att["state"] == "planned":
                     upgradeable = True
@@ -504,7 +514,15 @@ class UpgradeRunMixin:
                             upgradeable = True
                     else:
                         try:
-                            self.kernel.get(eid)
+                            ks = self.kernel.get(eid)
+                            if (
+                                can_rebind_split
+                                and ks.state == "queued"
+                                and int(ks.attempt) == 0
+                                and ks.lease is None
+                            ):
+                                upgradeable = True
+                                split_needs_rebind = True
                         except ExecutionNotFoundError:
                             upgradeable = True
                 if not upgradeable:
@@ -528,7 +546,8 @@ class UpgradeRunMixin:
                     ) from exc
                 cmd["registry_revision"] = new_binding
                 try:
-                    validated = ExecutionCommandV2.from_dict(cmd).to_dict()
+                    validated_obj = ExecutionCommandV2.from_dict(cmd)
+                    validated = validated_obj.to_dict()
                 except Exception as exc:
                     raise OrchestrationError(f"invalid upgraded command for {tid!r}: {exc}") from exc
                 if canonical(validated) == canonical(att["command"]):
@@ -554,7 +573,18 @@ class UpgradeRunMixin:
                     )
                     if res.rowcount != 1:
                         raise RevisionConflict(f"task {tid!r} was claimed during upgrade")
+                    try:
+                        _sync_unentered_limits_envelope(connection, eid, validated_obj)
+                    except CASConflictError as exc:
+                        raise RevisionConflict(f"task {tid!r} was claimed during upgrade") from exc
+                elif split_needs_rebind:
+                    split_kernel_rebinds.append((tid, eid, validated_obj))
                 upgraded_tasks.append(tid)
+            for tid, eid, validated_obj in split_kernel_rebinds:
+                try:
+                    self.kernel._rebind_unleased_queued_command(eid, validated_obj)
+                except CASConflictError as exc:
+                    raise RevisionConflict(f"task {tid!r} was claimed during upgrade") from exc
             upgraded_tasks.sort()
             state["revision"] += 1
             self._save(connection, state, changes=changes, _skip_unchanged_roots=True)

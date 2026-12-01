@@ -18,7 +18,8 @@ from ..execution_kernel.cancellation import CancellationJournal, inspect_cancell
 from .cancellation import _sandbox_facts
 from .claim_limit import claim_control_value
 from .contracts import (CommandConflict, CommandReceiptExpired, OrchestrationError, RevisionConflict, TERMINAL,
-                        canonical, clone, digest, identifier, integer, validate_operation)
+                        canonical, check_application_state_size, clone, digest, identifier, integer,
+                        validate_operation)
 from .reducer import reduce_operation
 from .types import RunSnapshot
 
@@ -724,7 +725,8 @@ class ManagedRunMixin:
                 return existing
         source_projection = clone(state["application_state"])
         target_projection = clone(migrate(clone(source_projection), clone(frozen_revision)))
-        if len(canonical(target_projection).encode("utf-8")) > 65536:
+        limit = getattr(self, "_max_application_state_bytes", 65536)
+        if limit is not None and len(canonical(target_projection).encode("utf-8")) > limit:
             raise OrchestrationError("target revision projection exceeds the bounded limit")
         if len(canonical({"declaration": json.loads(declaration), "source": source_projection,
                           "target": target_projection}).encode("utf-8")) > 384 * 1024:
@@ -2610,6 +2612,7 @@ class ManagedRunMixin:
         frozen_definition = clone(definition)
         frozen_input = clone(input)
         frozen_app_state = clone(application_state)
+        check_application_state_size(frozen_app_state, getattr(self, "_max_application_state_bytes", None))
         frozen_commands = []
         for task_id, command, dependencies in task_commands:
             identifier(task_id, "task_id")

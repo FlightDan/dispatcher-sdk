@@ -907,7 +907,9 @@ class AgentStore:
         verifies the complete invocation, original SDK lease and effect.
         """
         with self._pool.reader(busy_timeout_ms=50) as db:
-            db.execute('BEGIN')
+            already_in_tx = db.in_transaction
+            if not already_in_tx:
+                db.execute('BEGIN')
             try:
                 for table in ('agent_requests', 'agent_nodes'):
                     row = db.execute(f'SELECT agent,cancel_requested FROM {table} WHERE invocation_id=?',
@@ -917,7 +919,7 @@ class AgentStore:
                         return bool(row[1]) or permissions_status(db, row[0])['denied']
                 raise KeyError('unknown invocation')
             finally:
-                if db.in_transaction:
+                if not already_in_tx and db.in_transaction:
                     db.rollback()
 
     def by_request(self, request_id):

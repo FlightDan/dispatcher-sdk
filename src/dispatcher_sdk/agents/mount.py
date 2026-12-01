@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
 from typing import Any, Mapping
 
@@ -11,6 +12,13 @@ from ..orchestrator.contracts import identifier
 from ..orchestrator.convenience import _UNSET
 from .application import _HOSTS, _HOSTS_LOCK, _TERMINAL, AgentApp, AgentExecutionError, Invocation
 from .spec import ApplicationSpec
+
+
+def _drive_controller(app: Any, execution_id: str) -> None:
+    try:
+        app.runtime.run_once(execution_id=execution_id)
+    except Exception:
+        pass
 
 
 @sdk_handler(isolation="thread", revision="dispatcher-agents-0.8.0-task-bridge1")
@@ -31,12 +39,19 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
     )
     deadline_at = context.command.deadline_at
     last_heartbeat = 0.0
-    settled = False
+    controller_thread: threading.Thread | None = None
+    controller_started_for: str | None = None
+    hostless = getattr(app, "_shared_runtime_host", None) is None
     try:
         while True:
+            if hostless:
+                try:
+                    app._pump()
+                    app.orchestrator.flush()
+                except Exception:
+                    pass
             inv = app.store.get(invocation.invocation_id)
             if inv["state"] in _TERMINAL:
-                settled = True
                 if inv["state"] == "succeeded":
                     result_val = (inv.get("result") or {}).get("value") or {}
                     return {
@@ -48,14 +63,38 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                         "artifacts": app.store.artifacts(inv["invocation_id"]),
                     }
                 raise AgentExecutionError(inv)
-            if context.is_cancelled_or_expired_readonly() or (
-                deadline_at is not None and time.time() >= deadline_at
-            ):
+            expired = deadline_at is not None and time.time() >= deadline_at
+            runtime = app.runtime
+            shared_host = getattr(app, "_shared_runtime_host", None)
+            host_stopping = bool(
+                getattr(runtime, "_closed", False)
+                or getattr(getattr(runtime, "_stop_requested", None), "is_set", lambda: False)()
+                or getattr(getattr(runtime, "_stop_event", None), "is_set", lambda: False)()
+                or (
+                    shared_host is not None
+                    and getattr(getattr(shared_host, "_stop_event", None), "is_set", lambda: False)()
+                )
+            )
+            outer_cancelled = False
+            if not expired:
+                lease = getattr(context, "lease", None)
+                if lease is not None and not host_stopping:
+                    outer_cancelled = bool(context.is_cancelled_or_expired_readonly())
+                elif lease is not None:
+                    try:
+                        snap = runtime.kernel.get(lease.execution_id)
+                        if snap.state in {"cancelling", "cancelled"}:
+                            outer_cancelled = True
+                    except Exception:
+                        pass
+            if expired or outer_cancelled:
                 try:
                     invocation.cancel()
                 except Exception:
                     pass
                 raise RuntimeError(f"mounted agent task {inv['invocation_id']} cancelled")
+            if host_stopping:
+                raise RuntimeError(f"mounted agent task {inv['invocation_id']} interrupted by host shutdown")
             now_m = time.monotonic()
             if context.activity is not None and now_m - last_heartbeat >= 0.2:
                 try:
@@ -63,14 +102,73 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                 except Exception:
                     pass
                 last_heartbeat = now_m
-            time.sleep(0.02)
-    except BaseException:
-        if not settled:
+            if app.coordination.enabled(inv["run_id"]):
+                ctrl = app.store.controller(inv["run_id"])
+                ctrl_cmd = None if ctrl is None else ctrl.get("command")
+                ctrl_exec_id = None if not isinstance(ctrl_cmd, dict) else ctrl_cmd.get("execution_id")
+                if (
+                    ctrl_exec_id
+                    and controller_started_for != ctrl_exec_id
+                    and (controller_thread is None or not controller_thread.is_alive())
+                ):
+                    try:
+                        ctrl_snap = runtime.kernel.get(ctrl_exec_id)
+                        if ctrl_snap.state == "queued":
+                            controller_started_for = ctrl_exec_id
+                            controller_thread = threading.Thread(
+                                target=_drive_controller,
+                                args=(app, ctrl_exec_id),
+                                daemon=True,
+                            )
+                            controller_thread.start()
+                    except Exception:
+                        pass
             try:
-                invocation.cancel()
+                run_rows = app.store.run_rows(inv["run_id"])
             except Exception:
-                pass
-        raise
+                run_rows = (inv,)
+            progressed = False
+            for row in run_rows:
+                if row.get("state") in _TERMINAL:
+                    continue
+                cmd = row.get("command")
+                exec_id = None if not isinstance(cmd, dict) else cmd.get("execution_id")
+                if not exec_id:
+                    continue
+                try:
+                    snap = runtime.kernel.get(exec_id)
+                except Exception:
+                    snap = None
+                if snap is not None and snap.state == "queued":
+                    try:
+                        if runtime.run_once(execution_id=exec_id) is not None:
+                            progressed = True
+                    except Exception:
+                        pass
+            if hostless:
+                try:
+                    app.orchestrator.sync()
+                    app._pump()
+                except Exception:
+                    pass
+            elif progressed:
+                try:
+                    app._reconcile_one(invocation.invocation_id)
+                    shared_host = getattr(app, "_shared_runtime_host", None)
+                    if shared_host is not None:
+                        shared_host.wake(inv["run_id"])
+                except Exception:
+                    pass
+                continue
+            elif inv.get("command") is None:
+                try:
+                    app._reconcile_one(invocation.invocation_id)
+                except Exception:
+                    pass
+            time.sleep(0.01 if hostless or progressed else 0.02)
+    finally:
+        if controller_thread is not None and controller_thread.is_alive():
+            controller_thread.join(timeout=1.0)
 
 
 class MountedAgents:
@@ -112,10 +210,12 @@ class MountedAgents:
             orchestrator=orchestrator,
             runtime_host=runtime_host,
         )
+        app_workers = app_spec.to_dict()["defaults"]["concurrency"]["application"]
+        host_workers = int(getattr(runtime_host, "worker_count", 0) or 0)
         self.runtime.register_handlers(
             {"agent_task": _execute_agent_task},
-            min_thread_workers=max(64, app_spec.to_dict()["defaults"]["concurrency"]["application"] + 16),
-            min_child_capacity=max(64, app_spec.to_dict()["defaults"]["concurrency"]["application"] + 16),
+            min_thread_workers=max(64, app_workers * 2 + 32, host_workers * 2 + app_workers + 16),
+            min_child_capacity=max(64, app_workers * 2 + 32),
         )
         if runtime_host is not None and getattr(runtime_host, "_state", None) == "running":
             self.app.start()

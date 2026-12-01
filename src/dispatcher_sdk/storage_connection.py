@@ -353,6 +353,7 @@ class SQLiteWALPool:
         )
         try:
             conn.row_factory = self._row_factory
+            conn.execute("PRAGMA trusted_schema = OFF")
             if self.foreign_keys:
                 conn.execute("PRAGMA foreign_keys = ON")
             if self.auto_vacuum_incremental and not self.is_memory:
@@ -410,7 +411,7 @@ class SQLiteWALPool:
                 if lock.acquire(blocking=False):
                     try:
                         conn = entry.get("conn")
-                        if conn is not None and not conn.in_transaction:
+                        if conn is not None and entry.get("depth", 0) == 0 and not conn.in_transaction:
                             self._readers.pop(tid, None)
                             to_close.append(conn)
                     finally:
@@ -425,7 +426,7 @@ class SQLiteWALPool:
                 if lock.acquire(blocking=False):
                     try:
                         conn = entry.get("conn")
-                        if conn is not None and not conn.in_transaction:
+                        if conn is not None and entry.get("depth", 0) == 0 and not conn.in_transaction:
                             self._readers.pop(tid, None)
                             to_close.append(conn)
                             evicted = True
@@ -447,6 +448,8 @@ class SQLiteWALPool:
         lock_expired_factory=None,
     ):
         """Borrow the serialized persistent writer connection."""
+        if self._closed:
+            raise sqlite3.ProgrammingError("SQLiteWALPool is closed")
         if lock_deadline is None:
             self._write_lock.acquire()
         else:
@@ -458,6 +461,8 @@ class SQLiteWALPool:
                     else TimeoutError("SQLite WAL writer lock deadline expired")
                 )
         try:
+            if self._closed:
+                raise sqlite3.ProgrammingError("SQLiteWALPool is closed")
             if lock_deadline is not None and time.monotonic() >= float(lock_deadline):
                 raise (
                     lock_expired_factory()
@@ -478,6 +483,7 @@ class SQLiteWALPool:
                 participant_cm = storage_participant(self.path, timeout=p_timeout)
                 participant_cm.__enter__()
             self._writer_depth += 1
+            conn = None
             try:
                 if outermost and self.path is not None:
                     self._invalidate_writer_if_stale()
@@ -496,7 +502,23 @@ class SQLiteWALPool:
                 if self.path is not None and self._writer_conn is conn:
                     self._writer_stamp = _file_stamp(self.path)
             finally:
+                if outermost and conn is not None:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        pass
                 self._writer_depth -= 1
+                if outermost and self._closed and conn is not None and self._writer_conn is conn and not conn.in_transaction:
+                    self._unregister_conn(conn)
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    finally:
+                        self._writer_conn = None
+                        self._writer_stamp = None
+                        self._writer_busy_ms = None
                 if participant_cm is not None:
                     participant_cm.__exit__(None, None, None)
         finally:
@@ -510,6 +532,8 @@ class SQLiteWALPool:
         participant_timeout: float = 0.0,
     ):
         """Borrow a thread-local mode=ro reader (or active writer on same thread)."""
+        if self._closed:
+            raise sqlite3.ProgrammingError("SQLiteWALPool is closed")
         if self._write_lock._is_owned() and self._writer_conn is not None and self._writer_conn.in_transaction:
             yield self._writer_conn
             return
@@ -538,10 +562,11 @@ class SQLiteWALPool:
                     evicted_conns = self._evict_readers_locked()
                     entry = {
                         "conn": None,
-                        "lock": threading.Lock(),
+                        "lock": threading.RLock(),
                         "thread": weakref.ref(threading.current_thread()),
                         "stamp": None,
                         "busy_ms": None,
+                        "depth": 0,
                     }
                     self._readers[tid] = entry
             for old in evicted_conns:
@@ -552,8 +577,11 @@ class SQLiteWALPool:
                     pass
             entry_lock = entry["lock"]
             with entry_lock:
+                depth = int(entry.get("depth", 0))
+                if depth == 0 and self._closed:
+                    raise sqlite3.ProgrammingError("SQLiteWALPool is closed")
                 conn = entry.get("conn")
-                if conn is not None and entry.get("stamp") != stamp and not conn.in_transaction:
+                if depth == 0 and conn is not None and entry.get("stamp") != stamp and not conn.in_transaction:
                     self._unregister_conn(conn)
                     try:
                         conn.close()
@@ -574,6 +602,7 @@ class SQLiteWALPool:
                     try:
                         conn.row_factory = self._row_factory
                         conn.execute("PRAGMA query_only = ON")
+                        conn.execute("PRAGMA trusted_schema = OFF")
                         if int(timeout_s * 1000) != eff_ms:
                             conn.execute(f"PRAGMA busy_timeout = {eff_ms}")
                     except BaseException:
@@ -583,26 +612,30 @@ class SQLiteWALPool:
                     entry["conn"] = conn
                     entry["stamp"] = stamp
                     entry["busy_ms"] = eff_ms
-                else:
+                elif depth == 0:
                     target_ms = self._default_busy_ms() if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
                     if entry.get("busy_ms") != target_ms and not conn.in_transaction:
                         conn.execute(f"PRAGMA busy_timeout = {target_ms}")
                         entry["busy_ms"] = target_ms
+                entry["depth"] = depth + 1
                 try:
                     yield conn
                 finally:
-                    try:
-                        if conn.in_transaction:
-                            conn.rollback()
-                    except Exception:
-                        pass
-                    if getattr(self, "_closed", False) or entry.get("closed"):
-                        entry["conn"] = None
-                        self._unregister_conn(conn)
+                    new_depth = int(entry.get("depth", 1)) - 1
+                    entry["depth"] = new_depth
+                    if new_depth == 0:
                         try:
-                            conn.close()
+                            if conn.in_transaction:
+                                conn.rollback()
                         except Exception:
                             pass
+                        if getattr(self, "_closed", False) or entry.get("closed"):
+                            entry["conn"] = None
+                            self._unregister_conn(conn)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
         finally:
             if participant_cm is not None:
                 participant_cm.__exit__(None, None, None)
@@ -637,6 +670,8 @@ class SQLiteWALPool:
             if not acquired:
                 continue
             try:
+                if entry.get("depth", 0) != 0:
+                    continue
                 self._unregister_conn(conn)
                 if conn.in_transaction:
                     conn.rollback()
@@ -644,7 +679,8 @@ class SQLiteWALPool:
             except Exception:
                 pass
             finally:
-                entry["conn"] = None
+                if entry.get("depth", 0) == 0:
+                    entry["conn"] = None
                 if lock is not None:
                     lock.release()
         with self._write_lock:

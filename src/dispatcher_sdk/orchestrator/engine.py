@@ -313,10 +313,12 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                     conn.commit()
                     if retention_deleted > 0:
                         all_clean = False
-                except Exception:
+                except BaseException as exc:
                     all_clean = False
                     if conn.in_transaction:
                         conn.rollback()
+                    if not isinstance(exc, Exception):
+                        raise
         except Exception:
             all_clean = False
         return total, all_clean

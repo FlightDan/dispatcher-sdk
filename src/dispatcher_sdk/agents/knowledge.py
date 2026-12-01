@@ -13,7 +13,11 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
+
+
+_MAX_KNOWLEDGE_VALUE_BYTES = 256 * 1024
 
 
 class KnowledgeConflictError(ValueError):
@@ -72,9 +76,12 @@ def _json(value):
 
     try:
         visit(value)
-        return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+        encoded = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     except (RecursionError, OverflowError) as exc:
         raise ValueError("knowledge value is too deeply nested") from exc
+    if len(encoded.encode("utf-8")) > _MAX_KNOWLEDGE_VALUE_BYTES:
+        raise ValueError("knowledge value exceeds maximum serialized byte limit")
+    return encoded
 
 
 class KnowledgeStore:
@@ -104,7 +111,28 @@ class KnowledgeStore:
             self._bootstrap_schema()
             self._initialized = True
 
+    def _validate_path_security(self, *, create: bool = False) -> None:
+        if os.path.islink(self.path):
+            raise PermissionError("knowledge store path cannot be a symlink")
+        if os.name == "posix":
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            if create:
+                flags |= os.O_CREAT
+            try:
+                fd = os.open(self.path, flags, 0o600)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                fd = os.open(self.path, flags | os.O_CREAT, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise PermissionError("knowledge store path must be a regular file")
+            finally:
+                os.close(fd)
+
     def _bootstrap_schema(self):
+        self._validate_path_security(create=True)
         with self._transaction(check_schema=False, _bootstrapping=True) as db:
             objects = db.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
             if not objects:
@@ -112,6 +140,13 @@ class KnowledgeStore:
                 db.execute("INSERT INTO knowledge_schema VALUES (1)")
                 db.execute("CREATE TABLE knowledge_versions (name TEXT NOT NULL, version INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(name, version))")
             self._check_schema(db)
+        wal_db = sqlite3.connect(self.path, timeout=5)
+        try:
+            mode_row = wal_db.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                wal_db.execute("PRAGMA journal_mode = WAL")
+        finally:
+            wal_db.close()
 
     @staticmethod
     def _check_schema(db):
@@ -127,15 +162,19 @@ class KnowledgeStore:
     def _transaction(self, *, check_schema=True, _bootstrapping=False):
         if not _bootstrapping:
             self._ensure_initialized()
+        self._validate_path_security(create=_bootstrapping)
         db = sqlite3.connect(self.path, timeout=5)
         try:
+            db.execute("PRAGMA trusted_schema = OFF")
+            db.execute("PRAGMA synchronous = FULL")
             db.execute("BEGIN IMMEDIATE")
             if check_schema:
                 self._check_schema(db)
             yield db
             db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
         finally:
             db.close()
@@ -143,8 +182,10 @@ class KnowledgeStore:
     @contextmanager
     def _readonly(self):
         self._ensure_initialized()
+        self._validate_path_security(create=False)
         db = sqlite3.connect(self.path, timeout=5)
         try:
+            db.execute("PRAGMA trusted_schema = OFF")
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
             self._check_schema(db)

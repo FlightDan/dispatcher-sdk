@@ -613,7 +613,8 @@ class RunCoordination:
                         or (current.get("command") or {}).get("execution_id") != lease.execution_id
                         or root["run_id"] != current["run_id"] or root["cancel_requested"]
                         or current["cancel_requested"] or root["state"] in {"failed", "cancelled", "recovery_required"}
-                        or time.time() >= min(current["deadline"], root["deadline"]) or caller.cancelled()):
+                        or time.time() >= min(current["deadline"], root["deadline"])
+                        or getattr(caller, "_authority_cancelled", caller.cancelled)()):
                     raise ToolCallError("agent_authority_ended")
                 snapshot = app.runtime.kernel.get(lease.execution_id)
                 if (snapshot.state != "running" or snapshot.attempt != lease.attempt or snapshot.fence != lease.fence

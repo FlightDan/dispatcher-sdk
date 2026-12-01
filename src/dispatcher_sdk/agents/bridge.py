@@ -4,7 +4,16 @@ import math
 import os
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+_STDLIB_URLOPEN = urlopen
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
+
+
+def _open_local_url(req, *, timeout):
+    if urlopen is _STDLIB_URLOPEN:
+        return _LOOPBACK_OPENER.open(req, timeout=timeout)
+    return urlopen(req, timeout=timeout)
 
 
 def _forward(path, payload=None):
@@ -18,7 +27,7 @@ def _forward(path, payload=None):
     timeout = 30 if deadline is None else float(deadline) - time.time()
     if not math.isfinite(timeout) or timeout <= 0:
         raise TimeoutError('SDK tool deadline ended')
-    with urlopen(req, timeout=timeout) as response:
+    with _open_local_url(req, timeout=timeout) as response:
         return json.load(response)
 
 

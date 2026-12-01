@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator, Literal, TypedDict, cast
 import uuid
 import weakref
 
-from ..durability import Durability, configure_sqlite_connection, validate_durability
+from ..durability import Durability, configure_sqlite_connection, sync_wal_boundary, validate_durability
 from .._sqlite_admission import begin_immediate
 from ..execution_kernel.errors import StaleFenceError
 from .contracts import CommandConflict, canonical
@@ -241,6 +241,7 @@ class NotificationInbox:
         connection = storage_connect(self.db_path, timeout=30, isolation_level=None)
         connection.row_factory = sqlite3.Row
         try:
+            connection.execute("PRAGMA trusted_schema = OFF")
             configure_sqlite_connection(connection, self.db_path, durability=self.durability)
             connection.execute("PRAGMA foreign_keys = ON")
         except BaseException:
@@ -284,6 +285,8 @@ class NotificationInbox:
                 raise
             connection.execute("RELEASE inbox_operation")
             connection.commit()
+            if self.durability == "tiered":
+                sync_wal_boundary(connection, db_path=self.db_path, durability=self.durability)
         except BaseException:
             connection.rollback()
             raise

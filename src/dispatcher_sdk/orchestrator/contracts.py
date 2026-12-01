@@ -86,6 +86,15 @@ class ApplicationStateTooLargeError(OrchestrationError):
         )
 
 
+def check_application_state_size(value: Any, limit: int | None) -> None:
+    """Raise ``ApplicationStateTooLargeError`` when canonical ``value`` exceeds ``limit`` bytes."""
+    if limit is None:
+        return
+    actual = len(canonical(value).encode("utf-8"))
+    if actual > limit:
+        raise ApplicationStateTooLargeError(actual, limit, _top_state_keys(value))
+
+
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "dead"})
 RUN_TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 

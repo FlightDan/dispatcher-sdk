@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import math
-from typing import Optional
+from typing import Any, Mapping, Optional
 import os
 from pathlib import Path
 import sqlite3
@@ -20,7 +20,7 @@ from ._sqlite_outbox import ResultOutboxMixin
 from ._sqlite_recovery import EffectRecoveryMixin
 from ._managed_claims import claim_counter_mirror_access, run_control_row, unlimited_adoption
 from .supervision import SupervisionMixin
-from .budget import BudgetClockUnknownError, BudgetEnvelope, sample_clock
+from .budget import BudgetClockUnknownError, BudgetEnvelope, DeadlineConstraint, sample_clock
 from .contracts import ExecutionCommandV2, ExecutionLease, ExecutionSnapshot
 from .claiming import claim_predicate
 from .errors import (
@@ -41,6 +41,58 @@ from .sampling_recovery import SamplingRecoveryMixin
 
 class _LifecycleDenied(StorageIsolationError):
     """Host explicitly denied visibility or an operation."""
+
+
+@contextmanager
+def _rebind_queued_command_access(connection, authorizer):
+    def authorize(action, first, second, database, source):
+        if (
+            action == sqlite3.SQLITE_UPDATE
+            and first == "kernel_executions"
+            and second in {"command_json", "registry_revision"}
+            and database == "main"
+            and source is None
+        ):
+            return sqlite3.SQLITE_OK
+        return authorizer(action, first, second, database, source)
+
+    connection.set_authorizer(authorize)
+    try:
+        yield
+    finally:
+        connection.set_authorizer(authorizer)
+
+
+def _sync_unentered_limits_envelope(
+    connection: sqlite3.Connection,
+    execution_id: str,
+    command: ExecutionCommandV2,
+) -> None:
+    """Update pre-entry kernel_execution_limits.envelope_json when command deadlines change."""
+    limits = connection.execute(
+        "SELECT envelope_json, entry_state FROM kernel_execution_limits WHERE execution_id = ?",
+        (execution_id,),
+    ).fetchone()
+    if limits is None:
+        return
+    entry_state = limits[1]
+    if entry_state in {"pending", "confirmed"}:
+        raise CASConflictError(f"execution {execution_id!r} has already entered; cannot update limits")
+    envelope = BudgetEnvelope.from_dict(json.loads(limits[0]))
+    cmd_origin = "command:" + execution_id
+    exec_origin = "execution:" + execution_id
+    kept = [item for item in envelope.constraints if item.origin_id != cmd_origin]
+    if envelope.started_at is None:
+        kept = [item for item in kept if item.origin_id != exec_origin]
+    if command.deadline_at is not None:
+        kept.append(DeadlineConstraint(cmd_origin, "tool", command.deadline_at))
+    updated = BudgetEnvelope(tuple(kept), envelope.checkpoint, envelope.started_at)
+    new_json = encode_json(updated.to_dict())
+    if new_json != limits[0]:
+        connection.execute(
+            "UPDATE kernel_execution_limits SET envelope_json = ? WHERE execution_id = ?",
+            (new_json, execution_id),
+        )
 
 
 def _claim_revisions(
@@ -2573,6 +2625,44 @@ class SQLiteKernel(
             timestamp=timestamp,
         )
         return self._get_row(connection, command.execution_id), True
+
+    def _rebind_unleased_queued_command(
+        self,
+        execution_id: str,
+        command: ExecutionCommandV2 | Mapping[str, Any],
+    ) -> bool:
+        """Atomically rebind a queued, unleased (attempt=0) command in place.
+
+        Returns False if the execution has not yet been materialized in the Kernel.
+        Raises CASConflictError if the execution was already claimed or entered.
+        """
+        cmd = (
+            command
+            if isinstance(command, ExecutionCommandV2)
+            else ExecutionCommandV2.from_dict(dict(command))
+        )
+        if cmd.execution_id != execution_id:
+            raise ValueError("command.execution_id must match execution_id")
+        encoded = encode_json(cmd.to_dict())
+        with self._transaction() as (connection, _ts):
+            row = connection.execute(
+                "SELECT state, attempt, lease_owner FROM kernel_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["state"] != "queued" or int(row["attempt"]) != 0 or row["lease_owner"] is not None:
+                raise CASConflictError(f"execution {execution_id!r} was claimed during upgrade")
+            with _rebind_queued_command_access(connection, self._authorizer):
+                cursor = connection.execute(
+                    "UPDATE kernel_executions SET command_json = ?, registry_revision = ? "
+                    "WHERE execution_id = ? AND state = 'queued' AND attempt = 0 AND lease_owner IS NULL",
+                    (encoded, cmd.registry_revision, execution_id),
+                )
+            if cursor.rowcount != 1:
+                raise CASConflictError(f"execution {execution_id!r} was claimed during upgrade")
+            _sync_unentered_limits_envelope(connection, execution_id, cmd)
+            return True
 
     def _reap_in_transaction(self, connection, timestamp: float) -> list[str]:
         rows = connection.execute(

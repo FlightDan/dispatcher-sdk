@@ -6,6 +6,7 @@ from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import sys
@@ -16,6 +17,7 @@ from uuid import uuid4
 from ..application_budget import ApplicationBudget, BudgetError
 from ..execution_kernel import (RetryPolicy, ExecutionNotFoundError, EffectRecoveryRequiredError,
                                 CASConflictError, InvalidStateTransitionError)
+from ..execution_kernel.runtime import _ObservationCleanupPendingError
 from ..orchestrator import Orchestrator, OrchestratorHost, RevisionConflict
 from .bindings import BindingError, resolve_bindings
 from .defaults import agent_defaults
@@ -537,6 +539,12 @@ class _InvocationContext:
         self._custom_progress = 0
         self._rework_requested = False
         self._rework_feedback = None
+        # Controlled in-invocation step abort used by supervision
+        # ``cancel_and_retry``. It refuses further work in the current runtime
+        # step without revoking the invocation's own authority.
+        self._step_abort = threading.Event()
+        self._step_retry_budget = 1
+        self._step_retry_reason = None
         self._lock = threading.Lock()
         self.control_lock = threading.Lock()
         self.supervision_stop = threading.Event()
@@ -577,9 +585,37 @@ class _InvocationContext:
         """Read (and optionally acknowledge) supervision guidance messages for this invocation."""
         return self.app.supervision.pending_guidance(self.row["invocation_id"], consume=consume)
 
-    def cancelled(self):
+    def _step_retry_available(self):
+        with self._lock:
+            return self._step_retry_budget > 0 and not self._step_abort.is_set()
+
+    def _abort_step_for_retry(self, reason):
+        """Abort only the running step; the bounded retry runs in the same invocation."""
+        with self._lock:
+            if self._step_retry_budget <= 0:
+                return False
+            self._step_retry_budget -= 1
+            self._step_retry_reason = reason
+            self._step_abort.set()
+            return True
+
+    def _consume_step_retry(self):
+        with self._lock:
+            if not self._step_abort.is_set():
+                return None
+            self._step_abort.clear()
+            reason, self._step_retry_reason = self._step_retry_reason, None
+            return reason or "supervision requested a retry"
+
+    def _authority_cancelled(self):
+        """Like ``cancelled()`` but ignores a controlled supervision step abort."""
+        return self.cancelled(_include_step_abort=False)
+
+    def cancelled(self, *, _include_step_abort=True):
         # A host deadline can refuse more work, but cannot authorize a
         # Kernel result or establish durable clock continuity.
+        if _include_step_abort and self._step_abort.is_set():
+            return True
         if self.app._closing.is_set() or time.time() >= self.row["deadline"]:
             return True
         from .store import AgentStore
@@ -1096,11 +1132,12 @@ class AgentApp:
                 if str(orchestrator.runtime.kernel.db_path) == ":memory:":
                     raise ValueError("shared orchestrator runtime must use a durable SQLite database")
                 app_workers = self.spec.to_dict()["defaults"]["concurrency"]["application"]
+                host_workers = int(getattr(runtime_host, "worker_count", 0) or 0)
                 orchestrator.runtime.register_handlers(
                     {"agent": _execute_agent, "agent_controller": _execute_controller},
                     enable_managed_delivery=True,
-                    min_thread_workers=max(64, app_workers + 16),
-                    min_child_capacity=max(64, app_workers + 16),
+                    min_thread_workers=max(64, app_workers * 2 + 32, host_workers * 2 + app_workers + 16),
+                    min_child_capacity=max(64, app_workers * 2 + 32),
                 )
                 self.orchestrator = orchestrator
                 self.runtime = orchestrator.runtime
@@ -1527,14 +1564,29 @@ class AgentApp:
         except ValueError as exc:
             raise AgentConfigurationError("knowledge: invalid exact namespace grant") from exc
 
+    def _read_prompt_source(self, label, value):
+        """Read a soul/prompt file. Relative paths must stay inside ``base_dir``.
+
+        An absolute path is an explicit host declaration and is read as given.
+        """
+        path = Path(value)
+        if path.is_absolute():
+            return path.read_text(encoding="utf-8")
+        base = self.base_dir.resolve()
+        target = (base / path).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            raise AgentConfigurationError(f"{label}: relative path must stay inside base_dir") from None
+        return target.read_text(encoding="utf-8")
+
     def _capture_version(self, spec):
         sources = {}
         for role, config in spec.to_dict()["agents"].items():
             chunks = []
             for field in ("soul", "prompt"):
                 if config[field] is not None:
-                    path = Path(config[field])
-                    chunks.append((path if path.is_absolute() else self.base_dir / path).read_text(encoding="utf-8"))
+                    chunks.append(self._read_prompt_source(f"agents.{role}.{field}", config[field]))
             sources[role] = "\n\n".join(chunks)
         # Content comparison is performed by the control store. No derived
         # digest is required; edits in place still create a distinct version.
@@ -2118,6 +2170,8 @@ class AgentApp:
                 if self.store.plan(row["run_id"]) is None:
                     self._finish_sdk(row, terminal)
                 self._notify_invocation_wakeup()
+                if terminal in {"succeeded", "failed", "cancelled"}:
+                    self._cleanup_settled_invocation_workdirs(invocation_id=invocation_id)
 
     def _finish_sdk(self, row, terminal):
         self._finish_attempted_runs.add(row["run_id"])
@@ -2798,10 +2852,110 @@ class AgentApp:
             source = {"_observed_result": result} if getattr(self.store, "_terminal_hook", None) is not None else {}
             self.store.finish(row["invocation_id"], terminal, result, **source)
             self._notify_invocation_wakeup()
+            if terminal in {"succeeded", "failed", "cancelled"}:
+                self._cleanup_settled_invocation_workdirs(invocation_id=row["invocation_id"])
+
+    def _cleanup_settled_invocation_workdirs(
+        self,
+        *,
+        limit: int = 32,
+        invocation_id: str | None = None,
+    ) -> int:
+        """Bounded cleanup of settled per_task state_dir/invocations/<id>/ workdirs.
+
+        Only removes a directory once the invocation is terminal (succeeded,
+        failed, or cancelled), not a service/instance invocation, has no active
+        local resource owner, and all native/resource ownership receipts are
+        verified clean/released.
+        """
+        if self.store is None:
+            return 0
+        invocations_dir = self.state_dir / "invocations"
+        if not invocations_dir.is_dir() or invocations_dir.is_symlink():
+            return 0
+        try:
+            invocations_root = invocations_dir.resolve()
+        except OSError:
+            return 0
+        candidates: list[Path] = []
+        if invocation_id is not None:
+            if not invocation_id or "/" in invocation_id or "\\" in invocation_id or invocation_id in {".", ".."}:
+                return 0
+            candidate = invocations_dir / invocation_id
+            if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
+                candidates.append(candidate)
+        else:
+            scan_cap = max(1, int(limit)) * 4
+            try:
+                with os.scandir(invocations_dir) as it:
+                    for entry in it:
+                        if len(candidates) >= scan_cap:
+                            break
+                        try:
+                            if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                                candidates.append(Path(entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                return 0
+        if not candidates:
+            return 0
+        removed = 0
+        try:
+            with self.store.transaction(_read_only=True) as db:
+                tables = {
+                    str(r[0])
+                    for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                has_native = "agent_native_ownership" in tables
+                has_resource = "agent_resource_ownership" in tables
+                for target in candidates:
+                    if removed >= limit:
+                        break
+                    inv_id = target.name
+                    with self._resources_lock:
+                        if inv_id in self._local_resource_owners:
+                            continue
+                    try:
+                        if target.is_symlink() or target.parent.resolve() != invocations_root:
+                            continue
+                    except OSError:
+                        continue
+                    try:
+                        row = self.store.get(inv_id)
+                    except KeyError:
+                        continue
+                    if row["state"] not in {"succeeded", "failed", "cancelled"}:
+                        continue
+                    if row.get("service") is not None or _instance_binding(row) is not None:
+                        continue
+                    if has_native and db.execute(
+                        "SELECT 1 FROM agent_native_ownership WHERE invocation_id=? "
+                        "AND state NOT IN ('cleaned','not_launched') LIMIT 1",
+                        (inv_id,),
+                    ).fetchone() is not None:
+                        continue
+                    if has_resource and db.execute(
+                        "SELECT 1 FROM agent_resource_ownership WHERE invocation_id=? "
+                        "AND state != 'released' LIMIT 1",
+                        (inv_id,),
+                    ).fetchone() is not None:
+                        continue
+                    try:
+                        shutil.rmtree(target)
+                        removed += 1
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+        return removed
 
     def _release_local_resources(self, identity, context):
         with self._resource_retirement_lock:
-            return self._release_local_resources_admitted(identity, context)
+            released = self._release_local_resources_admitted(identity, context)
+        if released:
+            self._cleanup_settled_invocation_workdirs(invocation_id=identity["invocation_id"])
+        return released
 
     def _release_local_resources_admitted(self, identity, context):
         from .resource_ownership import ResourceCleanupUnknownError
@@ -3227,7 +3381,19 @@ class AgentApp:
                             # after them before handing control to a runtime.
                             if context.cancelled() or time.time() >= row["deadline"]:
                                 raise BudgetError("invocation authority or deadline ended")
-                            result = self.adapter.execute(request, context)
+                            try:
+                                result = self.adapter.execute(request, context)
+                            except Exception:
+                                retry_reason = context._consume_step_retry()
+                                if retry_reason is None:
+                                    raise
+                                result = None
+                            else:
+                                retry_reason = context._consume_step_retry()
+                            if retry_reason is not None:
+                                feedback = {"supervision_retry": retry_reason}
+                                step += 1
+                                continue
                     except OpenCodePrelaunchCancelledError as exc:
                         from .opencode import OpenCodeAdapter
                         base_adapter = unwrap_adapter(self.adapter)
@@ -3306,7 +3472,12 @@ class AgentApp:
                     feedback = {"feedback": verdict.feedback, "missing_outputs": sorted(missing)}
                     step += 1
             except Exception as exc:
-                from .opencode import OpenCodeError, OpenCodeConfigurationError, OpenCodePermissionError
+                from .opencode import (
+                    OpenCodeError,
+                    OpenCodeConfigurationError,
+                    OpenCodePermissionError,
+                    OpenCodeStartupError,
+                )
                 from .proxy import ProxyCleanupUnknownError
                 from .tools import ToolCleanupUnknownError
                 diagnostic = {"phase": "runtime", "type": type(exc).__name__,
@@ -3335,6 +3506,8 @@ class AgentApp:
                         exc.diagnostic_error = diagnostic_error
                     raise
                 self.store.diagnostic(invocation_id, diagnostic)
+                if isinstance(exc, OpenCodeStartupError) and step == 0:
+                    return {"outcome": "failed", "failure": {"code": "runtime_startup_failed", "type": type(exc).__name__}}
                 if (isinstance(exc, (OpenCodeConfigurationError, OpenCodePermissionError))
                         or isinstance(exc, OpenCodeError) and exc.error_type is not None):
                     # Only an explicit definite rejection settles an adapter
@@ -3421,6 +3594,9 @@ class AgentApp:
             for item in self.supervision.actions_for(intent["identity"]["invocation_id"])
             if item["incident_id"] == intent["incident_id"]
         }
+        # A later ``diagnose`` must still see a pending Intent, so earlier
+        # actions only resolve the Intent when no diagnose follows.
+        resolve = "diagnose" not in actions
         for action in actions:
             if action == "diagnose":
                 if intent["state"] == "pending" or action not in recorded_actions:
@@ -3434,6 +3610,7 @@ class AgentApp:
                     "inject_guidance",
                     {"reason": intent["reason"], "metrics": intent.get("metrics")},
                     guidance_message=msg,
+                    resolve_intent=resolve,
                 )
             elif action == "rework":
                 context._rework_requested = True
@@ -3442,10 +3619,11 @@ class AgentApp:
                     intent,
                     "rework",
                     {"reason": intent["reason"], "rework_route": context.row["config"].get("recovery", {}).get("rework")},
+                    resolve_intent=resolve,
                 )
             elif action == "escalate":
                 detail = {"reason": intent["reason"], "metrics": intent.get("metrics")}
-                self.supervision.record_action(intent, "escalate", detail)
+                self.supervision.record_action(intent, "escalate", detail, resolve_intent=resolve)
                 self.store.diagnostic(
                     context.row["invocation_id"],
                     {"phase": "supervision_escalation", "incident_id": intent["incident_id"], **detail},
@@ -3471,19 +3649,17 @@ class AgentApp:
                         pass
             elif action == "cancel_and_retry":
                 lease = context.kernel_context.lease
+                available = context._step_retry_available()
                 self.supervision.record_action(
                     intent,
                     "cancel_and_retry",
-                    {"execution_id": lease.execution_id, "reason": intent["reason"]},
+                    {"execution_id": lease.execution_id, "reason": intent["reason"],
+                     "mode": "step_abort_retry", "applied": available},
+                    resolve_intent=resolve,
                 )
-                try:
-                    self.runtime.cancel(
-                        lease.execution_id,
-                        expected_revision=snapshot.revision,
-                        reason="supervision_cancel_and_retry",
-                    )
-                except Exception:
-                    pass
+                if available:
+                    reason = intent["reason"]
+                    context._abort_step_for_retry(f"Supervision aborted the step ({reason}); retry it.")
 
     def _supervise(self, context, stop, preserve_on_stop=None):
         """Observe committed metrics; execute configured supervision actions."""
@@ -3497,7 +3673,7 @@ class AgentApp:
         try:
             while not stop.is_set():
                 snapshot = self.runtime.kernel.get(lease.execution_id)
-                active = (not context.cancelled() and time.time() < row["deadline"]
+                active = (not context._authority_cancelled() and time.time() < row["deadline"]
                     and snapshot.state == "running" and snapshot.attempt == lease.attempt
                     and snapshot.fence == lease.fence)
                 metrics_snap = (
@@ -3564,6 +3740,7 @@ class AgentApp:
                                 raise fence_error from start_error
                         raise
                 self._started = True
+                self._cleanup_settled_invocation_workdirs(limit=16)
             return self
 
     def _is_closed_or_stopping(self):
@@ -3593,12 +3770,18 @@ class AgentApp:
         if self._is_closed_or_stopping():
             raise RuntimeError("agent application is closed or stopping")
 
-    def _before_runtime_close_once(self):
-        with self._before_close_lock:
+    def _before_runtime_close_once(self, *, deadline: float | None = None):
+        if deadline is None:
+            self._before_close_lock.acquire()
+        elif not self._before_close_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise _ObservationCleanupPendingError("agent application cleanup remains in progress")
+        try:
             if self._before_close_ran:
                 return
+            self._before_runtime_close(deadline=deadline)
             self._before_close_ran = True
-        self._before_runtime_close()
+        finally:
+            self._before_close_lock.release()
 
     def _retain_foreground(self, owner):
         with self._lock:
@@ -3636,7 +3819,7 @@ class AgentApp:
         finally:
             self._close_lock.release()
 
-    def _before_runtime_close(self):
+    def _before_runtime_close(self, *, deadline: float | None = None):
         """Keep the Kernel alive until invocation and HTTP owners are quiescent.
 
         The host owns this callback and may wait beyond an individual close
@@ -3655,7 +3838,10 @@ class AgentApp:
                 foreground.stopping.set()
         quiesce_delay = .005
         while True:
-            if not self.coordination.wait_for_quiescence(.1):
+            wait_timeout = .1 if deadline is None else min(.1, max(0, deadline - time.monotonic()))
+            if not self.coordination.wait_for_quiescence(wait_timeout):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _ObservationCleanupPendingError("agent application cleanup remains pending")
                 continue
             cond = getattr(self, "_invocation_wakeup", None)
             if cond is not None:
@@ -3666,12 +3852,17 @@ class AgentApp:
             with self._lock:
                 foreground = self._foreground_owner
             if foreground is not None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _ObservationCleanupPendingError("agent application cleanup remains pending")
+                fg_wait = .05 if deadline is None else min(.05, max(0, deadline - time.monotonic()))
                 if cond is not None:
                     with cond:
                         if getattr(self, "_invocation_seq", 0) == seq:
-                            cond.wait(.05)
+                            cond.wait(fg_wait)
                 else:
-                    time.sleep(.05)
+                    time.sleep(fg_wait)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _ObservationCleanupPendingError("agent application cleanup remains pending")
                 continue
             # ToolServer owns one shared close initiation for its timer,
             # context manager and this host barrier. Initiate before waiting
@@ -3708,12 +3899,16 @@ class AgentApp:
                 resources = tuple(self._resources)
             if not all(self._quiescent_unknown_without_native(identity, context)
                        for identity, context in local_owners):
-                time.sleep(quiesce_delay)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _ObservationCleanupPendingError("agent application cleanup remains pending")
+                time.sleep(quiesce_delay if deadline is None else min(quiesce_delay, max(0, deadline - time.monotonic())))
                 quiesce_delay = min(.05, quiesce_delay * 2)
                 continue
             if (not all(getattr(resource, 'cleanup_complete', False) is True for resource in resources)
                     or not all(server.cleanup_complete for server in servers)):
-                time.sleep(quiesce_delay)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _ObservationCleanupPendingError("agent application cleanup remains pending")
+                time.sleep(quiesce_delay if deadline is None else min(quiesce_delay, max(0, deadline - time.monotonic())))
                 quiesce_delay = min(.05, quiesce_delay * 2)
                 continue
             # All cooperative producers have exited and their context registries
@@ -3728,7 +3923,9 @@ class AgentApp:
                         and {id(x) for x in resources} == {id(x) for x in self._resources}
                         and {id(x) for x in servers} == {id(x) for x in self._tool_servers}):
                     return
-            time.sleep(quiesce_delay)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _ObservationCleanupPendingError("agent application cleanup remains pending")
+            time.sleep(quiesce_delay if deadline is None else min(quiesce_delay, max(0, deadline - time.monotonic())))
             quiesce_delay = min(.05, quiesce_delay * 2)
 
     def _close_before(self, close_deadline):
@@ -3766,11 +3963,14 @@ class AgentApp:
             if not self.host.stop(timeout=max(0, close_deadline - time.monotonic())):
                 raise TimeoutError("SDK host cleanup is incomplete; application still owns its resources")
         else:
+            try:
+                self._before_runtime_close_once(deadline=close_deadline)
+            except _ObservationCleanupPendingError as exc:
+                raise TimeoutError("SDK runtime cleanup is incomplete; application still owns its resources") from exc
             if self._shared_hooks_installed and self._shared_runtime_host is not None:
                 self._shared_runtime_host.remove_progress_hook(self._pump)
                 self._shared_runtime_host.remove_before_runtime_close(self._before_runtime_close_once)
                 self._shared_hooks_installed = False
-            self._before_runtime_close_once()
         self._wait_for_late_close(close_deadline)
 
     def _wait_for_late_close(self, deadline):

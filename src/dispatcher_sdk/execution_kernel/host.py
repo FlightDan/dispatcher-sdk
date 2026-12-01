@@ -13,10 +13,40 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import inspect
 import math
+import sys
 import threading
 import time
 import weakref
 from typing import Any, Callable, Protocol
+
+_LIVE_RUNTIME_HOSTS: weakref.WeakSet[Any] = weakref.WeakSet()
+_INTERPRETER_EXITING = False
+
+
+def _stop_live_hosts_at_exit() -> None:
+    global _INTERPRETER_EXITING
+    _INTERPRETER_EXITING = True
+    for host in list(_LIVE_RUNTIME_HOSTS):
+        try:
+            with host._lock:
+                if (
+                    host._state in {"starting", "running"}
+                    and host._stop_started_at is None
+                    and not host._stop_event.is_set()
+                ):
+                    host._root_commit_fenced = True
+                    host._root_commit_condition.notify_all()
+                    host._stop_deadline = time.monotonic() + 2.0
+                    host._stop_event.set()
+                    host._wake_event.set()
+        except BaseException:
+            pass
+
+
+# Register AFTER importing concurrent.futures so threading._register_atexit LIFO
+# order unblocks live RuntimeHosts BEFORE concurrent.futures.thread._python_exit.
+if hasattr(threading, "_register_atexit"):
+    threading._register_atexit(_stop_live_hosts_at_exit)
 
 from .runtime import (InProcessRuntime, _ObservationCleanupPendingError, _UnpersistedDiagnosticsError,
                       _ThreadCompletionHandoffPendingError)
@@ -172,7 +202,7 @@ class RuntimeHost:
         retry_initial: float = 0.1,
         retry_max: float = 5.0,
         progress_hook: Callable[[], bool] | None = None,
-        before_runtime_close: Callable[[], None] | None = None,
+        before_runtime_close: Callable[..., Any] | None = None,
         idle_prune_min_age_seconds: float | None = 5.0,
         idle_prune_batch_limit: int = 256,
     ) -> None:
@@ -217,9 +247,10 @@ class RuntimeHost:
         if before_runtime_close is not None and not callable(before_runtime_close):
             raise TypeError("before_runtime_close must be callable or None")
         self.before_runtime_close = before_runtime_close
-        self._before_runtime_close_hooks: list[Callable[[], None]] = (
+        self._before_runtime_close_hooks: list[Callable[..., Any]] = (
             [] if before_runtime_close is None else [before_runtime_close]
         )
+        self._completed_before_runtime_close_hooks: list[Callable[..., Any]] = []
         self._before_runtime_close_error: BaseException | None = None
 
         self._lock = threading.RLock()
@@ -322,6 +353,7 @@ class RuntimeHost:
         self._stop_started_at: float | None = None
         self._stop_finished_at: float | None = None
         self._stop_timeout: float | None = None
+        self._stop_deadline: float | None = None
         self._stop_status = "not_started"
         self._stop_phases: dict[str, dict[str, Any]] = {
             name: {
@@ -348,6 +380,7 @@ class RuntimeHost:
             bind_runtime(runtime)
         self._stop_launcher = HostLauncher(fork_guard=self._lock)
         self._launcher_finalizer = weakref.finalize(self, self._stop_launcher.retire)
+        _LIVE_RUNTIME_HOSTS.add(self)
 
     @staticmethod
     def _positive_int(value: object, label: str) -> int:
@@ -895,14 +928,14 @@ class RuntimeHost:
             while hook in self._progress_hooks:
                 self._progress_hooks.remove(hook)
 
-    def add_before_runtime_close(self, hook: Callable[[], None]) -> None:
+    def add_before_runtime_close(self, hook: Callable[..., Any]) -> None:
         if not callable(hook):
             raise TypeError("before_runtime_close hook must be callable")
         with self._lock:
             if hook not in self._before_runtime_close_hooks:
                 self._before_runtime_close_hooks.append(hook)
 
-    def remove_before_runtime_close(self, hook: Callable[[], None]) -> None:
+    def remove_before_runtime_close(self, hook: Callable[..., Any]) -> None:
         with self._lock:
             while hook in self._before_runtime_close_hooks:
                 self._before_runtime_close_hooks.remove(hook)
@@ -1680,8 +1713,10 @@ class RuntimeHost:
                     with self._lock:
                         self._reconcile_runtime_close_submission_locked()
                         retry = self._shutdown_error is None
+                        retry_deadline = self._stop_deadline
                     if retry:
-                        self._close_runtime()
+                        if self._run_before_runtime_close_hooks(retry_deadline):
+                            self._close_runtime()
                 self._publish_shutdown_outcome()
             except BaseException as exc:
                 with self._lock:
@@ -1779,11 +1814,18 @@ class RuntimeHost:
     def _shutdown_resources(self, *, flush: bool = False) -> None:
         # Wait without the host lock: an exact commit owner may need it to
         # report completion. Bounded stop callers only join this owner up to
-        # their own deadline.
-        with self._lock:
-            if self._root_commit_handoff is not None:
-                self._root_commits_settled.clear()
-        self._root_commits_settled.wait()
+        # their own deadline. Keep strict blocking during active runs, yielding
+        # only at interpreter shutdown when an unconfirmed root commit remains.
+        while True:
+            with self._lock:
+                if self._root_commit_handoff is not None:
+                    self._root_commits_settled.clear()
+                if self._root_commits_settled.is_set():
+                    break
+                if (_INTERPRETER_EXITING or sys.is_finalizing()) and self._root_commit_unknown:
+                    break
+            if self._root_commits_settled.wait(0.05):
+                break
         with self._shutdown_lock:
             try:
                 self._shutdown_resources_impl(flush=flush)
@@ -1865,21 +1907,76 @@ class RuntimeHost:
                     self._finish_stop_phase("final_pump")
             else:
                 self._finish_stop_phase("final_pump", skipped=True)
-            close_hooks = self._effective_before_runtime_close_hooks()
-            if close_hooks:
-                try:
-                    for close_hook in close_hooks:
-                        close_hook()
-                except BaseException as exc:
-                    with self._lock:
-                        self._before_runtime_close_error = exc
-                        self._retain_shutdown_error_locked(exc)
-                        self._fail_locked()
-                    self._finish_stop_phase("runtime_close", error=exc)
-                    return
+            with self._lock:
+                close_deadline = self._stop_deadline
+            if not self._run_before_runtime_close_hooks(close_deadline):
+                return
             self._close_runtime()
 
-    def _effective_before_runtime_close_hooks(self) -> tuple[Callable[[], None], ...]:
+    def _is_before_runtime_close_hook_completed(self, hook: Callable[..., Any]) -> bool:
+        with self._lock:
+            for done in self._completed_before_runtime_close_hooks:
+                if done is hook:
+                    return True
+                try:
+                    if done == hook:
+                        return True
+                except BaseException:
+                    pass
+        return False
+
+    def _run_before_runtime_close_hooks(self, deadline: float | None) -> bool:
+        close_hooks = self._effective_before_runtime_close_hooks()
+        if not close_hooks:
+            return True
+        pending_hooks = [
+            hook for hook in close_hooks
+            if not self._is_before_runtime_close_hook_completed(hook)
+        ]
+        if not pending_hooks:
+            return True
+        try:
+            for close_hook in pending_hooks:
+                accepts_deadline = False
+                try:
+                    sig = inspect.signature(close_hook)
+                    accepts_deadline = (
+                        "deadline" in sig.parameters
+                        or any(
+                            param.kind is inspect.Parameter.VAR_KEYWORD
+                            for param in sig.parameters.values()
+                        )
+                    )
+                except (ValueError, TypeError):
+                    accepts_deadline = False
+                if accepts_deadline:
+                    close_hook(deadline=deadline)
+                else:
+                    close_hook()
+                with self._lock:
+                    self._completed_before_runtime_close_hooks.append(close_hook)
+        except _ObservationCleanupPendingError as exc:
+            with self._lock:
+                self._runtime_close_pending = exc
+                phase = self._stop_phases["runtime_close"]
+                if phase["started_at"] is None:
+                    phase["started_at"] = time.monotonic()
+                if phase["status"] == "not_started":
+                    phase["status"] = "in_progress"
+                phase["error_type"] = type(exc).__name__
+                phase["error_message"] = str(exc)
+            return False
+        except BaseException as exc:
+            with self._lock:
+                self._runtime_close_pending = None
+                self._before_runtime_close_error = exc
+                self._retain_shutdown_error_locked(exc)
+                self._fail_locked()
+            self._finish_stop_phase("runtime_close", error=exc)
+            return False
+        return True
+
+    def _effective_before_runtime_close_hooks(self) -> tuple[Callable[..., Any], ...]:
         with self._lock:
             hooks = list(self._before_runtime_close_hooks)
         direct = getattr(self, "before_runtime_close", None)
@@ -2309,10 +2406,12 @@ class RuntimeHost:
                     ):
                         all_clean = False
                     conn.commit()
-                except Exception:
+                except BaseException as exc:
                     all_clean = False
                     if conn.in_transaction:
                         conn.rollback()
+                    if not isinstance(exc, Exception):
+                        raise
         finally:
             lock.release()
         return removed, all_clean

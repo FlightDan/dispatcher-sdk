@@ -7,6 +7,7 @@ CAS before recording settlement evidence.
 from __future__ import annotations
 
 from contextlib import contextmanager, closing, nullcontext
+import errno
 import hashlib
 import json
 import math
@@ -1653,8 +1654,16 @@ class SettlementJournal:
         if self._readonly and (write or initialize or _write_profile):
             raise SettlementBindingError("settlement inspector is read-only")
         deadline = min(time.monotonic() + _positive(timeout_seconds, "timeout_seconds"), deadline_at) if deadline_at is not None else time.monotonic() + _positive(timeout_seconds, "timeout_seconds")
-        mode = "rwc" if initialize else "rw" if write else "ro"
-        uri = Path(self.path).as_uri() + "?mode=" + mode
+        try_rw_for_read = not write and not initialize and not self._readonly
+        if try_rw_for_read and os.path.exists(self.path):
+            try:
+                probe_fd = os.open(self.path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+                    try_rw_for_read = False
+            else:
+                os.close(probe_fd)
+        mode = "rwc" if initialize else ("rw" if (write or try_rw_for_read) else "ro")
         use_intent = self._intent_connection
         if (
             use_intent
@@ -1679,9 +1688,78 @@ class SettlementJournal:
             else nullcontext()
         )
         with gate:
-            connection = (_open_intent_connection(self.path, mode, deadline, maintenance_owner=self._maintenance_owner,
-                                                 expected_identity=self._legacy_identity, evidence=_evidence) if use_intent else
-                          sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None))
+            def _open_mode(target_mode: str) -> sqlite3.Connection:
+                if use_intent:
+                    return _open_intent_connection(
+                        self.path,
+                        target_mode,
+                        deadline,
+                        maintenance_owner=self._maintenance_owner,
+                        expected_identity=self._legacy_identity,
+                        evidence=_evidence,
+                    )
+                return sqlite3.connect(
+                    Path(self.path).as_uri() + "?mode=" + target_mode,
+                    uri=True,
+                    timeout=0,
+                    isolation_level=None,
+                )
+
+            def _is_readonly_fallback_error(exc: BaseException) -> bool:
+                if isinstance(exc, PermissionError):
+                    return True
+                if not isinstance(exc, sqlite3.OperationalError):
+                    return False
+                code = getattr(exc, "sqlite_errorcode", None)
+                msg = str(exc).lower()
+                return (
+                    code in (8, 1032, 14)
+                    or "readonly" in msg
+                    or "read-only" in msg
+                    or "permission" in msg
+                    or "unable to open" in msg
+                )
+
+            def _close_candidate(conn: sqlite3.Connection) -> None:
+                try:
+                    if use_intent:
+                        _close_intent_connection(conn)
+                    else:
+                        conn.close()
+                except BaseException:
+                    pass
+
+            if try_rw_for_read and mode == "rw":
+                connection = None
+                try:
+                    connection = _open_mode("rw")
+                    connection.row_factory = sqlite3.Row
+                    retry_sqlite_admission(
+                        lambda: connection.execute("PRAGMA trusted_schema=OFF"),
+                        deadline=deadline,
+                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
+                    )
+                    retry_sqlite_admission(
+                        lambda: connection.execute("PRAGMA query_only=ON"),
+                        deadline=deadline,
+                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
+                    )
+                    retry_sqlite_admission(
+                        lambda: connection.execute("BEGIN"),
+                        deadline=deadline,
+                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
+                    )
+                    connection.rollback()
+                except (sqlite3.OperationalError, PermissionError) as exc:
+                    if connection is not None:
+                        _close_candidate(connection)
+                    if not _is_readonly_fallback_error(exc):
+                        raise
+                    mode = "ro"
+                    connection = _open_mode("ro")
+            else:
+                connection = _open_mode(mode)
+
             def admit(operation, *, commit=False):
                 try:
                     return retry_sqlite_admission(operation, deadline=deadline,

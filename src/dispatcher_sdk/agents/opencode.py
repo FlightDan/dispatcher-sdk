@@ -20,7 +20,34 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+_STDLIB_SOCKET_MODULE = socket
+_STDLIB_SOCKET_CLASS = socket.socket
+_STDLIB_SOCKETPAIR = getattr(socket, 'socketpair', None)
+try:
+    import _socket as _STDLIB_C_SOCKET
+except ImportError:
+    _STDLIB_C_SOCKET = None
+
+_STDLIB_URLOPEN = urlopen
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
+
+
+def _open_local_url(req, *, timeout):
+    if urlopen is not _STDLIB_URLOPEN:
+        return urlopen(req, timeout=timeout)
+    return _LOOPBACK_OPENER.open(req, timeout=timeout)
+
+
+def _opencode_server_arguments(binary):
+    args = [binary, 'serve', '--hostname', '127.0.0.1', '--port', '0', '--pure']
+    if os.name == 'nt' and Path(binary).suffix.lower() in ('.cmd', '.bat'):
+        comspec = os.environ.get('COMSPEC') or shutil.which('cmd.exe')
+        if not comspec:
+            raise OpenCodeConfigurationError('Windows cmd.exe not found')
+        return [str(Path(comspec).resolve()), '/d', '/s', '/c', *args]
+    return args
 
 from .runtime import RuntimeRequest, RuntimeResult
 from .proxy import (MeteredProxy, ProxyCleanupUnknownError, _ProxyStartup,
@@ -323,6 +350,10 @@ class OpenCodeCancelledError(OpenCodeError):
     pass
 
 
+class OpenCodeStartupError(OpenCodeError):
+    """A failure during native guard/server startup before message submission."""
+
+
 def _windows_guard_connection(listener, token, deadline, cancelled, endpoints=None):
     """Authenticate one guard under a single finite startup window."""
     end = time.monotonic() + min(5, max(0, deadline - time.time()))
@@ -363,22 +394,22 @@ def _windows_guard_connection(listener, token, deadline, cancelled, endpoints=No
             except socket.timeout:
                 continue
             if not block:
-                raise OpenCodeError('native guard closed before authentication')
+                raise OpenCodeStartupError('native guard closed before authentication')
             data.extend(block)
             if len(data) > 4096:
-                raise OpenCodeError('invalid native guard authentication')
+                raise OpenCodeStartupError('invalid native guard authentication')
             if b'\n' not in data:
                 continue
             line, extra = bytes(data).split(b'\n', 1)
             try:
                 hello = json.loads(line)
             except (ValueError, UnicodeError):
-                raise OpenCodeError('invalid native guard authentication') from None
+                raise OpenCodeStartupError('invalid native guard authentication') from None
             if (extra or type(hello) is not dict or set(hello) != {'hello_token'}
                     or type(hello['hello_token']) is not str
                     or not hello['hello_token'].isascii()
                     or not secrets.compare_digest(hello['hello_token'], token)):
-                raise OpenCodeError('invalid native guard authentication')
+                raise OpenCodeStartupError('invalid native guard authentication')
             result, control = control, None
             return result
     finally:
@@ -392,7 +423,7 @@ def _guard_ready(control, operation, deadline, cancelled):
     end = time.monotonic() + min(5, max(0, deadline - time.time()))
     payload = (json.dumps(operation, separators=(',', ':'), allow_nan=False) + '\n').encode()
     if len(payload) > 32768:
-        raise OpenCodeError('native guard operation is too large')
+        raise OpenCodeStartupError('native guard operation is too large')
 
     def check():
         if cancelled():
@@ -410,7 +441,7 @@ def _guard_ready(control, operation, deadline, cancelled):
         except socket.timeout:
             continue
         if not count:
-            raise OpenCodeError('native guard closed before ready')
+            raise OpenCodeStartupError('native guard closed before ready')
         offset += count
     data = bytearray()
     while True:
@@ -420,19 +451,19 @@ def _guard_ready(control, operation, deadline, cancelled):
         except socket.timeout:
             continue
         if not block:
-            raise OpenCodeError('native guard closed before ready')
+            raise OpenCodeStartupError('native guard closed before ready')
         data.extend(block)
         if len(data) > 32768:
-            raise OpenCodeError('invalid native guard ready message')
+            raise OpenCodeStartupError('invalid native guard ready message')
         if b'\n' not in data:
             continue
         line, extra = bytes(data).split(b'\n', 1)
         try:
             ready = json.loads(line)
         except (ValueError, UnicodeError):
-            raise OpenCodeError('invalid native guard ready message') from None
+            raise OpenCodeStartupError('invalid native guard ready message') from None
         if extra or type(ready) is not dict or set(ready) != {'ready'} or ready['ready'] is not True:
-            raise OpenCodeError('native guard did not become ready')
+            raise OpenCodeStartupError('native guard did not become ready')
         return
 
 
@@ -707,8 +738,10 @@ class OpenCodeAdapter:
         binary = shutil.which(self.executable)
         if not binary:
             raise OpenCodeConfigurationError('OpenCode executable not found')
+        binary = str(Path(binary).resolve())
         if not (sys.platform.startswith('linux') or os.name == 'nt'):
             raise OpenCodeConfigurationError('durable native process cleanup requires Linux or Windows')
+        _opencode_server_arguments(binary)
         if context.cancelled():
             _raise_prelaunch_cancel(context)
         if time.time() >= request.deadline:
@@ -858,7 +891,7 @@ class OpenCodeAdapter:
             data = None if body is None else json.dumps(body).encode()
             req = Request(base + path, data=data, method=method,
                           headers={'Authorization': 'Basic ' + auth, 'Content-Type': 'application/json'})
-            with urlopen(req, timeout=timeout) as response:
+            with _open_local_url(req, timeout=timeout) as response:
                 return json.load(response)
 
         startup_cancelled = getattr(context, 'native_startup_cancelled', None)
@@ -886,7 +919,7 @@ class OpenCodeAdapter:
             endpoints.track(control)
             endpoints.track(guard_control)
             try:
-                arguments = [binary, 'serve', '--hostname', '127.0.0.1', '--port', '0', '--pure']
+                arguments = _opencode_server_arguments(binary)
                 if os.name == 'nt':
                     token = secrets.token_urlsafe(32)
                     acquisition = endpoints.begin_acquire()
@@ -950,7 +983,7 @@ class OpenCodeAdapter:
                 if time.time() >= request.deadline:
                     raise OpenCodeTimeoutError('server startup deadline exceeded')
                 if process.poll() is not None:
-                    raise OpenCodeError('OpenCode server exited during startup', code=process.returncode)
+                    raise OpenCodeStartupError('OpenCode server exited during startup', code=process.returncode)
                 try:
                     base = 'http://127.0.0.1:' + str(output.get(timeout=.1))
                 except queue.Empty:
@@ -961,7 +994,7 @@ class OpenCodeAdapter:
                 if time.time() >= request.deadline:
                     raise OpenCodeTimeoutError('server startup deadline exceeded')
                 if process.poll() is not None:
-                    raise OpenCodeError('OpenCode server exited during startup', code=process.returncode)
+                    raise OpenCodeStartupError('OpenCode server exited during startup', code=process.returncode)
                 try:
                     health = http('GET', '/global/health', timeout=min(1, max(.05, request.deadline - time.time())))
                     if health.get('healthy'):
@@ -972,7 +1005,7 @@ class OpenCodeAdapter:
                 created = http('POST', '/session', {})
                 session = created.get('id')
                 if not isinstance(session, str) or not session:
-                    raise OpenCodeError('server did not return a session ID')
+                    raise OpenCodeStartupError('server did not return a session ID')
             context.bind_session(session)
             if context.cancelled():
                 raise OpenCodeCancelledError('execution cancelled')
@@ -1069,11 +1102,13 @@ class OpenCodeAdapter:
         except HTTPError as exc:
             if exc.code in (401, 403):
                 raise OpenCodePermissionError('OpenCode rejected the request') from exc
+            if not submitted and not submit_entered.is_set():
+                raise OpenCodeStartupError('OpenCode API request failed', code=exc.code) from exc
             raise OpenCodeError('OpenCode API request failed', code=exc.code) from exc
         except (OSError, URLError) as exc:
-            if submitted:
+            if submitted or submit_entered.is_set():
                 raise OpenCodeUnknownResultError('OpenCode transport failed after submission') from exc
-            raise OpenCodeError('OpenCode process or transport failed') from exc
+            raise OpenCodeStartupError('OpenCode process or transport failed') from exc
         finally:
             try:
                 if session_observed:
@@ -1148,8 +1183,43 @@ def _prepare_guard_control(context, operation, windows, endpoints=None):
                 raise
         acquisition = None if endpoints is None else endpoints.begin_acquire()
         pair = None
+        raw_a = raw_b = None
+        sock_a = sock_b = None
+        use_direct_socketpair = (
+            _STDLIB_C_SOCKET is not None
+            and hasattr(_STDLIB_C_SOCKET, 'socketpair')
+            and socket is _STDLIB_SOCKET_MODULE
+            and getattr(socket, 'socket', None) is _STDLIB_SOCKET_CLASS
+            and getattr(socket, 'socketpair', None) is _STDLIB_SOCKETPAIR
+        )
         try:
-            pair = socket.socketpair()
+            if use_direct_socketpair:
+                family = getattr(socket, 'AF_UNIX', socket.AF_INET)
+                sock_type = socket.SOCK_STREAM
+                proto = 0
+                try:
+                    raw_a, raw_b = _STDLIB_C_SOCKET.socketpair(family, sock_type, proto)
+                except OSError:
+                    if endpoints is not None:
+                        endpoints.finish_acquire(acquisition)
+                    raise
+                fd_a = raw_a.detach()
+                try:
+                    sock_a = socket.socket(family, sock_type, proto, fileno=fd_a)
+                except BaseException:
+                    os.close(fd_a)
+                    raise
+                raw_a = None
+                fd_b = raw_b.detach()
+                try:
+                    sock_b = socket.socket(family, sock_type, proto, fileno=fd_b)
+                except BaseException:
+                    os.close(fd_b)
+                    raise
+                raw_b = None
+                pair = (sock_a, sock_b)
+            else:
+                pair = socket.socketpair()
             if endpoints is not None:
                 endpoints.track_control_socket(pair[0])
                 endpoints.track_control_socket(pair[1])
@@ -1157,7 +1227,16 @@ def _prepare_guard_control(context, operation, windows, endpoints=None):
             return pair
         except BaseException as original:
             errors = []
-            for endpoint in (() if pair is None else pair):
+            for raw in (raw_a, raw_b):
+                if raw is not None:
+                    try:
+                        raw.close()
+                    except BaseException as error:
+                        errors.append(error)
+            cleanup_targets = (() if pair is None else pair)
+            if not cleanup_targets and (sock_a is not None or sock_b is not None):
+                cleanup_targets = tuple(item for item in (sock_a, sock_b) if item is not None)
+            for endpoint in cleanup_targets:
                 try:
                     _close_native_endpoint(endpoint, original, endpoints, returned=True)
                 except BaseException as error:

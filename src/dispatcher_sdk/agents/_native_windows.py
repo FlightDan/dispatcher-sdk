@@ -7,6 +7,8 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -28,6 +30,11 @@ class NativeJob:
             raise RuntimeError('native Windows required')
         if not argv or any(type(arg) is not str or not arg for arg in argv):
             raise ValueError('server argv must contain nonempty strings')
+        if Path(argv[0]).suffix.lower() in ('.cmd', '.bat'):
+            comspec = os.environ.get('COMSPEC') or shutil.which('cmd.exe')
+            if not comspec:
+                raise FileNotFoundError('Windows cmd.exe not found')
+            argv = [str(Path(comspec).resolve()), '/d', '/s', '/c', *argv]
         import msvcrt
         api = self.api = _WinAPI()
         dll = api.dll
@@ -36,6 +43,7 @@ class NativeJob:
         attributes = None
         initialized = False
         handles = []
+        process_possibly_created = False
         try:
             self.job = dll.CreateJobObjectW(None, None)
             api.check(self.job, 'CreateJobObjectW')
@@ -72,15 +80,29 @@ class NativeJob:
                 startup.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
                 startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError = handles
                 startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
-                command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
-                api.check(dll.CreateProcessW(argv[0], command, None, None, True,
+                if Path(argv[0]).name.lower() in ('cmd.exe', 'cmd') and argv[1:4] == ['/d', '/s', '/c']:
+                    inner = subprocess.list2cmdline(argv[4:])
+                    cmdline = f'"{argv[0]}" /d /s /c "{inner}"'
+                else:
+                    cmdline = subprocess.list2cmdline(argv)
+                command = ctypes.create_unicode_buffer(cmdline)
+                process_possibly_created = True
+                created = dll.CreateProcessW(argv[0], command, None, None, True,
                     _CREATE_SUSPENDED | _EXTENDED_STARTUPINFO_PRESENT | _CREATE_NO_WINDOW,
-                    None, None, ctypes.byref(startup), ctypes.byref(self.process)), 'CreateProcessW')
+                    None, None, ctypes.byref(startup), ctypes.byref(self.process))
+                if not created:
+                    process_possibly_created = False
+                api.check(created, 'CreateProcessW')
             assigned = wintypes.BOOL()
             api.check(dll.IsProcessInJob(self.process.hProcess, self.job, ctypes.byref(assigned)), 'IsProcessInJob')
             if not assigned.value:
                 raise RuntimeError('native server was not assigned to its Job')
-        except BaseException:
+        except BaseException as exc:
+            try:
+                if not process_possibly_created:
+                    setattr(exc, '_native_precreation_failure', True)
+            except BaseException:
+                pass
             self.close()
             raise
         finally:

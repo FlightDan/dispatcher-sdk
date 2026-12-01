@@ -283,6 +283,7 @@ class InProcessRuntime:
         })
         self._historical_registry_revisions: set[str] = set()
         self._historical_handler_revisions: set[str] = set()
+        self._historical_thread_handler_revisions: set[str] = set()
         self.max_thread_workers = max_thread_workers
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
@@ -2595,6 +2596,10 @@ class InProcessRuntime:
                 updated[key] = fn
             self._historical_registry_revisions.add(self.registry_revision)
             self._historical_handler_revisions.update(self.handler_revisions.values())
+            for existing_key, existing_rev in self.handler_revisions.items():
+                existing_handler = self.handlers.get(existing_key)
+                if existing_handler is not None and handler_isolation(existing_handler, self.isolation_mode) == "thread":
+                    self._historical_thread_handler_revisions.add(existing_rev)
             self.handlers = MappingProxyType(updated)
             self.registry_revision = registry_revision(self.handlers)
             self.handler_revisions = MappingProxyType({
@@ -3431,13 +3436,37 @@ class InProcessRuntime:
             deadline_at=deadline_at,
         )
 
-    def _accepted_claim_revisions(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys((
+    def _accepted_claim_revisions(self, *, include_thread: bool = True) -> tuple[str, ...]:
+        if include_thread:
+            return tuple(dict.fromkeys((
+                self.registry_revision,
+                *getattr(self, "_historical_registry_revisions", ()),
+                *self.handler_revisions.values(),
+                *getattr(self, "_historical_handler_revisions", ()),
+            )))
+        thread_revs = {
+            rev for key, rev in self.handler_revisions.items()
+            if key in self.handlers and handler_isolation(self.handlers[key], self.isolation_mode) == "thread"
+        }
+        thread_revs.update(getattr(self, "_historical_thread_handler_revisions", ()))
+        candidates = (
             self.registry_revision,
             *getattr(self, "_historical_registry_revisions", ()),
             *self.handler_revisions.values(),
             *getattr(self, "_historical_handler_revisions", ()),
-        )))
+        )
+        return tuple(dict.fromkeys(rev for rev in candidates if rev not in thread_revs))
+
+    def _has_available_thread_slot(self, *, child: bool = False) -> bool:
+        self._release_completed_thread_slots()
+        with self._thread_lock:
+            if self._closed or self._thread_slots is None:
+                return False
+            slots = self._child_thread_slots if child else self._thread_slots
+            if slots.acquire(blocking=False):
+                slots.release()
+                return True
+            return False
 
     def _binding_matches(self, command: ExecutionCommandV2) -> bool:
         historical_registries = getattr(self, "_historical_registry_revisions", ())
@@ -5863,7 +5892,7 @@ class InProcessRuntime:
         try:
             try:
                 with self._thread_lock:
-                    if self._closed:
+                    if self._closed or self._stop_requested.is_set() or self._stop_event.is_set():
                         active.clear()
                         raise RuntimeError("runtime is closed")
                     self._thread_authorities.add(active)
@@ -5904,7 +5933,7 @@ class InProcessRuntime:
             # Future completion proves the callable has returned or was
             # cancelled before it started; an unreturned Future stays unknown.
             future.add_done_callback(worker_finished)
-        except BaseException:
+        except BaseException as exc:
             if not slot_ownership[0]:
                 reserved_completion_owner.revoked = True
                 try:
@@ -5917,8 +5946,19 @@ class InProcessRuntime:
                         pass
                 finally:
                     try:
+                        shutdown_rejected = (
+                            future is None
+                            and isinstance(exc, RuntimeError)
+                            and getattr(executor, "_shutdown", False) is True
+                            and (self._closed or self._stop_requested.is_set() or self._stop_event.is_set())
+                            and not started.is_set()
+                        )
                         if future is not None and future.cancelled():
                             worker_finished(future)
+                        elif shutdown_rejected:
+                            unsubmitted: Future[Any] = Future()
+                            unsubmitted.cancel()
+                            worker_finished(unsubmitted)
                         else:
                             if late_handoff is not None and future is not None:
                                 late_handoff['future'] = future
@@ -6903,7 +6943,14 @@ class InProcessRuntime:
                     blocked, exclusions = self._diagnostic_claim_exclusions(execution_id)
                     if blocked:
                         return last_rejected
-                    revisions = self._accepted_claim_revisions()
+                    include_thread = True
+                    if (
+                        execution_id is None
+                        and self.isolation_mode == "process"
+                        and self._thread_slots is not None
+                    ):
+                        include_thread = self._has_available_thread_slot(child=targeted_child)
+                    revisions = self._accepted_claim_revisions(include_thread=include_thread)
                     predicate = revisions
                     stored = self._budget_scan_continuation
                     if execution_id is None and stored is not None and stored[0] != predicate:
@@ -7000,13 +7047,18 @@ class InProcessRuntime:
                         self._ensure_thread_pool()
                         slot_semaphore = self._acquire_thread_slot(child=targeted_child, force_thread=True)
                         if not slot_semaphore:
-                            if self._delivery_activation is None:
+                            can_retract = (
+                                self._delivery_activation is None
+                                or getattr(self, "_last_delivery_intent_registered", None) != gen_key
+                            )
+                            if can_retract:
                                 try:
                                     self.kernel._release_unentered_claim(
                                         running_lease,
                                         max_control_redeliveries=max(1, self.max_control_redeliveries),
                                         delay_seconds=0.05,
                                         reason={"code": "thread_pool_busy"},
+                                        retract_completion_admission=self._delivery_activation is not None,
                                         timeout_seconds=.25,
                                     )
                                 except Exception:

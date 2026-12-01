@@ -124,17 +124,20 @@ def configure_sqlite_connection(
 
 
 def _fsync_file_if_present(path: Path) -> None:
-    if os.name != "posix" or not path.exists():
+    if not path.exists():
         return
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    if os.name == "nt":
+        flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+    elif os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    else:
+        return
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except FileNotFoundError:
         return
     try:
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         os.close(fd)
 

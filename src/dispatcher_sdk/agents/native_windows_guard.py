@@ -61,7 +61,12 @@ def main():
             message = None
         if message == {'start': True} and time.time() < operation['deadline']:
             launch_attempted = True
-            job = NativeJob(sys.argv[2:])
+            try:
+                job = NativeJob(sys.argv[2:])
+            except BaseException as exc:
+                if isinstance(exc, FileNotFoundError) or getattr(exc, '_native_precreation_failure', False):
+                    launch_attempted = False
+                raise
             job.resume()
             control.setblocking(False)
             with selectors.DefaultSelector() as selector:
@@ -78,7 +83,8 @@ def main():
             finally:
                 job.close()
         elif operation is not None and not launch_attempted:
-            # No child launch was attempted. The guard owns no native tree.
+            # No child launch was attempted, or CreateProcessW deterministically
+            # created no process. The guard owns no native tree.
             _receipt(operation)
     return 0
 

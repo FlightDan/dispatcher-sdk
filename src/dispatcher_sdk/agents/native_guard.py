@@ -109,6 +109,7 @@ def main():
     operation = None
     server = None
     subreaper_ready = False
+    launch_attempted = False
     try:
         operation = _read_message(control)
         _enable_subreaper()
@@ -121,6 +122,7 @@ def main():
             message = None
         control.setblocking(False)
         if message == {'start': True} and time.time() < operation['deadline']:
+            launch_attempted = True
             server = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, close_fds=True)
             selector = selectors.DefaultSelector()
             try:
@@ -133,8 +135,9 @@ def main():
                 selector.close()
     finally:
         control.close()
-        # Refuse to manufacture cleanup if subreaper establishment failed.
-        if subreaper_ready and _cleanup(time.monotonic() + 5):
+        # Refuse to manufacture cleanup if subreaper establishment failed after
+        # a spawn attempt. If launch was never attempted, no child was spawned.
+        if operation is not None and (not launch_attempted or (subreaper_ready and _cleanup(time.monotonic() + 5))):
             _receipt(operation)
     return 0
 

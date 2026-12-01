@@ -115,7 +115,8 @@ def _new_storage_report(path: str | Path, check: StorageInspectionCheck) -> dict
 
 def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None,
                      check: StorageInspectionCheck, budget: InspectionBudget,
-                     snapshot_name: str = "main") -> dict[str, Any]:
+                     snapshot_name: str = "main",
+                     _extra_handler_bindings: Mapping[Any, Handler] | None = None) -> dict[str, Any]:
     report = _new_storage_report(path, check)
     if not report["exists"]:
         report["checks"]["schema"] = "not_applicable"
@@ -126,6 +127,7 @@ def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None
     normalized = None
     full_revision = None
     bindings: dict[tuple[str, int], str] = {}
+    extra_bindings: dict[tuple[str, int], str] = {}
     budget.emit("storage", "started", snapshot=snapshot_name, path=report["path"], check=check)
     try:
         budget.check()
@@ -138,6 +140,13 @@ def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None
                 budget.check()
                 bindings[key] = handler_revision(normalized, *key)
                 budget.check()
+            if _extra_handler_bindings:
+                extra_normalized = normalize_handlers(_extra_handler_bindings)
+                for key in extra_normalized:
+                    if key not in normalized:
+                        budget.check()
+                        extra_bindings[key] = handler_revision(extra_normalized, *key)
+                        budget.check()
         with _read_only(path, timeout=budget.sqlite_timeout_seconds) as connection:
             budget.install(connection)
             connection.execute("BEGIN")
@@ -305,8 +314,10 @@ def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None
                 budget.check()
                 command = ExecutionCommandV2.from_json(text)
                 budget.check()
-                if command.registry_revision == full_revision or command.registry_revision == bindings.get(
-                        (command.handler_id, command.handler_contract_version)):
+                key = (command.handler_id, command.handler_contract_version)
+                if (command.registry_revision == full_revision
+                        or command.registry_revision == bindings.get(key)
+                        or (key in extra_bindings and command.registry_revision == extra_bindings[key])):
                     return
                 report["binding_mismatch_count"] += 1
                 if len(report["binding_mismatches"]) < 100:
@@ -396,6 +407,19 @@ def inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None 
         raise ValueError("check must be 'schema', 'bindings', or 'full'")
     budget = InspectionBudget(timeout_seconds, progress)
     return _inspect_storage(path, handlers=handlers, check=check, budget=budget)
+
+
+def _inspect_dispatcher_storage(path: str | Path, *, handlers: Mapping[Any, Handler],
+                                mounted_bindings: Mapping[Any, Handler],
+                                timeout_seconds: float | None = None) -> dict[str, Any]:
+    budget = InspectionBudget(timeout_seconds, None)
+    return _inspect_storage(
+        path,
+        handlers=handlers,
+        check="bindings",
+        budget=budget,
+        _extra_handler_bindings=mounted_bindings,
+    )
 
 
 @contextmanager

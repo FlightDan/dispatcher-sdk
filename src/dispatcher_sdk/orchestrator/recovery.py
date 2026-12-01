@@ -18,7 +18,7 @@ from ..execution_kernel.sandbox import validate_sandbox_schema
 from ..storage import _read_only
 from ..content import decode_value, encode_value
 from .contracts import (CommandConflict, OrchestrationError, RevisionConflict,
-                        TERMINAL, canonical, clone, digest,
+                        TERMINAL, canonical, check_application_state_size, clone, digest,
                         identifier, integer, validate_operation)
 from .types import RunSnapshot
 
@@ -497,6 +497,9 @@ class RecoveryMixin:
         else:
             target_deployment = clone(target_deployment)
         deployment_json = _json(target_deployment, "target_deployment")
+        if application_state is not _UNSET:
+            application_state = clone(application_state)
+            check_application_state_size(application_state, getattr(self, "_max_application_state_bytes", None))
         authorization = cancellation_authorization if cancellation_authorization is not None else authorization
         if authorization is not None:
             if not isinstance(authorization, dict):

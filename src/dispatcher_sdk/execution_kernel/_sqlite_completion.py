@@ -14,6 +14,7 @@ import uuid
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext
 
+from ._managed_claims import claim_counter_mirror_access, unlimited_adoption
 from ._sqlite_base import encode_json
 from .budget import BudgetClockUnknownError, BudgetEnvelope, ClockCheckpoint, sample_clock
 from .contracts import (
@@ -34,6 +35,21 @@ from .errors import (
 )
 from .settlement import _COMMITTED_SETTLEMENT_PHASE
 from .transitions import TERMINAL_STATES, reduce_state
+
+
+@contextmanager
+def _retract_completion_admission_access(connection, authorizer):
+    def authorize(action, first, second, database, source):
+        if (action == sqlite3.SQLITE_DELETE and first == "kernel_completion_admissions"
+                and database == "main" and source is None):
+            return sqlite3.SQLITE_OK
+        return authorizer(action, first, second, database, source)
+
+    connection.set_authorizer(authorize)
+    try:
+        yield
+    finally:
+        connection.set_authorizer(authorizer)
 
 
 class _RuntimeCompletionOwner:
@@ -2823,6 +2839,7 @@ class ExecutionCompletionMixin:
         delay_seconds: float,
         reason: dict[str, Any],
         supervisor_not_invoked: bool = False,
+        retract_completion_admission: bool = False,
         timeout_seconds: float | None = 0.1,
     ) -> ExecutionSnapshot | None:
         """Requeue a claimed execution whose handler code never started, without consuming retry attempts."""
@@ -2840,6 +2857,17 @@ class ExecutionCompletionMixin:
                 "SELECT 1 FROM kernel_effects WHERE execution_id = ? LIMIT 1",
                 (lease.execution_id,),
             ).fetchone() is not None:
+                return None
+            if connection.execute(
+                "SELECT 1 FROM kernel_completion_intents WHERE execution_id = ? AND attempt = ? AND fence = ? LIMIT 1",
+                (lease.execution_id, lease.attempt, lease.fence),
+            ).fetchone() is not None:
+                return None
+            has_admission = connection.execute(
+                "SELECT 1 FROM kernel_completion_admissions WHERE execution_id = ? AND attempt = ? AND fence = ? LIMIT 1",
+                (lease.execution_id, lease.attempt, lease.fence),
+            ).fetchone() is not None
+            if has_admission and not retract_completion_admission:
                 return None
             limits = connection.execute(
                 "SELECT entry_state, entry_attempt, entry_fence FROM kernel_execution_limits WHERE execution_id = ?",
@@ -2895,6 +2923,31 @@ class ExecutionCompletionMixin:
                     "entry_attempt = NULL, entry_fence = NULL WHERE execution_id = ?",
                     (lease.execution_id,),
                 )
+            if has_admission and retract_completion_admission:
+                with _retract_completion_admission_access(connection, self._authorizer):
+                    connection.execute(
+                        "DELETE FROM kernel_completion_admissions WHERE execution_id = ? AND attempt = ? AND fence = ?",
+                        (lease.execution_id, lease.attempt, lease.fence),
+                    )
+            authority = connection.execute(
+                f"SELECT m.run_id,{unlimited_adoption('m.run_id')},c.claims_used "
+                "FROM kernel_managed_executions AS m JOIN kernel_run_controls AS c ON c.run_id=m.run_id "
+                "WHERE m.execution_id=?",
+                (lease.execution_id,),
+            ).fetchone()
+            if authority is not None and authority[2] > 0:
+                assignments = "claims_used=claims_used-1"
+                predicate = "claims_used > 0"
+                access = nullcontext()
+                if authority[1]:
+                    assignments += ",max_claims=claims_used-1"
+                    predicate += " AND max_claims=claims_used"
+                    access = claim_counter_mirror_access(connection, self._authorizer)
+                with access:
+                    connection.execute(
+                        f"UPDATE kernel_run_controls SET {assignments} WHERE run_id=? AND {predicate}",
+                        (authority[0],),
+                    )
             reduce_state(
                 row["state"],
                 "retry",

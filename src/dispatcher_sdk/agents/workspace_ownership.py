@@ -84,6 +84,7 @@ class WorkspaceOwnership:
             os.close(fd)
         self._db_path = db_path
         with self._connect(5) as db:
+            db.execute('PRAGMA journal_mode=WAL')
             db.execute('BEGIN IMMEDIATE')
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1):
@@ -112,6 +113,8 @@ class WorkspaceOwnership:
     def _connect(self, timeout):
         db = sqlite3.connect(self._db_path, timeout=max(0, timeout))
         try:
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA synchronous=FULL')
             with db:
                 yield db
         finally:
@@ -287,7 +290,29 @@ class WorkspaceOwnership:
             held = self._held.get(key)
             if self._closed or held is None or held[0] != roots or len(held[1]) != len(roots):
                 return False
-            db = sqlite3.connect(self._db_path.as_uri() + '?mode=ro', uri=True, timeout=1)
+            try:
+                db = sqlite3.connect(self._db_path.as_uri() + '?mode=rw', uri=True, timeout=1)
+                db.execute('PRAGMA trusted_schema=OFF')
+                db.execute('PRAGMA query_only=ON')
+                db.execute('BEGIN')
+            except (sqlite3.OperationalError, PermissionError) as exc:
+                if 'db' in locals():
+                    try:
+                        if db.in_transaction:
+                            db.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+                msg = str(exc).lower()
+                if not isinstance(exc, PermissionError) and 'readonly' not in msg and 'read-only' not in msg and 'permission' not in msg:
+                    raise
+                db = sqlite3.connect(self._db_path.as_uri() + '?mode=ro', uri=True, timeout=1)
+                db.execute('PRAGMA trusted_schema=OFF')
+                db.execute('PRAGMA query_only=ON')
+                db.execute('BEGIN')
             try:
                 rows = db.execute(
                     'SELECT r.id,r.path,o.state_dir,o.identity,o.roots '
@@ -296,6 +321,8 @@ class WorkspaceOwnership:
                     (key, self.state),
                 ).fetchall()
             finally:
+                if db.in_transaction:
+                    db.rollback()
                 db.close()
             if ([row[1] for row in rows] != list(roots)
                     or any(row[2:] != (self.state, key, root_data) for row in rows)):

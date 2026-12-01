@@ -7,6 +7,7 @@ from contextlib import ExitStack
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -25,7 +26,7 @@ from .orchestrator.contracts import (
     digest,
     identifier,
 )
-from .storage import inspect_storage
+from .storage import _inspect_dispatcher_storage, inspect_storage
 from ._inspection import InspectionBudget, InspectionBudgetExceeded
 from .observability.journal import _json_size
 
@@ -266,8 +267,14 @@ class Dispatcher:
         retention_policy: Any = None,
         idle_prune_min_age_seconds: float | None = 5.0,
         max_application_state_bytes: int | None = MAX_APPLICATION_STATE_BYTES,
+        agents: Any = None,
     ) -> None:
-        if str(path) == ":memory:":
+        raw_path = path if type(path) is str else os.fspath(path)
+        if not isinstance(raw_path, str):
+            raise TypeError("path must be a str or os.PathLike[str]")
+        if not raw_path:
+            raise ValueError("path must be non-empty")
+        if raw_path == ":memory:":
             raise ValueError("Dispatcher requires a durable SQLite file")
         if retention_policy is not None:
             from .retention import RetentionPolicy
@@ -296,9 +303,18 @@ class Dispatcher:
         self.callback_retry_delay = _seconds(callback_retry_delay, "callback_retry_delay")
         self.callback_lease_seconds = _seconds(callback_lease_seconds, "callback_lease_seconds")
         self.path = Path(path).resolve()
-        self.preflight = inspect_storage(
-            self.path, handlers=bindings, check="bindings",
-            timeout_seconds=_seconds(preflight_timeout, "preflight_timeout"))
+        from .agents.application import _execute_agent, _execute_controller
+        from .agents.mount import _execute_agent_task
+        self.preflight = _inspect_dispatcher_storage(
+            self.path,
+            handlers=bindings,
+            mounted_bindings={
+                "agent": _execute_agent,
+                "agent_controller": _execute_controller,
+                "agent_task": _execute_agent_task,
+            },
+            timeout_seconds=_seconds(preflight_timeout, "preflight_timeout"),
+        )
         if (self.preflight["issues"] or not self.preflight["complete"]
                 or self.preflight["checks"]["bindings"] not in {"checked", "not_applicable"}):
             raise DeploymentMismatchError(self.preflight)
@@ -339,7 +355,26 @@ class Dispatcher:
             self.runtime.set_stall_notification_bridge(self.orchestrator.enqueue_stall_notification)
             if stall_handler is not None:
                 self.subscribe_stalls(handler=stall_handler, options=stall_options)
+            if agents is not None:
+                self.mount_agents(agents)
         except BaseException:
+            try:
+                for mounted in tuple(self._mounted_agents):
+                    mounted.close(timeout=1.0)
+            except Exception:
+                pass
+            try:
+                host = getattr(self, "host", None)
+                if host is not None:
+                    host.stop(timeout=1.0)
+            except Exception:
+                pass
+            try:
+                inbox = getattr(self, "inbox", None)
+                if inbox is not None:
+                    inbox.close()
+            except Exception:
+                pass
             self.orchestrator.close()
             raise
 
@@ -868,11 +903,10 @@ class Dispatcher:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Dispatcher shutdown deadline expired; retry close")
+            if not self.host.stop(timeout=remaining):
+                raise TimeoutError("Dispatcher host shutdown timed out; retry close")
             for mounted in tuple(self._mounted_agents):
-                mounted.app._closing.set()
-            self.host.stop(timeout=remaining)
-            for mounted in tuple(self._mounted_agents):
-                mounted.close(timeout=max(1.0, deadline - time.monotonic()))
+                mounted.close(timeout=max(0.0, deadline - time.monotonic()))
             self.orchestrator.close()
             self.inbox.close()
             with self._lock:

@@ -61,7 +61,7 @@ def _close_read_pool_entries(pool_map: dict[int, dict[str, Any]], writer_holder:
 from .._inspection import InspectionBudget, InspectionBudgetExceeded
 from .._sqlite_admission import inprocess_write_gate, retry_sqlite_admission
 from .._sqlite_errors import is_sqlite_contention
-from ..durability import Durability, validate_durability
+from ..durability import Durability, sync_wal_boundary, validate_durability
 from .contracts import ObservationError, ObservationIdentity, ObservationOptions, ObservationTransactionResult, identifier, positive
 
 
@@ -493,6 +493,12 @@ class ObservationJournal:
                 phase = "commit"
                 admit(connection.commit, commit=True)
                 phase = "committed"
+                if self.durability == "tiered" and operation != "write_batch" and not connection.in_transaction:
+                    try:
+                        connection.set_progress_handler(None, 0)
+                    except Exception:
+                        pass
+                    sync_wal_boundary(connection, db_path=self.path, durability=self.durability)
             except BaseException as error:
                 failure = error
                 rollback_error = None
@@ -666,6 +672,11 @@ class ObservationJournal:
                 pass
             if w_conn is not None:
                 try:
+                    if not w_conn.in_transaction and self.durability == "tiered":
+                        try:
+                            sync_wal_boundary(w_conn, db_path=self.path, durability=self.durability, truncate=True)
+                        except Exception:
+                            pass
                     if w_conn.in_transaction:
                         w_conn.rollback()
                 except Exception:
@@ -704,7 +715,7 @@ class ObservationJournal:
                                         if lk.acquire(blocking=False):
                                             try:
                                                 c = v.get("conn")
-                                                if c is None or not c.in_transaction:
+                                                if (c is None or not c.in_transaction) and v.get("depth", 0) == 0:
                                                     self._read_pool.pop(k, None)
                                                     if c is not None:
                                                         evicted.append(c)
@@ -721,7 +732,7 @@ class ObservationJournal:
                                         if lk.acquire(blocking=False):
                                             try:
                                                 c = v.get("conn")
-                                                if c is None or not c.in_transaction:
+                                                if (c is None or not c.in_transaction) and v.get("depth", 0) == 0:
                                                     self._read_pool.pop(k, None)
                                                     if c is not None:
                                                         evicted.append(c)
@@ -734,9 +745,10 @@ class ObservationJournal:
                                         break
                             entry = {
                                 "conn": None,
-                                "lock": threading.Lock(),
+                                "lock": threading.RLock(),
                                 "thread": weakref.ref(threading.current_thread()),
                                 "stamp": None,
+                                "depth": 0,
                             }
                             self._read_pool[tid] = entry
                     else:
@@ -748,8 +760,9 @@ class ObservationJournal:
                         pass
                 if entry is not None:
                     with entry["lock"]:
+                        depth = int(entry.get("depth", 0))
                         conn = entry.get("conn")
-                        if conn is not None and entry.get("stamp") != stamp and not conn.in_transaction:
+                        if depth == 0 and conn is not None and entry.get("stamp") != stamp and not conn.in_transaction:
                             try:
                                 conn.close()
                             except Exception:
@@ -774,54 +787,59 @@ class ObservationJournal:
                             entry["conn"] = conn
                             entry["stamp"] = stamp
                         broken = False
+                        entry["depth"] = depth + 1
                         try:
-                            budget.install(conn)
-                            conn.execute("BEGIN")
-                            while True:
-                                budget.check()
-                                try:
-                                    self._validate_binding(conn)
-                                    break
-                                except sqlite3.OperationalError as error:
-                                    code = getattr(error, "sqlite_errorcode", None)
-                                    contention = (
-                                        code & 255 in (5, 6)
-                                        if type(code) is int
-                                        else str(error).lower() in {
-                                            "database is locked",
-                                            "database table is locked",
-                                            "database schema is locked",
-                                        }
-                                    )
-                                    if not contention:
-                                        raise
+                            if depth == 0:
+                                budget.install(conn)
+                                conn.execute("BEGIN")
+                                while True:
                                     budget.check()
-                                    time.sleep(min(.01, budget.sqlite_timeout_seconds))
-                            budget.check()
-                            self._validate_existing_writer(
-                                conn, deadline=time.monotonic() + budget.sqlite_timeout_seconds
-                            )
+                                    try:
+                                        self._validate_binding(conn)
+                                        break
+                                    except sqlite3.OperationalError as error:
+                                        code = getattr(error, "sqlite_errorcode", None)
+                                        contention = (
+                                            code & 255 in (5, 6)
+                                            if type(code) is int
+                                            else str(error).lower() in {
+                                                "database is locked",
+                                                "database table is locked",
+                                                "database schema is locked",
+                                            }
+                                        )
+                                        if not contention:
+                                            raise
+                                        budget.check()
+                                        time.sleep(min(.01, budget.sqlite_timeout_seconds))
+                                budget.check()
+                                self._validate_existing_writer(
+                                    conn, deadline=time.monotonic() + budget.sqlite_timeout_seconds
+                                )
                             budget.check()
                             yield conn, budget
                         except BaseException:
                             broken = True
                             raise
                         finally:
-                            try:
-                                InspectionBudget.clear(conn)
-                            except Exception:
-                                broken = True
-                            try:
-                                if conn.in_transaction:
-                                    conn.rollback()
-                            except Exception:
-                                broken = True
-                            if broken or not self._read_pool_enabled:
-                                entry["conn"] = None
+                            new_depth = int(entry.get("depth", 1)) - 1
+                            entry["depth"] = new_depth
+                            if new_depth == 0:
                                 try:
-                                    conn.close()
+                                    InspectionBudget.clear(conn)
                                 except Exception:
-                                    pass
+                                    broken = True
+                                try:
+                                    if conn.in_transaction:
+                                        conn.rollback()
+                                except Exception:
+                                    broken = True
+                                if broken or not self._read_pool_enabled:
+                                    entry["conn"] = None
+                                    try:
+                                        conn.close()
+                                    except Exception:
+                                        pass
                     return
         # SQLite's busy handler counts requested sleep durations, which can
         # overrun a wall-clock budget on a coarse or delayed host scheduler.
