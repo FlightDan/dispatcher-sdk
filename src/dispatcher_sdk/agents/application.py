@@ -1343,7 +1343,7 @@ class AgentApp:
             self._waiting = {}
             if self._owns_orchestrator:
                 self.host = OrchestratorHost(self.orchestrator,
-                    worker_count=self.spec.to_dict()["defaults"]["concurrency"]["application"],
+                    worker_count=max(4, self.spec.to_dict()["defaults"]["concurrency"]["application"] + 2),
                     progress_hook=self._pump_host_hook, before_runtime_close=self._before_runtime_close)
             else:
                 self.host = None
@@ -2411,6 +2411,11 @@ class AgentApp:
                     should_wake = False
                 except CASConflictError:
                     pass  # Re-read this exact execution on the next host pump.
+                except (TimeoutError, sqlite3.OperationalError) as exc:
+                    from .._sqlite_errors import is_sqlite_contention
+                    if not (isinstance(exc, TimeoutError) or is_sqlite_contention(exc)):
+                        raise
+                    should_wake = False
                 if should_wake:
                     host_getter = getattr(self, "_runtime_host", None)
                     host = host_getter() if callable(host_getter) else getattr(getattr(self, "host", None), "runtime_host", None)
@@ -3165,6 +3170,10 @@ class AgentApp:
                 self._notify_invocation_wakeup()
             except (CASConflictError, InvalidStateTransitionError):
                 pass  # A completed/revised child is not a controller failure.
+            except (TimeoutError, sqlite3.OperationalError) as exc:
+                from .._sqlite_errors import is_sqlite_contention
+                if not (isinstance(exc, TimeoutError) or is_sqlite_contention(exc)):
+                    raise
             return
         if snapshot.result is not None:
             result = snapshot.result.to_dict()

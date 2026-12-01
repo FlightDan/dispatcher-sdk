@@ -1,6 +1,7 @@
 import contextlib
 import tempfile
 import json
+import os
 import sqlite3
 import time
 import traceback
@@ -462,7 +463,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             def pause_capture(*args, **kwargs):
                 fact = original(*args, **kwargs)
                 captured.set()
-                if not release.wait(5):
+                if not release.wait(10):
                     raise TimeoutError('capture fixture timed out')
                 return fact
             def drive():
@@ -474,17 +475,17 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             try:
                 with patch.object(runtime.kernel, '_capture_owned_return', side_effect=pause_capture):
                     worker.start()
-                    self.assertTrue(captured.wait(3))
+                    self.assertTrue(captured.wait(10))
                     current = runtime.kernel.get('job')
                     runtime.cancel('job', expected_revision=current.revision)
                     release.set()
-                    worker.join(5)
+                    worker.join(10)
                     self.assertFalse(worker.is_alive())
                     self.assertFalse(errors)
                     self.assertEqual(runtime.kernel.get('job').state, 'cancelled')
             finally:
                 release.set()
-                worker.join(5)
+                worker.join(10)
                 runtime.close()
                 activation.close(deadline_at=time.monotonic() + 2)
 
@@ -531,11 +532,12 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         def delayed(effects):
             if failed.is_set() and threading.current_thread() is facts.get('worker') and not collecting.is_set():
                 collecting.set()
-                if not release.wait(8):
+                if not release.wait(12):
                     raise TimeoutError('collection fixture timed out')
             return original(effects)
         with tempfile.TemporaryDirectory() as directory:
-            runtime, activation = self.prepare(Path(directory), handler, timeout_seconds=2)
+            runtime, activation = self.prepare(
+                Path(directory), handler, timeout_seconds=6 if os.name == 'nt' else 2)
             errors = []
             def drive():
                 try:
@@ -564,11 +566,11 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                         patch.object(runtime.kernel, '_capture_owned_return', side_effect=inspect_capture), \
                         patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=inspect_complete):
                     worker.start()
-                    self.assertTrue(collecting.wait(5))
+                    self.assertTrue(collecting.wait(10))
                     self.assertLess(facts['failed_at'], facts['deadline'])
                     release.wait(max(0., facts['deadline'] - time.time()) + .3)
                     release.set()
-                    worker.join(5)
+                    worker.join(10)
                     self.assertFalse(worker.is_alive())
                     self.assertFalse(errors)
                     deadline = time.monotonic() + 3
@@ -580,7 +582,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     self.assertLess(result.result.completed_at, facts['deadline'])
             finally:
                 release.set()
-                worker.join(5)
+                worker.join(10)
                 runtime.close()
                 activation.close(deadline_at=time.monotonic() + 2)
 

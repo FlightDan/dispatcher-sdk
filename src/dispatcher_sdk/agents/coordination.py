@@ -302,11 +302,33 @@ class RunCoordination:
                     "outcome": "failed", "failure": {"code": "agent_capacity_deadlock"}}})
             return  # Retain the unsubmitted intent; do not spawn another waiter.
         start_attempted = False
+        slot_released = False
         try:
+            import sqlite3
+            from .._sqlite_errors import is_sqlite_contention
             from ..execution_kernel import ExecutionCommandV2
+            from ..execution_kernel.children import ChildExecutionError
             command = ExecutionCommandV2.from_dict(row["command"])
-            app.runtime.submit_child(command, parent_lease=context.lease, budget_envelope=envelope,
-                                     timeout_seconds=min(1, max(.001, row["deadline"] - time.time())))
+            try:
+                app.runtime.submit_child(command, parent_lease=context.lease, budget_envelope=envelope,
+                                         timeout_seconds=min(1, max(.001, row["deadline"] - time.time())))
+            except ChildExecutionError as exc:
+                if exc.code not in {"child_budget_exhausted", "child_wait_timeout"}:
+                    raise
+                with self._lock:
+                    self._wait_slots.release()
+                    slot_released = True
+                app.store.finish(identity, "failed", {"status": "failed", "value": {"failure": {"code": "deadline_exhausted"}}})
+                return
+            except (TimeoutError, sqlite3.OperationalError) as exc:
+                if not (isinstance(exc, TimeoutError) or is_sqlite_contention(exc)):
+                    raise
+                with self._lock:
+                    self._wait_slots.release()
+                    slot_released = True
+                if time.time() >= row["deadline"]:
+                    app.store.finish(identity, "failed", {"status": "failed", "value": {"failure": {"code": "deadline_exhausted"}}})
+                return
             app.store.mark_submitted(identity)
             host_getter = getattr(app, "_runtime_host", None)
             rhost = host_getter() if callable(host_getter) else getattr(app, "host", None)
@@ -330,7 +352,8 @@ class RunCoordination:
                     self._waiters.pop(identity, None)
                     if 'thread' in locals():
                         self._wait_threads.discard(thread)
-                    self._wait_slots.release()
+                    if not slot_released:
+                        self._wait_slots.release()
             raise
 
     def tool(self, caller, name, arguments):

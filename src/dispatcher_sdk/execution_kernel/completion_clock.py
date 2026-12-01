@@ -530,7 +530,8 @@ def _capture_serialized_completion_observation(context: Any, *, timeout_seconds:
                             or (type(error) is _CompletionSamplingGuardPending
                                 and owner._pending == (token, None)
                                 and kernel._budget_sample_owners.get(token) is owner)))
-                    if (isinstance(error, (InspectionBudgetExceeded, _TransactionAdmissionDeadlineExceeded, _ControlAdmissionTimeout))
+                    if ((isinstance(error, (InspectionBudgetExceeded, _TransactionAdmissionDeadlineExceeded, _ControlAdmissionTimeout))
+                            or (type(error) is TimeoutError and str(error) == 'Kernel control admission budget elapsed'))
                             and error.__cause__ is None
                             and last_sampling_guard is not None
                             and not hasattr(error, 'budget_sample_token')

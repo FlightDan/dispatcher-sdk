@@ -310,6 +310,7 @@ class RuntimeHost:
         self._executor: ThreadPoolExecutor | None = None
         self._futures: set[Future[Any]] = set()
         self._probe_futures: set[Future[Any]] = set()
+        self._future_wake_gen: dict[Future[Any], int] = {}
         self._wake_pending = False
         self._pump_requested = False
         self._queue_likely_empty = False
@@ -2537,11 +2538,14 @@ class RuntimeHost:
         progress = False
         any_claimed = False
         any_empty = False
+        empty_max_gen = -1
         with self._lock:
             done = tuple(future for future in self._futures if future.done())
+            gen_map: dict[Future[Any], int] = {}
             for future in done:
                 self._futures.remove(future)
                 self._probe_futures.discard(future)
+                gen_map[future] = self._future_wake_gen.pop(future, 0)
         for future in done:
             try:
                 result = future.result()
@@ -2569,6 +2573,7 @@ class RuntimeHost:
                 else:
                     self._continuation_rounds = 0
                     any_empty = True
+                    empty_max_gen = max(empty_max_gen, gen_map.get(future, 0))
         if done:
             now = time.monotonic()
             with self._lock:
@@ -2576,7 +2581,7 @@ class RuntimeHost:
                     self._queue_likely_empty = False
                     self._empty_poll_streak = 0
                     self._next_worker_poll = 0.0
-                elif any_empty:
+                elif any_empty and not self._wake_pending and empty_max_gen >= self._wake_count:
                     self._queue_likely_empty = True
                     self._empty_poll_streak += 1
                     delays = (
@@ -2591,6 +2596,7 @@ class RuntimeHost:
     def _fill_workers(self, *, force: bool = False) -> None:
         now = time.monotonic()
         with self._lock:
+            submit_wake_gen = self._wake_count
             wake_pending = self._wake_pending
             if wake_pending:
                 self._wake_pending = False
@@ -2641,6 +2647,7 @@ class RuntimeHost:
             submitted += 1
             with self._lock:
                 self._futures.add(future)
+                self._future_wake_gen[future] = submit_wake_gen
                 if probe_mode or active >= 1:
                     self._probe_futures.add(future)
             add_cb = getattr(future, "add_done_callback", None)

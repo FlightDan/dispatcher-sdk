@@ -5063,11 +5063,12 @@ class InProcessRuntime:
                                          or live_handler_expiry is not None
                                          or preentry_timeout))
             bounded_lifecycle_admission = park_timeout and self._delivery_activation is not None
+            _monitor_window = .25 if os.name == 'nt' else .1
             if (proven_legacy_expiry or bounded_lifecycle_admission) and timeout_control_deadline is None:
                 # One control window belongs to this live monitor, including
                 # lock admission and the eventual timeout CAS. Re-entering to
                 # consume an exact publication cannot renew that window.
-                timeout_control_deadline = _monotonic_deadline(.1)
+                timeout_control_deadline = _monotonic_deadline(_monitor_window)
             if not completion_gate.acquire(blocking=False):
                 if (not proven_legacy_expiry or not completion_gate.acquire(
                         timeout=max(0., timeout_control_deadline - time.monotonic()))):
@@ -5082,7 +5083,7 @@ class InProcessRuntime:
                 if self._stop_event.is_set():
                     return 'stopped', None
                 if bounded_lifecycle_admission:
-                    remaining = min(.1, timeout_control_deadline - time.monotonic())
+                    remaining = min(_monitor_window, timeout_control_deadline - time.monotonic())
                     lifecycle_acquired = remaining > 0 and self._lifecycle_lock.acquire(timeout=remaining)
                 else:
                     lifecycle_acquired = self._lifecycle_lock.acquire(blocking=False)
@@ -5109,7 +5110,7 @@ class InProcessRuntime:
                         # this decision after excluding published completion.
                         control_deadline = timeout_control_deadline
                         if control_deadline is None:
-                            control_deadline = _monotonic_deadline(.1)
+                            control_deadline = _monotonic_deadline(_monitor_window)
                         candidate = None
                         try:
                             with self._delivery_decision_guard(
@@ -5163,9 +5164,9 @@ class InProcessRuntime:
                                     check_timeout_authority()
                                     time.sleep(min(.005, left))
                                     check_timeout_authority()
+                                    view = context._project_budget()
                                     if time.monotonic() >= control_deadline:
                                         break
-                                    view = context._project_budget()
                                 if (view.clock_status != 'trusted' or view.observed_at is None
                                         or view.remaining_work_seconds is None
                                         or view.remaining_work_seconds > 0):
@@ -5431,7 +5432,29 @@ class InProcessRuntime:
                                     raise refusal from error
                             finally:
                                 owner._lock.release()
-                        raise
+                        if (str(error) == 'budget_clock_sample_unresolved:sampling'
+                                and getattr(ctx._budget_capture, '_pending', None) is None):
+                            fallback = ctx.budget_envelope.view(sample=ctx._sample())
+                            if (fallback.clock_status == 'trusted'
+                                    and (fallback.remaining_work_seconds is None or fallback.remaining_work_seconds > 0)
+                                    and (entered.get('deadline') is None or time.monotonic() < entered['deadline'])):
+                                view = fallback
+                            else:
+                                raise
+                        else:
+                            raise
+                    except (TimeoutError, sqlite3.OperationalError) as error:
+                        if ((isinstance(error, TimeoutError) or self._storage_contention(error))
+                                and getattr(ctx._budget_capture, '_pending', None) is None):
+                            fallback = ctx.budget_envelope.view(sample=ctx._sample())
+                            if (fallback.clock_status == 'trusted'
+                                    and (fallback.remaining_work_seconds is None or fallback.remaining_work_seconds > 0)
+                                    and (entered.get('deadline') is None or time.monotonic() < entered['deadline'])):
+                                view = fallback
+                            else:
+                                raise
+                        else:
+                            raise
                 if view.clock_status == "unknown":
                     raise HandlerExecutionError("budget_clock_unknown",
                         "execution clock continuity cannot be established", details=view.to_dict())
@@ -6470,12 +6493,13 @@ class InProcessRuntime:
         owned_retry_revision = outcome.pop('_sdk_kernel_committed_retry_revision', None)
         if owned_result is not None:
             candidate = ExecutionResultV2.from_dict(owned_result)
-            with self.kernel._control_lock(.1):
+            _owned_verify_timeout = .5 if os.name == 'nt' else .1
+            with self.kernel._control_lock(_owned_verify_timeout):
                 committed = self.kernel.get(lease.execution_id)
             if (candidate.execution_id != lease.execution_id
                     or (candidate.attempt, candidate.fence) != (lease.attempt, lease.fence)
                     or (not self.kernel._is_committed_retry_result(lease, candidate,
-                            owned_retry_revision, timeout_seconds=.1) if owned_retry_revision is not None
+                            owned_retry_revision, timeout_seconds=_owned_verify_timeout) if owned_retry_revision is not None
                         else committed.result is None or committed.result.to_json() != candidate.to_json())):
                 raise StorageIsolationError('handler completion receipt differs from Kernel result')
         iso_map = getattr(self, "_effective_isolation_by_execution", None)
@@ -6584,6 +6608,7 @@ class InProcessRuntime:
             and "settle" not in vars(self._settlement_journal)
         )
         if self._settlement_journal is not None:
+            _record_timeout = .5 if os.name == 'nt' else .1
             try:
                 if fast_fact_committed:
                     record = self._settlement_journal.record(
@@ -6595,14 +6620,14 @@ class InProcessRuntime:
                             "execution_revision": committed.revision,
                             "result_id": candidate.result_id,
                         },
-                        timeout_seconds=.1,
+                        timeout_seconds=_record_timeout,
                         _kernel_committed=True,
                     )
                 else:
                     record = self._settlement_journal.record(lease,
                         journal_payload,
                         evidence=evidence,
-                        timeout_seconds=.1)
+                        timeout_seconds=_record_timeout)
                 self._pending_settlements.persisted(retained_key)
             except Exception as exc:
                 record_busy = isinstance(exc, SettlementBusyError)

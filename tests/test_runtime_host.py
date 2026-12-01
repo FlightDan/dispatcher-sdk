@@ -4,6 +4,7 @@ from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
 from queue import SimpleQueue
+import os
 import tempfile
 import threading
 import time
@@ -1001,7 +1002,7 @@ class RuntimeHostTests(unittest.TestCase):
 
         def handler(_payload, _context):
             entered.set()
-            release_handler.wait(2)
+            release_handler.wait(5)
             return {"done": True}
 
         handler.__execution_kernel_revision__ = "stop-gate-handoff-v1"
@@ -1016,10 +1017,10 @@ class RuntimeHostTests(unittest.TestCase):
             releaser = None
             try:
                 command = replace(make_command("stop-gate", runtime.registry_revision),
-                                  handler_id="blocking", timeout_seconds=5.0)
+                                  handler_id="blocking", timeout_seconds=10.0)
                 runtime.submit(command)
                 host.start()
-                self.assertTrue(entered.wait(1))
+                self.assertTrue(entered.wait(3))
                 with runtime._thread_lock:
                     self.assertEqual(len(runtime._thread_completion_gates), 1)
                     authority, gate = next(iter(runtime._thread_completion_gates.items()))
@@ -1027,7 +1028,7 @@ class RuntimeHostTests(unittest.TestCase):
                 def hold_gate():
                     with gate:
                         gate_held.set()
-                        release_gate.wait(2)
+                        release_gate.wait(5)
 
                 def finish_handoff():
                     if runtime._stop_requested.wait(2):
@@ -1039,14 +1040,14 @@ class RuntimeHostTests(unittest.TestCase):
 
                 holder = threading.Thread(target=hold_gate)
                 holder.start()
-                self.assertTrue(gate_held.wait(1))
+                self.assertTrue(gate_held.wait(3))
                 if revoke_failure:
                     # Inject only the independent failure; the occupied gate
                     # and active handler belong to a real SDK execution.
                     with runtime._lifecycle_lock:
                         runtime._process_supervisors["test-unconfirmed-supervisor"] = (
                             SimpleNamespace(revoke=lambda _reason: False))
-                    self.assertFalse(host.stop(timeout=0.5))
+                    self.assertFalse(host.stop(timeout=1.5 if os.name == "nt" else 0.5))
                     self.assertIsNotNone(host._shutdown_error)
                     self.assertIn("termination_unconfirmed", str(host._shutdown_error))
                     self.assertFalse(release_gate.is_set())

@@ -374,7 +374,11 @@ def _retry(window: _RetryWindow, operation, *, kernel=None, store=None):
             if not _transient_control_error(exc):
                 raise
             last_error = exc
-            remaining = window.remaining()
+            remaining = (
+                window._poll_remaining(check_clock=True)
+                if store is not None and kernel is None and hasattr(window, "_poll_remaining")
+                else window.remaining()
+            )
             if remaining <= 0:
                 raise
             if window.stop is None:
@@ -1811,6 +1815,7 @@ class ChildService:
     def _execute(self, row: dict[str, Any]) -> None:
         submitted = row["action"] == "observe"
         lease = None
+        window = None
         try:
             lease = ExecutionLease.from_dict(json.loads(row["parent_lease_json"]))
             _inspect_parent_revocation(self.runtime.kernel, lease)
@@ -1952,6 +1957,20 @@ class ChildService:
             state = "completed" if original_result is not None and original_result.get("status") == "succeeded" else "failed"
             self.store.finish(row, state, result=original_result,
                               error={"code": code, "message": str(exc)[:2048]})
+        finally:
+            if window is not None and window._pending_sample is not None:
+                token, captured = window._pending_sample
+                if type(captured) is BudgetEnvelope:
+                    try:
+                        if window._pending_sample_owner is not None:
+                            window._pending_sample_owner.finish_pending(
+                                window.envelope, timeout_seconds=.25)
+                        else:
+                            self.runtime.kernel._finish_budget_sample(
+                                token, window.execution_id, captured, timeout_seconds=.25)
+                        window._pending_sample = window._pending_sample_error = window._pending_sample_owner = None
+                    except Exception:
+                        pass
 
     def _retain_registration(self, row, error: Exception, cleanup_error: Exception) -> None:
         with self.store.transaction() as (connection, now):

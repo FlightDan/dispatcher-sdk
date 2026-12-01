@@ -141,9 +141,12 @@ class _KernelBudgetCapture:
                             and self._pending[0] == error.token
                             and self._pending[1] is error.envelope):
                         transient = True
+                    from .errors import _BudgetSamplingAdmissionTimeout, _ControlAdmissionTimeout
                     if (entry_admission and type(error) is BudgetClockUnknownError
                             and str(error) == 'budget_clock_sample_unresolved:sampling'
-                            and error.__cause__ is None
+                            and (error.__cause__ is None
+                                 or (type(error.__cause__) in (_ControlAdmissionTimeout, _BudgetSamplingAdmissionTimeout)
+                                     and error.__cause__.__cause__ is None))
                             and getattr(error, 'budget_sample_token', None) is None
                             and self._pending is None):
                         # A live ancestor sampler can fence this child before

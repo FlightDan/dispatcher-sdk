@@ -995,11 +995,23 @@ def _confirm_handler_entry(context: HandlerContext) -> None:
             busy = is_sqlite_contention(exc)
             control_busy = isinstance(exc, _KernelAdmissionTimeout) or (
                 isinstance(exc, TimeoutError)
-                and str(exc) in {
-                    "Kernel control lock admission timed out",
-                    "Kernel control admission budget elapsed",
-                    "Kernel transaction control deadline elapsed",
-                }
+                and (
+                    str(exc) in {
+                        "Kernel control lock admission timed out",
+                        "Kernel control admission budget elapsed",
+                        "Kernel transaction control deadline elapsed",
+                    }
+                    or (
+                        exc.__cause__ is None
+                        and str(exc) in {
+                            "budget capture exhausted its original native window",
+                            "budget capture owner admission timed out",
+                            "budget receipt exhausted its original window",
+                            "budget entry exhausted its original work window",
+                            "budget entry owner admission timed out",
+                        }
+                    )
+                )
             )
             competing_sample = (isinstance(exc, BudgetClockUnknownError)
                 and str(exc) == "budget_clock_sample_unresolved:sampling")
@@ -1629,10 +1641,14 @@ def _worker_entry(
             startup_deadline = (service_spec or {}).get("_entry_startup_deadline")
             if startup_deadline is not None and startup_deadline - time.monotonic() > .1:
                 completion_work_deadline = startup_deadline - .1
-        outcome = json.loads(_serialize_handler_outcome(outcome, effects))
-        _capture_completion_time(outcome, context, serialized=True,
-                                 work_deadline=completion_work_deadline)
-        outcome_json = _serialize_handler_outcome(outcome, effects)
+        serialized_before_clock = _serialize_handler_outcome(outcome, effects)
+        normalized = json.loads(serialized_before_clock)
+        if normalized.get("code") == "invalid_handler_result" and outcome.get("code") != "invalid_handler_result":
+            outcome_json = serialized_before_clock
+        else:
+            _capture_completion_time(normalized, context, serialized=True,
+                                     work_deadline=completion_work_deadline)
+            outcome_json = _serialize_handler_outcome(normalized, effects)
         stage = "worker_finalization"
         if entry_announced:
             _send_packet(channel, {"kind": "worker_returned", "outcome_json": outcome_json,

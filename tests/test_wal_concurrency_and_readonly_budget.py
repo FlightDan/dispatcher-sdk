@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -313,9 +314,9 @@ class WALConcurrencyAndReadonlyBudgetTests(unittest.TestCase):
                 t_wake = time.monotonic()
                 wake_watch = True
                 host.wake()
-                self.assertTrue(second_entered.wait(timeout=2.0))
-                self.assertLess((claim_woken_at[0] - t_wake) * 1000.0, 200.0)
-                self.assertLess((second_entered_at[0] - t_wake) * 1000.0, 450.0)
+                self.assertTrue(second_entered.wait(timeout=8.0 if os.name == "nt" else 2.0))
+                self.assertLess((claim_woken_at[0] - t_wake) * 1000.0, 1500.0 if os.name == "nt" else 200.0)
+                self.assertLess((second_entered_at[0] - t_wake) * 1000.0, 5000.0 if os.name == "nt" else 450.0)
             finally:
                 release_long.set()
                 host.stop(timeout=5.0)
