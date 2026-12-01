@@ -25,7 +25,7 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `Runtime`, `InProcessRuntime`, `SQLiteKernel`, `ExecutionKernel` | Runtime and persistence interfaces for integrations |
 | `ExecutionCommandV2`, `ExecutionResultV2`, `ExecutionSnapshot`, `ExecutionLease`, `ExecutionError`, `RetryPolicy`, `EffectRecord`, `Event`, `ResultOutboxStatusV2` | Validated execution, effect, event and delivery records |
 | `Handler`, `HandlerContext`, `HandlerEffects`, `registry_revision`, `handler_revision`, `sdk_handler`, `handler_isolation` | Implement and identify handlers, zero-write `budget` property (`checkpoint_budget()` for explicit persistence), lock-free `cancelled()`, per-handler isolation metadata (`"thread"` / `"process"`), and tracked effects |
-| `AgentApp`, `ApplicationSpec`, `AgentSpec`, `AgentHost`, `AgentClient` (agents package) | Experimental declarative multi-agent control runtime, additive `AgentApp.update_config`, sessions, tasks, dependencies, groups and HTTP IPC client/host |
+| `AgentApp`, `ApplicationSpec`, `AgentSpec`, `AgentServer`, `AgentClient`, `run_preflight`, `PreflightError`, `DiagnosticItem`, `upgrade_agent_store` (agents package) | Experimental declarative multi-agent control runtime (`AgentApp.from_yaml`, `AgentApp.run_once`), side-effect-free preflight, additive `AgentApp.update_config`, explicit schema upgrades, sessions, tasks, dependencies, groups and HTTP IPC client/server |
 | `RuntimeHost`, `RuntimeHostHealth`, `RuntimeHostError` | Run workers and transport with a background host and inspect its health |
 | `StopPhase`, `StopReport`, `host.stop_report` | Live, serializable shutdown stages and uncertainty; exported from execution and orchestration packages |
 | `OrchestratorHostTimeoutError` | Compatible `TimeoutError` subclass carrying a shutdown report |
@@ -62,7 +62,7 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `CancellationJournal`, `inspect_cancellation_journal`, `CancellationReceipt` (execution package) | Explicit, separate durable cancellation evidence component and its read-only reader |
 | `MountedAgents`, `SUPPORTED_METRICS`, `SUPPORTED_ACTIONS` (package root / agents package) | Shared-engine agent mounting (`Orchestrator.mount_agents` / `Dispatcher.mount_agents`) and programmable supervision metrics and actions |
 
-This table describes the `0.8.0` release interfaces; it is not an API
+This table describes the `0.8.2` release interfaces; it is not an API
 inventory of an earlier released artifact. See
 [development-tree integration](SDK_DEVELOPMENT_INTEGRATION.md) before relying
 on newer interfaces or schema versions.
@@ -144,11 +144,13 @@ are separate identities:
 
 - Execution command/result contracts use `SCHEMA_VERSION = 2`. Unknown fields,
   invalid JSON values and conflicting identities are rejected.
-- Kernel SQLite storage uses schema 19 with its `kernel_schema_meta` marker.
-  The current development tree uses Orchestrator schema 6 and `sdk_*` tables;
-  supported earlier schema 2/3 stores require an explicit copy upgrade.
-  Older unversioned Orchestrator databases are incompatible and are not migrated
-  automatically. Table layouts are implementation details, not a public SQL API.
+- Kernel SQLite storage uses schema 20 with its `kernel_schema_meta` marker.
+  Agent control storage uses schema 2 (upgrade older schema 1 stores explicitly
+  with `upgrade_agent_store`). The current release uses Orchestrator schema 6
+  and `sdk_*` tables; supported earlier schema 2/3 stores require an explicit
+  copy upgrade. Older unversioned Orchestrator databases are incompatible and
+  are not migrated automatically. Table layouts are implementation details, not
+  a public SQL API.
 - Commands bind `handler_id`, `handler_contract_version` and `registry_revision`.
   `Runtime.command()` freezes the selected handler using a `handler-v1:` revision;
   adding an unrelated handler does not change that binding. Legacy commands

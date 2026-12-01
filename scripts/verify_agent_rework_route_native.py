@@ -84,7 +84,7 @@ def main():
         from importlib.metadata import version
         expected = Path(args.expected_site_packages).resolve(strict=True)
         module = Path(dispatcher_sdk.__file__).resolve()
-        if not expected.is_dir() or not module.is_relative_to(expected) or version('dispatcher-sdk') != '0.8.1':
+        if not expected.is_dir() or not module.is_relative_to(expected) or version('dispatcher-sdk') != '0.8.2':
             raise RuntimeError('unexpected installed SDK')
         report['installed_origin'] = {'module': str(module), 'version': version('dispatcher-sdk'), 'interpreter': sys.executable}
         common = load('rework_environment', 'verify_agent_control.py')

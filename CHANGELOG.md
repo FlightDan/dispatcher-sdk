@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.2
+
+- Upgrade Kernel SQLite storage to schema 20 and Agent control storage to
+  schema 2 (with explicit `upgrade_agent_store` migration), add a chunked
+  content codec for large payloads with depth and float validation fixes, and
+  optimize Orchestrator/Agent queries, projection streaming, and retention
+  pruning.
+- Add Agent DX entry points (`AgentApp.from_yaml`, `AgentApp.run_once` with a
+  120s default timeout), side-effect-free `run_preflight` (`PreflightError`,
+  `DiagnosticItem`), ACL ergonomics, optional YAML loader guards, and expanded
+  `dispatcher-agents` CLI commands.
+- Fix core containment, shutdown, mounting, retention, storage, and upgrade
+  edge cases, including settlement intent evidence cleanup on read timeout,
+  immediate idle-prune races, POSIX `fcntl` lock handling, and `.dispatcher-state`
+  symlink/gitignore guards.
+- Improve Windows CI test portability and timeout jitter margins across the
+  post-0.8.1 regression suites.
+
 ## 0.8.1
 
 - Preserve the original sampling refusal when the serialized return deadline

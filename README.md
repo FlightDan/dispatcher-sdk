@@ -52,7 +52,7 @@ Integration boundaries:
 - The SDK cannot undo a write or API call that has already happened. Uncertain outcomes require verification before recovery; arbitrary operations are not guaranteed to happen exactly once.
 - `Dispatcher` durably accepts and deduplicates notifications in its built-in inbox. User callbacks remain at-least-once; external calls need idempotency. Use `consume_results` for atomic local SQL and receipt settlement.
 
-This checkout identifies itself as `0.8.1` and requires Python 3.10+.
+This checkout identifies itself as `0.8.2` and requires Python 3.10+.
 Check [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)
 for its publication status. Real ModPort old-Run adoption and host acceptance
 remain separate from the SDK release. Read the documentation shipped with the

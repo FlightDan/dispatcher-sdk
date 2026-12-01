@@ -64,7 +64,7 @@ def main():
         import dispatcher_sdk.agents as installed_agents
         if not Path(installed_agents.__file__).resolve().is_relative_to(Path(args.expected_site_packages).resolve()):
             raise RuntimeError('installed package origin mismatch')
-        if importlib.metadata.version('dispatcher-sdk') != '0.8.1':
+        if importlib.metadata.version('dispatcher-sdk') != '0.8.2':
             raise RuntimeError('installed package version mismatch')
         control = load('queue_expiry_environment', 'verify_agent_control.py')
         helper = load('queue_expiry_mailbox', 'verify_agent_mailbox_native.py')

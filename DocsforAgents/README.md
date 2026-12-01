@@ -41,8 +41,8 @@ for current platform coverage and unfinished verification.
 - Read the documentation from the same checkout or release as the installed
   SDK. Check [storage compatibility](../docs/STORAGE_AND_UPGRADES.md) before
   opening an existing deployment with a different version.
-- This checkout describes `0.8.1` interfaces (Orchestrator schema 6,
-  Kernel schema 19, Settlement Journal schema 4). Earlier `0.7.2` / `0.7.3`
+- This checkout describes `0.8.2` interfaces (Orchestrator schema 6,
+  Kernel schema 20, Agent control schema 2, Settlement Journal schema 4). Earlier `0.7.2` / `0.7.3`
   packages have different storage layouts; do not infer live host isolation or
   real Run acceptance from synthetic tests.
 - Keep API definitions and detailed behavior in `docs/`. When changing a

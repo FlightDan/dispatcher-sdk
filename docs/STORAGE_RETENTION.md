@@ -1,6 +1,7 @@
 # Storage retention and maintenance APIs
 
-These APIs ship in the `0.8.0` release. New Orchestrator stores use schema 6 and Kernel stores use schema 19;
+These APIs ship in the `0.8.2` release. New Orchestrator stores use schema 6,
+Kernel stores use schema 20, and Agent control stores use schema 2;
 Kernel commands/results remain protocol V2.
 Settlement Journal schema 4 supports separate, explicit lifecycle receipt
 pruning after a Kernel generation has been durably retired. This deletes the
@@ -13,7 +14,8 @@ than the capabilities implemented here.
 ## Content-addressed state
 
 Application state, input, definition, decision events and recovery decisions use
-a typed internal codec. Values of at least 4 KiB (`DEFAULT_THRESHOLD = 4096`)
+a typed internal codec with chunked content storage for large payloads. Values of
+at least 4 KiB (`DEFAULT_THRESHOLD = 4096`)
 are stored by digest in `sdk_content_objects` in the same SQLite transaction,
 and `sdk_events` reference a single copy of `application_state`. Stable large
 children are reused even when a sibling changes, and `OrchestratorHost` pairs
