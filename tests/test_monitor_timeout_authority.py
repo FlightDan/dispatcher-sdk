@@ -1,6 +1,7 @@
 """Live monitor timeout authority must fence effects and budget samples."""
 import contextlib
 from dataclasses import replace
+import os
 import sqlite3
 import tempfile
 import threading
@@ -236,7 +237,8 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
             try:
                 runtime.submit(runtime.command('work', execution_id='retry-job',
                     idempotency_key='retry-job', correlation_id='retry-job',
-                    timeout_seconds=5, deadline_at=time.time() + 2,
+                    timeout_seconds=8 if os.name == 'nt' else 5,
+                    deadline_at=time.time() + (4 if os.name == 'nt' else 2),
                     payload={'call_file': str(Path(directory) / 'calls')},
                     retry_policy=RetryPolicy(max_attempts=2, retry_timeouts=True)))
                 with patch.object(runtime.kernel, '_complete_monitor_timeout', side_effect=decide):

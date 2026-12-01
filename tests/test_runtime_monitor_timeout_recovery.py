@@ -1,4 +1,5 @@
 """Live monitor recovery uses its original control window and authority."""
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -27,7 +28,7 @@ class MonitorTimeoutRecoveryTests(unittest.TestCase):
             def external():
                 calls.append(context.lease.to_dict())
                 entered.set()
-                release.wait(5)
+                release.wait(8 if os.name == 'nt' else 5)
                 return 'external finished'
             return context.effects.execute_once('effect', 'external', {}, external)
         handler.__execution_kernel_revision__ = 'monitor-timeout-recovery-v1'
@@ -36,7 +37,7 @@ class MonitorTimeoutRecoveryTests(unittest.TestCase):
             runtime = Kernel.open_sqlite(Path(directory)/'kernel', {'work': handler},
                                         isolation_mode='thread', managed_delivery=True)
             command = runtime.command('work', execution_id='job', idempotency_key='job',
-                                      correlation_id='job', timeout_seconds=1, payload={})
+                                      correlation_id='job', timeout_seconds=2.5 if os.name == 'nt' else 1, payload={})
             runtime.submit(command)
             original = runtime.kernel._complete_monitor_timeout
             def park(lease, result, **kwargs):

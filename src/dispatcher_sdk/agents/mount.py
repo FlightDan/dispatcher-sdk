@@ -128,6 +128,7 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
             except Exception:
                 run_rows = (inv,)
             progressed = False
+            needs_reconcile = False
             for row in run_rows:
                 if row.get("state") in _TERMINAL:
                     continue
@@ -145,6 +146,10 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                             progressed = True
                     except Exception:
                         pass
+                elif snap is not None and (
+                    snap.result is not None or snap.state in {"cancelled", "recovery_required"}
+                ):
+                    needs_reconcile = True
             if hostless:
                 try:
                     app.orchestrator.sync()
@@ -160,7 +165,7 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                 except Exception:
                     pass
                 continue
-            elif inv.get("command") is None:
+            elif inv.get("command") is None or needs_reconcile:
                 try:
                     app._reconcile_one(invocation.invocation_id)
                 except Exception:

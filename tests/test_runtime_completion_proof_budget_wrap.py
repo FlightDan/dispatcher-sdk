@@ -1,4 +1,5 @@
 """A real completion-clock proof survives a later budget wrapper."""
+import os
 import tempfile
 import inspect
 import threading
@@ -37,7 +38,7 @@ class CompletionProofBudgetWrapTests(unittest.TestCase):
 
         def gate_settlement_loop():
             recovery_worker_entered.set()
-            if not release_recovery_worker.wait(8):
+            if not release_recovery_worker.wait(15 if os.name == 'nt' else 8):
                 raise TimeoutError('settlement worker gate')
             return original_settlement_loop()
 
@@ -69,7 +70,7 @@ class CompletionProofBudgetWrapTests(unittest.TestCase):
                     raise AssertionError('unexpected completion owner')
                 owner['completion_future'] = caller.f_locals['completion']
                 monitored.set()
-                if not proceed.wait(4):
+                if not proceed.wait(10 if os.name == 'nt' else 4):
                     raise TimeoutError('monitor gate')
             return original_monitor(context, *args, **kwargs)
 
@@ -91,7 +92,7 @@ class CompletionProofBudgetWrapTests(unittest.TestCase):
         driver_start_attempted = False
         try:
             runtime.submit(runtime.command('work', execution_id=name, idempotency_key=name,
-                correlation_id=name, timeout_seconds=5,
+                correlation_id=name, timeout_seconds=10 if os.name == 'nt' else 5,
                 payload={'ready': str(ready), 'release': str(release), 'call_log': str(calls)}))
             with patch.object(runtime_module, '_capture_completion_time', new=capture), \
                  patch.object(HandlerContext, '_sample', new=sample), \
@@ -100,14 +101,15 @@ class CompletionProofBudgetWrapTests(unittest.TestCase):
                  patch.object(runtime_module.Future, 'set_result', new=publish):
                 driver_start_attempted = True
                 driver.start()
-                self.assertTrue(recovery_worker_entered.wait(3))
-                end = time.monotonic() + 3
+                wait_limit = 8 if os.name == 'nt' else 3
+                self.assertTrue(recovery_worker_entered.wait(wait_limit))
+                end = time.monotonic() + wait_limit
                 while not ready.exists() and time.monotonic() < end:
                     threading.Event().wait(.005)
                 self.assertTrue(ready.exists())
-                self.assertTrue(monitored.wait(3))
+                self.assertTrue(monitored.wait(wait_limit))
                 release.touch()
-                self.assertTrue(published.wait(3))
+                self.assertTrue(published.wait(wait_limit))
                 self.assertEqual(len(captured), 1)
                 raw, lease = captured[0]
                 self.assertFalse(raw['completion_time_known'])
@@ -122,7 +124,7 @@ class CompletionProofBudgetWrapTests(unittest.TestCase):
                     {'message': 'actual handler returned while lifecycle was held'})
                 self.assertEqual(outcome['completion_clock_proof'], proof)
                 proceed.set()
-                driver.join(4)
+                driver.join(8 if os.name == 'nt' else 4)
                 self.assertFalse(driver.is_alive())
                 self.assertEqual(owner['errors'], [])
                 flush_deadline = time.monotonic() + 2

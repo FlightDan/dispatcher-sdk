@@ -1350,13 +1350,13 @@ class AgentApp:
             self._waiting = {}
             if self._owns_orchestrator:
                 self.host = OrchestratorHost(self.orchestrator,
-                    worker_count=max(6, self.spec.to_dict()["defaults"]["concurrency"]["application"] * 2 + 2),
+                    worker_count=max(5, self.spec.to_dict()["defaults"]["concurrency"]["application"] + 3),
                     progress_hook=self._pump_host_hook, before_runtime_close=self._before_runtime_close)
             else:
                 self.host = None
                 if self._shared_runtime_host is not None:
                     self._shared_runtime_host.ensure_worker_capacity(
-                        max(6, self.spec.to_dict()["defaults"]["concurrency"]["application"] * 2 + 2)
+                        max(5, self.spec.to_dict()["defaults"]["concurrency"]["application"] + 3)
                     )
                     self._shared_runtime_host.add_progress_hook(self._pump_host_hook)
                     self._shared_runtime_host.add_before_runtime_close(self._before_runtime_close_once)

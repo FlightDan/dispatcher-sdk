@@ -3834,7 +3834,7 @@ class SQLiteKernel(
                 ).fetchone()
                 return int(row[0]) if row is not None else 0
         except Exception:
-            return capped
+            return min(2, capped)
 
     def _verify_active_lease_readonly(self, lease: ExecutionLease) -> ExecutionSnapshot:
         """Inspect delivery authority without advancing the durable clock.

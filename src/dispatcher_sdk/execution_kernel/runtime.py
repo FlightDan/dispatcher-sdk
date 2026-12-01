@@ -2036,7 +2036,8 @@ class InProcessRuntime:
             self._settlement_lock.release()
 
     def _diagnostic_note(self, identity, phase: str, evidence: dict[str, Any], *,
-                         timeout_seconds: float = .1) -> bool:
+                         timeout_seconds: float = .1,
+                         _mark_producer_finished: str | None = None) -> bool:
         """Retain diagnostics even when the activity writer is unavailable."""
         deadline = time.monotonic() + timeout_seconds
         execution_id = (identity.execution_id if hasattr(identity, "execution_id")
@@ -2064,6 +2065,13 @@ class InProcessRuntime:
                             else self._lifecycle_producers.get(generation))
                 self._lifecycle_note_tokens[note_id] = producer or uuid.uuid4().hex
                 retained = True
+                if (
+                    _mark_producer_finished is not None
+                    and not self._diagnostic_pending_overflow
+                    and execution_id not in self._diagnostic_failed_executions
+                    and _mark_producer_finished in self._lifecycle_active_tokens
+                ):
+                    self._lifecycle_finished.add(_mark_producer_finished)
             if timeout_seconds == 0:
                 if self._settlement_journal is None:
                     self._diagnostic_errors[execution_id] = self._settlement_error or "diagnostic journal unavailable"
@@ -2381,11 +2389,11 @@ class InProcessRuntime:
                     self._diagnostic_errors[identity['execution_id']] = f'lifecycle {operation}: {type(exc).__name__}: {exc}'
                     if operation == 'peek':
                         self._lifecycle_delivery_error = f'{type(exc).__name__}: {exc}'
+                    if priority_execution_id is None and isinstance(event, dict) and isinstance(event.get('sequence'), int):
+                        self._lifecycle_scan_cursor = max(0, event['sequence'] - 1)
                     if ((priority_execution_id is not None or wait_for_writer) and
                             (self._storage_contention(exc) or isinstance(exc, TimeoutError)) and
                             time.monotonic() < deadline):
-                        if priority_execution_id is None and isinstance(event, dict) and isinstance(event.get('sequence'), int):
-                            self._lifecycle_scan_cursor = max(0, event['sequence'] - 1)
                         self._stop_event.wait(min(.01, max(0.0, deadline - time.monotonic())))
                         continue
                     if identity['execution_id'] == '<unknown>' or len(failed_receivers) >= 127:
@@ -5333,11 +5341,11 @@ class InProcessRuntime:
                                 last_entry_checkpoint is not None
                                 and live_sample.domain_id == last_entry_checkpoint.domain_id
                                 and live_sample.domain_scope == last_entry_checkpoint.domain_scope
-                                and 0.0 <= (live_sample.elapsed_at - last_entry_checkpoint.elapsed_at) < 0.25
+                                and 0.0 <= (live_sample.elapsed_at - last_entry_checkpoint.elapsed_at) < (1.0 if os.name == "nt" else 0.25)
                                 and abs(
                                     live_sample.wall_at
                                     - (last_entry_checkpoint.wall_at + (live_sample.elapsed_at - last_entry_checkpoint.elapsed_at))
-                                ) <= 0.05
+                                ) <= (0.15 if os.name == "nt" else 0.05)
                                 and projected.clock_status == "trusted"
                                 and (projected.remaining_work_seconds is None or projected.remaining_work_seconds > 0.5)
                             ):
@@ -7361,25 +7369,17 @@ class InProcessRuntime:
                                         fg_close_active.add(generation)
                                         fg_close_generation = generation
                             local = recorder.snapshot()
-                            with self._diagnostic_pending_lock:
-                                pre_marked_finish = (
-                                    not self._diagnostic_pending_overflow
-                                    and running_lease.execution_id not in self._diagnostic_failed_executions
-                                    and lifecycle_producer_id in self._lifecycle_active_tokens
-                                )
-                                if pre_marked_finish:
-                                    self._lifecycle_finished.add(lifecycle_producer_id)
                             self._diagnostic_note(running_lease, "driver_close", {
                                 "receipt": receipt, "dropped_events": local["dropped_events"],
                                 "collection_gaps": local["collection_gaps"], "error": local["error"],
                                 "telemetry_incomplete": not receipt.get("final_flush_persisted", False)
                                     or not receipt.get("source_closed", False)
-                                    or local["dropped_events"] > 0 or local["collection_gaps"] > 0})
-                            if pre_marked_finish:
-                                with self._diagnostic_pending_lock:
-                                    if (self._diagnostic_pending_overflow
-                                            or running_lease.execution_id in self._diagnostic_failed_executions):
-                                        self._lifecycle_finished.discard(lifecycle_producer_id)
+                                    or local["dropped_events"] > 0 or local["collection_gaps"] > 0},
+                                _mark_producer_finished=lifecycle_producer_id)
+                            with self._diagnostic_pending_lock:
+                                if (self._diagnostic_pending_overflow
+                                        or running_lease.execution_id in self._diagnostic_failed_executions):
+                                    self._lifecycle_finished.discard(lifecycle_producer_id)
                         # A completed future may have deferred release while this
                         # driver recorder was still registered. Revisit only that
                         # exact completed generation after retiring the driver.

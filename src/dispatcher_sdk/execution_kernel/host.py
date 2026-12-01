@@ -310,6 +310,7 @@ class RuntimeHost:
         self._executor: ThreadPoolExecutor | None = None
         self._futures: set[Future[Any]] = set()
         self._probe_futures: set[Future[Any]] = set()
+        self._probe_started_at: dict[Future[Any], float] = {}
         self._future_wake_gen: dict[Future[Any], int] = {}
         self._wake_pending = False
         self._pump_requested = False
@@ -908,6 +909,7 @@ class RuntimeHost:
             self._empty_poll_streak = 0
             self._next_worker_poll = 0.0
             self._probe_futures.clear()
+            self._probe_started_at.clear()
             self._idle_prune_dirty = True
             self._last_activity_mono = time.monotonic()
             self._wake_event.set()
@@ -2516,6 +2518,7 @@ class RuntimeHost:
                 self._empty_poll_streak = 0
                 self._next_worker_poll = 0.0
                 self._probe_futures.clear()
+                self._probe_started_at.clear()
                 self._idle_prune_dirty = True
                 self._last_activity_mono = now
                 self._wake_event.set()
@@ -2533,6 +2536,7 @@ class RuntimeHost:
                 self._empty_poll_streak = 0
                 self._next_worker_poll = 0.0
                 self._probe_futures.clear()
+                self._probe_started_at.clear()
                 self._idle_prune_dirty = True
                 self._last_activity_mono = now
                 self._wake_event.set()
@@ -2548,6 +2552,7 @@ class RuntimeHost:
             for future in done:
                 self._futures.remove(future)
                 self._probe_futures.discard(future)
+                self._probe_started_at.pop(future, None)
                 gen_map[future] = self._future_wake_gen.pop(future, 0)
         for future in done:
             try:
@@ -2585,6 +2590,7 @@ class RuntimeHost:
                     self._empty_poll_streak = 0
                     self._next_worker_poll = 0.0
                     self._probe_futures.clear()
+                    self._probe_started_at.clear()
                 elif any_empty and not self._wake_pending and empty_max_gen >= self._wake_count:
                     self._queue_likely_empty = True
                     self._empty_poll_streak += 1
@@ -2607,6 +2613,11 @@ class RuntimeHost:
                 self._queue_likely_empty = False
                 self._empty_poll_streak = 0
             active = len(self._futures)
+            for pfut in tuple(self._probe_futures):
+                started_at = self._probe_started_at.get(pfut)
+                if started_at is not None and (now - started_at) >= 0.25:
+                    self._probe_futures.discard(pfut)
+                    self._probe_started_at.pop(pfut, None)
             active_probes = len(self._probe_futures)
             queue_likely_empty = self._queue_likely_empty
             empty_streak = self._empty_poll_streak
@@ -2622,28 +2633,13 @@ class RuntimeHost:
         if slots <= 0:
             return
         probe_mode = False
-        if not force and not wake_pending and (active == 0 or queue_likely_empty):
-            kernel = getattr(self.runtime, "kernel", None)
-            hint = getattr(kernel, "_ready_queue_hint", None)
-            has_ready_work = False
-            if queue_likely_empty and callable(hint):
-                try:
-                    has_ready_work = hint(1) > 0
-                except Exception:
-                    has_ready_work = False
-            if has_ready_work:
-                with self._lock:
-                    self._queue_likely_empty = False
-                    self._empty_poll_streak = 0
-                if slots > 1 and callable(hint):
-                    slots = min(slots, max(1, hint(slots)))
-            else:
-                # Avoid stampeding all idle worker slots on an empty queue: allow
-                # at most 1 probe slot alongside any active long-running workers.
-                if active_probes >= 1:
-                    return
-                slots = 1
-                probe_mode = True
+        if not force and not wake_pending:
+            # Periodic background poll with no new wake() or worker completion:
+            # allow at most 1 in-flight probe slot alongside active handlers.
+            if active_probes >= 1:
+                return
+            slots = 1
+            probe_mode = True
         elif slots > 1:
             kernel = getattr(self.runtime, "kernel", None)
             hint = getattr(kernel, "_ready_queue_hint", None)
@@ -2669,6 +2665,7 @@ class RuntimeHost:
                 self._future_wake_gen[future] = submit_wake_gen
                 if probe_mode:
                     self._probe_futures.add(future)
+                    self._probe_started_at[future] = now
             add_cb = getattr(future, "add_done_callback", None)
             if callable(add_cb):
                 try:
@@ -2676,7 +2673,7 @@ class RuntimeHost:
                 except Exception:
                     pass
         if submitted > 0:
-            if queue_likely_empty and not wake_pending:
+            if (queue_likely_empty or probe_mode) and not wake_pending:
                 delays = (
                     self.pump_interval,
                     max(self.pump_interval, 0.20),
