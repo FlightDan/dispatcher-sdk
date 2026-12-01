@@ -815,6 +815,9 @@ def _verify_stage_fingerprint(path: Path, identity: tuple[int, int], expected_si
             raise SettlementBusyError(mismatch_message)
 
 
+_DEFAULT_TIMEOUT: float = .5 if os.name == "nt" else .1
+
+
 class SettlementJournal:
     """Full-sync SQLite facts bound to ``source_id`` and resolved Kernel path.
 
@@ -825,11 +828,11 @@ class SettlementJournal:
     """
 
     def __init__(self, path: str | Path, *, source_id: str, kernel_path: str | Path,
-                 timeout_seconds: float = .1) -> None:
+                 timeout_seconds: float = _DEFAULT_TIMEOUT) -> None:
         self._bind(path, source_id=source_id, kernel_path=kernel_path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         cold_uncontended = (
-            timeout_seconds == .1
+            timeout_seconds == _DEFAULT_TIMEOUT
             and not any(
                 os.path.lexists(self.path + suffix)
                 for suffix in (
@@ -888,7 +891,7 @@ class SettlementJournal:
 
     @classmethod
     def open_readonly(cls, path: str | Path, *, source_id: str, kernel_path: str | Path,
-                      timeout_seconds: float = .1) -> SettlementJournal:
+                      timeout_seconds: float = _DEFAULT_TIMEOUT) -> SettlementJournal:
         """Validate existing receipts without creating or changing storage."""
         journal = cls.__new__(cls)
         journal._bind(path, source_id=source_id, kernel_path=kernel_path)
@@ -900,7 +903,7 @@ class SettlementJournal:
 
     @classmethod
     def open_existing(cls, path: str | Path, *, source_id: str, kernel_path: str | Path,
-                      timeout_seconds: float = .1) -> SettlementJournal:
+                      timeout_seconds: float = _DEFAULT_TIMEOUT) -> SettlementJournal:
         """Open an existing v3 or v4 journal without upgrading storage."""
         journal = cls.__new__(cls)
         journal._bind(path, source_id=source_id, kernel_path=kernel_path)
@@ -912,7 +915,7 @@ class SettlementJournal:
 
     @classmethod
     def open_split(cls, path: str | Path, *, source_id: str, kernel_path: str | Path,
-                   timeout_seconds: float = .1) -> SettlementJournal:
+                   timeout_seconds: float = _DEFAULT_TIMEOUT) -> SettlementJournal:
         """Open a v5 journal for split-aware maintenance; not a runtime activation."""
         journal = cls.__new__(cls)
         journal._bind(path, source_id=source_id, kernel_path=kernel_path)
@@ -925,7 +928,7 @@ class SettlementJournal:
     @classmethod
     def open_intents(cls, path: str | Path, *, source_id: str, kernel_path: str | Path,
                      kernel_store_id: str, journal_incarnation_id: str,
-                     timeout_seconds: float = .1) -> SettlementJournal:
+                     timeout_seconds: float = _DEFAULT_TIMEOUT) -> SettlementJournal:
         """Open an explicitly activated v6 journal; never create or relocate it."""
         journal = cls.__new__(cls)
         journal._bind(path, source_id=source_id, kernel_path=kernel_path)
@@ -1819,7 +1822,7 @@ class SettlementJournal:
         return value
 
     def record_preentry_intent(self, intent_id: str, lease: ExecutionLease, *,
-                               timeout_seconds: float = .1,
+                               timeout_seconds: float = _DEFAULT_TIMEOUT,
                                _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
         """Durably retain an immutable intent, without granting execution authority."""
         deadline = time.monotonic() + _positive(timeout_seconds, "timeout_seconds")
@@ -2017,7 +2020,7 @@ class SettlementJournal:
         result['oversized'] = False
         return result
 
-    def inspect_preentry_intent(self, intent_id: str, *, timeout_seconds: float = .1,
+    def inspect_preentry_intent(self, intent_id: str, *, timeout_seconds: float = _DEFAULT_TIMEOUT,
                                 max_bytes: int = _MAX_RECOVERY_RECORD_BYTES,
                                 _deadline_at: float | None = None, _evidence=None) -> dict[str, Any] | None:
         """Read a bounded exact intent; absence is not proof of no handler entry."""
@@ -2242,7 +2245,7 @@ class SettlementJournal:
 
     def record_split(self, lease: ExecutionLease, fact: ExecutionResultV2,
                      decision: ExecutionResultV2, budget: BudgetEnvelope, *,
-                     timeout_seconds: float = .1) -> dict[str, Any]:
+                     timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Atomically retain a handler fact and a distinct timeout decision.
 
         A returned receipt confirms exact durable replay. This API records
@@ -2277,7 +2280,7 @@ class SettlementJournal:
             return receipt
 
     def inspect_split(self, identity: ExecutionLease | Mapping[str, Any], *,
-                      timeout_seconds: float = .1, max_bytes: int = _MAX_RECOVERY_RECORD_BYTES) -> dict[str, Any] | None:
+                      timeout_seconds: float = _DEFAULT_TIMEOUT, max_bytes: int = _MAX_RECOVERY_RECORD_BYTES) -> dict[str, Any] | None:
         """Read a bounded v5 split receipt, or None when no split receipt exists.
 
         A stored decision is a caller-supplied fact, not proof of budget
@@ -2292,7 +2295,7 @@ class SettlementJournal:
             existing = _read_split(connection, key, max_bytes)
             return None if existing is None else existing[1]
 
-    def next_split_pending(self, *, after_rowid: int = 0, timeout_seconds: float = .1,
+    def next_split_pending(self, *, after_rowid: int = 0, timeout_seconds: float = _DEFAULT_TIMEOUT,
                            max_bytes: int = _MAX_RECOVERY_RECORD_BYTES) -> dict[str, Any] | None:
         """Read one v5 pending row in a single snapshot, without claiming it.
 
@@ -2378,7 +2381,7 @@ class SettlementJournal:
             return {'cursor': cursor, 'kind': kind, 'oversized': False, 'receipt': receipt}
 
     def record(self, lease: ExecutionLease, result: ExecutionResultV2 | Mapping[str, Any], *,
-               evidence: dict[str, Any] | None = None, timeout_seconds: float = .1,
+               evidence: dict[str, Any] | None = None, timeout_seconds: float = _DEFAULT_TIMEOUT,
                _kernel_committed: bool = False) -> dict[str, Any]:
         """Commit original facts and initial diagnostics atomically.
 
@@ -2434,7 +2437,7 @@ class SettlementJournal:
         return receipt
 
     def note(self, identity: ExecutionLease | Mapping[str, Any], phase: str, evidence: dict[str, Any], *,
-             timeout_seconds: float = .1, note_id: str | None = None,
+             timeout_seconds: float = _DEFAULT_TIMEOUT, note_id: str | None = None,
              _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
         """Append a diagnostic receipt without changing result or execution authority.
 
@@ -2471,7 +2474,7 @@ class SettlementJournal:
 
     def lifecycle_note(self, identity: ExecutionLease | Mapping[str, Any], phase: str, evidence: dict[str, Any], *,
                        store_id: str, outbox_sequence: int, legacy_note_id: str | None = None,
-                       timeout_seconds: float = .1, _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
+                       timeout_seconds: float = _DEFAULT_TIMEOUT, _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
         """Record a Kernel outbox receipt in a namespace separate from note IDs."""
         deadline = time.monotonic() + _positive(timeout_seconds, 'timeout_seconds')
         if _deadline_at is not None:
@@ -2525,7 +2528,7 @@ class SettlementJournal:
                 raise SettlementConflictError("lifecycle receipt contents differ or note is missing")
             return _note(row)
 
-    def lifecycle_note_batch(self, events, *, timeout_seconds=.1, _deadline_at=None, _evidence=None):
+    def lifecycle_note_batch(self, events, *, timeout_seconds: float = _DEFAULT_TIMEOUT, _deadline_at=None, _evidence=None):
         """Record an execution prefix with at most 64 nested containers.
 
         The JSON node limit equals the encoded payload byte limit (256 KiB,
@@ -2876,7 +2879,7 @@ class SettlementJournal:
             raise SettlementBindingError("Kernel lifecycle retirement proof invalid") from exc
 
     def prune_lifecycle_notes(self, execution_id: str, attempt: int, fence: int, *, store_id: str,
-                              limit: int = 128, timeout_seconds: float = .1) -> dict[str, Any]:
+                              limit: int = 128, timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Remove only lifecycle receipts through a durably retired generation."""
         deadline = time.monotonic() + _positive(timeout_seconds, 'timeout_seconds')
         _identifier(execution_id, 'execution_id')
@@ -2899,7 +2902,7 @@ class SettlementJournal:
 
     def lifecycle_receipt_committed(self, identity: ExecutionLease | Mapping[str, Any], phase: str,
                                     evidence: dict[str, Any], *, store_id: str,
-                                    outbox_sequence: int, timeout_seconds: float = .1, _deadline_at=None, _evidence=None) -> bool:
+                                    outbox_sequence: int, timeout_seconds: float = _DEFAULT_TIMEOUT, _deadline_at=None, _evidence=None) -> bool:
         """Read the exact v4 receiver receipt for a protected Kernel ACK."""
         if _evidence is not None:
             _activated_identity(identity)
@@ -2946,7 +2949,7 @@ class SettlementJournal:
                                            outbox_sequence: int, legacy_note_id: str,
                                            note_sequence: int, credential: Any,
                                            verify_host: Callable[[Any, dict[str, Any]], bool],
-                                           timeout_seconds: float = .1) -> dict[str, Any]:
+                                           timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Bind a pre-v4 committed note only with independent host provenance.
 
         The host must attest that the exact note was the receiver's durable
@@ -3016,7 +3019,7 @@ class SettlementJournal:
             return _note(note)
 
     def record_supervisor_outcome(self, identity: ExecutionLease | Mapping[str, Any], outcome_json: str, *,
-                                  timeout_seconds: float = .1) -> dict[str, Any]:
+                                  timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Record an observed POSIX worker packet, not settlement or cleanup.
 
         An exact pre-spawn intent must already exist. An oversized, invalid or
@@ -3026,7 +3029,7 @@ class SettlementJournal:
 
     def _record_supervisor_disposition(self, lease: ExecutionLease, outcome_json: str,
                                        disposition: dict[str, Any], *,
-                                       timeout_seconds: float = .1) -> dict[str, Any]:
+                                       timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Store supervisor facts with the observation; grants no completion authority."""
         if type(lease) is not ExecutionLease:
             raise TypeError('supervisor disposition requires the original lease')
@@ -3077,14 +3080,14 @@ class SettlementJournal:
             return _note(row)
 
     def record_worker_tree_cleanup(self, identity: ExecutionLease | Mapping[str, Any], *,
-                                   timeout_seconds: float = .1) -> dict[str, Any]:
+                                   timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Record the POSIX supervisor's containment observation, not its own reap."""
         return self._record_posix_worker_tree_cleanup(identity, supervisor_identity=None,
                                                      timeout_seconds=timeout_seconds)
 
     def _record_posix_worker_tree_cleanup(self, identity: ExecutionLease | Mapping[str, Any], *,
                                          supervisor_identity: dict[str, Any] | None,
-                                         timeout_seconds: float = .1) -> dict[str, Any]:
+                                         timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Record the POSIX supervisor's containment and optional identity together."""
         key = _key(identity)
         if len(key[0].encode('utf-8')) > 4096:
@@ -3242,7 +3245,7 @@ class SettlementJournal:
         return {'state': 'recorded'}, {'state': 'recorded'}
 
     def inspect_notes(self, execution_id: str, *, after: int = 0, limit: int = 50,
-                      max_bytes: int = 256 * 1024, timeout_seconds: float = .1,
+                      max_bytes: int = 256 * 1024, timeout_seconds: float = _DEFAULT_TIMEOUT,
                       _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
         """Read one bounded diagnostic page without loading oversized JSON.
 
@@ -3335,7 +3338,7 @@ class SettlementJournal:
         return report
 
     def _inspect_process_cleanup(self, identity: Mapping[str, Any], *,
-                                 timeout_seconds: float = .1,
+                                 timeout_seconds: float = _DEFAULT_TIMEOUT,
                                  include_posix_gone: bool = False) -> dict[str, Any] | None:
         """Read exact parent reap evidence, optionally checking Linux supervisor absence."""
         key = _key(identity, allow_unclaimed=True)
@@ -3362,7 +3365,7 @@ class SettlementJournal:
             return self._check_posix_supervisor_gone(connection, key) if include_posix_gone else None
 
     def _has_posix_containment(self, identity: Mapping[str, Any], *, launch_id: str,
-                               timeout_seconds: float = .1) -> bool:
+                               timeout_seconds: float = _DEFAULT_TIMEOUT) -> bool:
         """Read exact-launch containment directly or through the Runtime lifecycle receiver."""
         key = _key(identity)
         if not _canonical_uuid(launch_id) or len(key[0].encode("utf-8")) > 4096:
@@ -3450,7 +3453,7 @@ class SettlementJournal:
         return None
 
     def scan_supervisor_cleanup(self, *, after: int = 0, limit: int = 50,
-                                timeout_seconds: float = .1) -> dict[str, Any]:
+                                timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Page persisted supervisor intents/registrations and latest cleanup fact.
 
         The cursor scans note sequence numbers, including unrelated notes. An
@@ -3510,7 +3513,7 @@ class SettlementJournal:
                     "has_more": len(rows) > limit}
 
     def inspect_supervisor_handoff(self, identity: ExecutionLease | Mapping[str, Any], *,
-                                   max_bytes: int = 256 * 1024, timeout_seconds: float = .1, _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
+                                   max_bytes: int = 256 * 1024, timeout_seconds: float = _DEFAULT_TIMEOUT, _deadline_at: float | None = None, _evidence=None) -> dict[str, Any]:
         """Read exact-generation observations within the total UTF-8 JSON byte bound.
 
         Missing, malformed or oversized observations are unknown, not proof that
@@ -3600,7 +3603,7 @@ class SettlementJournal:
                     result['facts'][label] = {'state': 'unknown', 'reason': 'byte_budget_exceeded'}
         return result
 
-    def pending(self, limit: int = 50, *, timeout_seconds: float = .1,
+    def pending(self, limit: int = 50, *, timeout_seconds: float = _DEFAULT_TIMEOUT,
                 after: tuple[float, str, int, int] | None = None) -> list[dict[str, Any]]:
         """Return at most ``limit`` obligations eligible for maintenance retry."""
         if type(limit) is not int or not 1 <= limit <= 50:
@@ -3617,7 +3620,7 @@ class SettlementJournal:
                 (() if after is None else after) + (limit,)).fetchall()
             return [_record(row) for row in rows]
 
-    def next_pending_round_robin(self, *, timeout_seconds: float = .1,
+    def next_pending_round_robin(self, *, timeout_seconds: float = _DEFAULT_TIMEOUT,
                                  max_record_bytes: int = _MAX_RECOVERY_RECORD_BYTES,
                                  _exclude_keys: tuple[tuple[str, int, int], ...] = ()) -> dict[str, Any] | None:
         """Advance a durable scan position, without claiming or settling work.
@@ -3715,7 +3718,7 @@ class SettlementJournal:
             raise SettlementBusyError('settlement recovery decoding budget elapsed')
         return record
 
-    def pending_script_output(self, *, timeout_seconds: float = .1) -> list[dict[str, Any]]:
+    def pending_script_output(self, *, timeout_seconds: float = _DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
         """Find one original artifact obligation, including settled executions.
 
         Cleanup confirmation belongs to the original outcome receipt. A result
@@ -3742,7 +3745,7 @@ class SettlementJournal:
                      "evidence": {"script_output_recovery": json.loads(row["marker"])}}]
 
     def record_script_output(self, identity: ExecutionLease | Mapping[str, Any],
-                             evidence: dict[str, Any], *, timeout_seconds: float = .1) -> dict[str, Any]:
+                             evidence: dict[str, Any], *, timeout_seconds: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Retain the first bounded post-containment artifact fact exactly once."""
         key = _key(identity)
         encoded = _json(evidence)
@@ -3766,7 +3769,7 @@ class SettlementJournal:
                                            (cursor.lastrowid,)).fetchone())
 
     def inspect_script_output(self, identity: Mapping[str, Any], *,
-                              timeout_seconds: float = .1, _deadline_at: float | None = None, _evidence=None) -> dict[str, Any] | None:
+                              timeout_seconds: float = _DEFAULT_TIMEOUT, _deadline_at: float | None = None, _evidence=None) -> dict[str, Any] | None:
         """Read one saved-output fact independently of diagnostic pagination."""
         key = _key(identity)
         with self._connection(timeout_seconds, deadline_at=_deadline_at, _evidence=_evidence) as connection:
@@ -3782,7 +3785,7 @@ class SettlementJournal:
             return _note(row)
 
     def settle(self, identity: ExecutionLease | Mapping[str, Any], state: str, evidence: Mapping[str, Any], *,
-               timeout_seconds: float = .1, expected_revision: int | None = None) -> dict[str, Any]:
+               timeout_seconds: float = _DEFAULT_TIMEOUT, expected_revision: int | None = None) -> dict[str, Any]:
         """CAS settlement facts; resolved rows permit only exact replay.
 
         Passing an entire returned record uses its revision as the expected
@@ -3826,7 +3829,7 @@ class SettlementJournal:
                 "SELECT * FROM settlement_records WHERE execution_id=? AND attempt=? AND fence=?",
                 key).fetchone())
 
-    def inspect(self, execution_id: str, *, timeout_seconds: float = .1,
+    def inspect(self, execution_id: str, *, timeout_seconds: float = _DEFAULT_TIMEOUT,
                 limit: int = 50, max_bytes: int = 256 * 1024,
                 _deadline_at: float | None = None, _evidence=None) -> list[dict[str, Any]]:
         """Bound diagnostic loading without truncating the stored obligation.

@@ -6674,13 +6674,13 @@ class InProcessRuntime:
                 if record is None or deferred:
                     _wake_settlement()
                 return snapshot
-            operation_deadline = time.monotonic() + .5
+            operation_deadline = time.monotonic() + (1.0 if os.name == 'nt' else .5)
 
             def operation_timeout():
                 remaining = operation_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("completion operation window elapsed")
-                return min(.25, remaining)
+                return min(.75 if os.name == 'nt' else .25, remaining)
 
             if record is not None:
                 try:
@@ -6832,16 +6832,14 @@ class InProcessRuntime:
                     with self.kernel._control_lock(.1):
                         return self.kernel.get(lease.execution_id)
                 if isinstance(exc, BudgetClockUnknownError):
-                    if record is None:
-                        _wake_settlement()
+                    _wake_settlement()
                     self._activity_phase(lease, "result_pending", result_id=result.result_id,
                         durable_receipt=record is not None,
                         error=f"{type(exc).__name__}: {exc}", receipt_error=self._settlement_error)
                     return snapshot
                 if not self._storage_contention(exc) and not isinstance(exc, TimeoutError):
                     raise
-                if record is None:
-                    _wake_settlement()
+                _wake_settlement()
                 self._activity_phase(lease, "result_pending", result_id=result.result_id,
                     durable_receipt=record is not None,
                     error=f"{type(exc).__name__}: {exc}", receipt_error=self._settlement_error)
@@ -7001,7 +6999,8 @@ class InProcessRuntime:
                 thread_slot_owned = True
             try:
                 with self._lifecycle_lock if execution_id is None else self._bounded_lifecycle(
-                        .1, message="child lifecycle admission timed out"):
+                        .1 if targeted_child else (.5 if os.name == "nt" else .1),
+                        message="child lifecycle admission timed out"):
                     if self._closed or self._stop_requested.is_set():
                         return last_rejected
                     # Another worker may have lost its journal receipt since
@@ -7041,7 +7040,7 @@ class InProcessRuntime:
                             registry_revisions=revisions,
                             execution_id=execution_id,
                             exclude_execution_ids=exclusions,
-                            timeout_seconds=None if execution_id is None else .1,
+                            timeout_seconds=None if execution_id is None else (.1 if targeted_child else (1.0 if os.name == "nt" else .1)),
                             child_pool=targeted_child,
                             lifecycle_producer_id=lifecycle_producer_id,
                             lifecycle_slots=128,

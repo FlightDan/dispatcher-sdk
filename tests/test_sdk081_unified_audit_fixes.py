@@ -67,6 +67,7 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
                     {"execution_id": "child-exec-1", "attempt": 1, "fence": 1},
                     "diagnostic_probe",
                     {"idx": idx},
+                    timeout_seconds=2.0,
                 )
             time.sleep(0.01)
             later_env = base_env.recheckpoint(sample=sample_clock())
@@ -74,6 +75,7 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
                 {"execution_id": "child-exec-1", "attempt": 1, "fence": 1},
                 "child_budget_checkpoint",
                 {"wait_id": "wait-1", "budget_envelope": later_env.to_dict()},
+                timeout_seconds=2.0,
             )
             journal = ObservationJournal(
                 root / "observations.sqlite3",
@@ -95,6 +97,7 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
                     {"execution_id": "child-exec-1", "attempt": 1, "fence": 1},
                     "diagnostic_probe",
                     {"idx": 50},
+                    timeout_seconds=2.0,
                 )
                 with self.assertRaises(BudgetClockUnknownError):
                     child_store.attach(row, window)

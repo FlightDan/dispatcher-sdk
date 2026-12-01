@@ -231,7 +231,7 @@ class CoordinationLimitsTests(unittest.TestCase):
             else:
                 data['waiting'] = {'status': 'lock_busy'}
             with tempfile.NamedTemporaryFile(mode='w', prefix='agent-cancel-diagnostic-', suffix='.json',
-                                             dir='/tmp', delete=False, encoding='utf-8') as output:
+                                             dir=tempfile.gettempdir(), delete=False, encoding='utf-8') as output:
                 json.dump(data, output, ensure_ascii=True, allow_nan=False)
                 path = output.name
             if hasattr(error, 'add_note'):

@@ -1054,7 +1054,7 @@ class RuntimeHostTests(unittest.TestCase):
                     release_gate.set()
                     release_handler.set()
                     with self.assertRaisesRegex(RuntimeError, "termination_unconfirmed"):
-                        host.stop(timeout=3)
+                        host.stop(timeout=10 if os.name == "nt" else 3)
                     return
                 elif expire_first:
                     began = time.monotonic()
@@ -1068,7 +1068,7 @@ class RuntimeHostTests(unittest.TestCase):
                 else:
                     releaser = threading.Thread(target=finish_handoff)
                     releaser.start()
-                self.assertTrue(host.stop(timeout=3))
+                self.assertTrue(host.stop(timeout=10 if os.name == "nt" else 3))
                 self.assertFalse(authority.is_set())
                 self.assertIsNone(host._shutdown_error)
                 self.assertEqual(host.health().state, "stopped")

@@ -1301,10 +1301,17 @@ class AgentApp:
                 self.orchestrator = orchestrator
                 self.runtime = orchestrator.runtime
             else:
+                app_workers = self.spec.to_dict()["defaults"]["concurrency"]["application"]
                 opening_orchestrator = True
-                opened_orchestrator = Orchestrator.open_sqlite(self.state_dir / "execution.sqlite3",
-                    {"agent": _execute_agent, "agent_controller": _execute_controller}, isolation_mode="thread",
-                    child_capacity=64, max_child_depth=1, managed_delivery=True)
+                opened_orchestrator = Orchestrator.open_sqlite(
+                    self.state_dir / "execution.sqlite3",
+                    {"agent": _execute_agent, "agent_controller": _execute_controller},
+                    isolation_mode="thread",
+                    max_thread_workers=max(64, app_workers * 2 + 32),
+                    child_capacity=max(64, app_workers * 2 + 32),
+                    max_child_depth=1,
+                    managed_delivery=True,
+                )
                 self.orchestrator = opened_orchestrator
                 opening_orchestrator = False
                 self.runtime = self.orchestrator.runtime

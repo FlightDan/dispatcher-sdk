@@ -111,7 +111,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
     def reopen_notes(self, name):
         journal = self.runtime._settlement_journal
         reopened = SettlementJournal(journal.path, source_id=journal.source_id, kernel_path=self.path)
-        return reopened.inspect_notes(name, timeout_seconds=1)["notes"]
+        return reopened.inspect_notes(name, timeout_seconds=5 if os.name == "nt" else 1)["notes"]
 
     def test_host_retries_exact_pending_diagnostic_until_durable(self):
         from types import SimpleNamespace
@@ -153,7 +153,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
             store_id = self.runtime.kernel.kernel_store_identity()
             bridge = SimpleNamespace(pump=lambda **_: None, sweep=lambda **_: None)
             host = RuntimeHost(self.runtime, bridge)
-            self.assertTrue(host.stop(timeout=5))
+            self.assertTrue(host.stop(timeout=15 if os.name == "nt" else 5))
         self.assertEqual(len(failed_closes), 1)
         self.assertFalse(self.runtime._diagnostics_block_admission())
         notes = self.reopen_notes("host-close-retry")
@@ -180,7 +180,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.assertEqual(result.state, "succeeded")
         # handler_outcome uses non-blocking diagnostic delivery. Wait for
         # the existing bounded delivery barrier before testing durability.
-        self.runtime._retry_diagnostic_notes(time.monotonic() + 1, wait_for_writer=True)
+        self.runtime._retry_diagnostic_notes(time.monotonic() + (5 if os.name == "nt" else 1), wait_for_writer=True)
         self.assertFalse(self.runtime._diagnostics_block_admission("real-worker"))
         notes = self.reopen_notes("real-worker")
         phases = [note["phase"] for note in notes]

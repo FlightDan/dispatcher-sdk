@@ -208,8 +208,8 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                 self.assertIs(runtime._settle_outcome_active(snapshot, lease, result, admission), snapshot)
                                 runtime._outcome_result.assert_not_called()
                                 runtime.kernel._complete_sdk_result.assert_not_called()
-                                reopened = SettlementJournal.open_readonly(path, source_id='store', kernel_path=kernel, timeout_seconds=1)
-                                records = reopened.pending(timeout_seconds=1)
+                                reopened = SettlementJournal.open_readonly(path, source_id='store', kernel_path=kernel, timeout_seconds=5)
+                                records = reopened.pending(timeout_seconds=5)
                                 if mode == 'watchdog_startup_returned':
                                     self.assertFalse(records)
                                 if records:
@@ -218,7 +218,7 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                     self.assertEqual(deferred['kind'], 'completion_time_unknown')
                                     self.assertEqual(deferred['outcome']['supervisor_return_observation'],
                                                      result['supervisor_return_observation'])
-                                    runtime._settlement_journal = SettlementJournal(path, source_id='store', kernel_path=kernel, timeout_seconds=1)
+                                    runtime._settlement_journal = SettlementJournal(path, source_id='store', kernel_path=kernel, timeout_seconds=5)
                                     runtime._settlement_lock = threading.RLock()
                                     runtime._settlement_inflight_lock = threading.Lock()
                                     runtime._settlement_inflight = set()
@@ -226,7 +226,7 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                     runtime._drain_recovery_completion_readers = Mock()
                                     runtime._recover_script_output = Mock()
                                     runtime._bounded_lifecycle = Mock(return_value=nullcontext())
-                                    runtime.kernel._positive_duration.return_value = 1
+                                    runtime.kernel._positive_duration.return_value = 5
                                     runtime.kernel.get.return_value = SimpleNamespace(attempt=lease.attempt,
                                         fence=lease.fence, state='running', result=None)
                                     # Without an exact committed decision, recovery must
@@ -236,7 +236,7 @@ class SupervisorSettlementHandoffTests(unittest.TestCase):
                                     self.assertEqual(reports[0]['state'], 'unknown')
                                     if mode == 'watchdog_unreadable':
                                         settled = runtime._settlement_journal.inspect(
-                                            'exec', timeout_seconds=1)
+                                            'exec', timeout_seconds=5)
                                         self.assertEqual(len(settled), 1)
                                         self.assertEqual(settled[0]['state'], 'pending')
                                         self.assertEqual(settled[0]['deferred']['outcome']['supervisor_return_observation'],

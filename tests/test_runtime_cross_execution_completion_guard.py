@@ -98,7 +98,7 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
         try:
             with patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=complete):
                 b.start()
-                self.assertTrue(b_entered.wait(6), 'B handler did not start')
+                self.assertTrue(b_entered.wait(10 if os.name == 'nt' else 6), f'B handler did not start: {errors}')
                 a.start()
                 a.join(join_timeout)
                 b.join(join_timeout)

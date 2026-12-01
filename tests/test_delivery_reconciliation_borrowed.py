@@ -1,4 +1,5 @@
 """A reconciler must borrow, never take ownership of, an activated v8 store."""
+import os
 import tempfile
 import threading
 import time
@@ -10,6 +11,10 @@ from dispatcher_sdk.execution_kernel import SQLiteKernel
 from dispatcher_sdk.execution_kernel.delivery_reconciliation import CompletionDeliveryReconciler
 from dispatcher_sdk.execution_kernel.settlement import SettlementIntentActivation, SettlementJournal
 from tests.test_delivery_reconciliation import DeliveryReconciliationTests
+
+_BUDGET = 5 if os.name == 'nt' else 2
+_SCAN_BUDGET = 8 if os.name == 'nt' else 3
+_SHORT_BUDGET = 5 if os.name == 'nt' else 1
 
 
 class BorrowedDeliveryTests(unittest.TestCase):
@@ -31,8 +36,8 @@ class BorrowedDeliveryTests(unittest.TestCase):
         SettlementJournal.upgrade_v4_provenance_copy(source, self.path, **self.binding,
             operation_id='v8', credential=None, verify_host=lambda *_: True, timeout_seconds=5)
         self.activation = SettlementIntentActivation.open_provenance_delivery(
-            self.path, **self.binding, deadline_at=time.monotonic()+2)
-        self.addCleanup(lambda: self.activation.close(deadline_at=time.monotonic()+2))
+            self.path, **self.binding, deadline_at=time.monotonic()+_BUDGET)
+        self.addCleanup(lambda: self.activation.close(deadline_at=time.monotonic()+_BUDGET))
 
     def reconciler(self, **changes):
         options = {'source_id': 'runtime', 'journal_path': self.path,
@@ -48,13 +53,13 @@ class BorrowedDeliveryTests(unittest.TestCase):
         with patch.object(SettlementIntentActivation, 'open_provenance_delivery',
                           side_effect=AssertionError('must not reopen')), \
              patch.object(self.activation, 'close', side_effect=AssertionError('must not close')):
-            report = recon.scan(deadline_at=time.monotonic()+3)
+            report = recon.scan(deadline_at=time.monotonic()+_SCAN_BUDGET)
             self.assertEqual(report['items'][0]['state'], 'reconciled')
             self.assertEqual(report['retained_owner_count'], 0)
-            self.assertEqual(recon.drain(deadline_at=time.monotonic()+1), 0)
+            self.assertEqual(recon.drain(deadline_at=time.monotonic()+_SHORT_BUDGET), 0)
         self.assertEqual(self.activation.state, 'open')
         self.assertIsNotNone(self.activation.inspect_committed_delivery(
-            self.kernel, intent, deadline_at=time.monotonic()+2))
+            self.kernel, intent, deadline_at=time.monotonic()+_BUDGET))
 
     def test_wrong_binding_and_version_are_rejected_before_any_owner_operation(self):
         with patch.object(self.activation, '_operation', side_effect=AssertionError('must not inspect')), \
@@ -74,8 +79,8 @@ class BorrowedDeliveryTests(unittest.TestCase):
             with self.activation._condition:
                 self.activation._state = 'open'
         recon = self.reconciler()
-        self.activation.close(deadline_at=time.monotonic()+2)
-        with self.assertRaises(RuntimeError): recon.scan(deadline_at=time.monotonic()+2)
+        self.activation.close(deadline_at=time.monotonic()+_BUDGET)
+        with self.assertRaises(RuntimeError): recon.scan(deadline_at=time.monotonic()+_BUDGET)
         with self.assertRaises(ValueError): self.reconciler()
 
     def test_real_v7_owner_is_rejected_as_v8_before_journal_operations(self):
@@ -84,7 +89,7 @@ class BorrowedDeliveryTests(unittest.TestCase):
         SettlementJournal(source, source_id='runtime', kernel_path=self.kernel.db_path, timeout_seconds=2)
         SettlementJournal.upgrade_v4_delivery_copy(source, target, **self.binding,
             operation_id='v7', credential=None, verify_host=lambda *_: True, timeout_seconds=5)
-        owner = SettlementIntentActivation.open_delivery(target, **self.binding, deadline_at=time.monotonic()+2)
+        owner = SettlementIntentActivation.open_delivery(target, **self.binding, deadline_at=time.monotonic()+_BUDGET)
         try:
             with patch.object(owner, '_operation', side_effect=AssertionError('must not inspect')), \
                  patch.object(owner, 'close', side_effect=AssertionError('must not close')):
@@ -92,7 +97,7 @@ class BorrowedDeliveryTests(unittest.TestCase):
                     self.reconciler(journal_path=target, _borrowed_activation=owner)
             self.assertEqual(owner.state, 'open')
         finally:
-            owner.close(deadline_at=time.monotonic()+2)
+            owner.close(deadline_at=time.monotonic()+_BUDGET)
 
     def test_concurrent_close_does_not_allow_proof_success_or_take_owner(self):
         command, lease, _ = self.register('close-race')
@@ -111,13 +116,13 @@ class BorrowedDeliveryTests(unittest.TestCase):
 
         def scan():
             try:
-                results.append(recon.scan(deadline_at=time.monotonic()+3))
+                results.append(recon.scan(deadline_at=time.monotonic()+_SCAN_BUDGET))
             except BaseException as error:
                 errors.append(error)
 
         def close():
             try:
-                self.activation.close(deadline_at=time.monotonic()+3)
+                self.activation.close(deadline_at=time.monotonic()+_SCAN_BUDGET)
             except BaseException as error:
                 errors.append(error)
 

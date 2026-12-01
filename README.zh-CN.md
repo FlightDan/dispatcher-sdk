@@ -1,100 +1,247 @@
-# Dispatcher SDK：面向 AI Agent 的持久化任务编排
+# Dispatcher SDK
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Wiki](wiki/Home-zh-CN.md) | [Agent 接入文档](DocsforAgents/README.md) | [API 文档](docs/SDK.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Wiki](wiki/Home-zh-CN.md) | [Agent 接入导航](DocsforAgents/README.md) | [API 文档](docs/SDK.md)
 
-Dispatcher 在 Python 应用中运行函数和脚本，控制超时与取消，并用 SQLite 保存任务状态、结果和通知。
-重启后打开原数据库，可以继续处理排队任务。Agent 应用也可以订阅完成或恢复通知，再安排后续工作。
+Dispatcher SDK 是面向多 Agent 编程与自动化系统的嵌入式 Python 编排与持久化执行引擎。它提供多 Agent 协同调度、跨平台进程级任务隔离、全链路资源配额核算与基于 SQLite 的状态持久化能力。
 
-脚本还可以在远程沙箱中执行。SDK 按设定上限收集输出和制品，记录中断后仍需清理的资源。
-核心运行时只依赖 Python 标准库和 SQLite。
+核心运行时仅依赖 Python 标准库与内置 SQLite，无需额外部署消息队列、外部数据库或独立调度服务，可作为基础运行时直接集成至研发工具链、CLI 客户端、桌面应用与后端服务。
 
-## 可以做什么
+## 核心特性
 
-| 能力 | 用在什么地方 |
-| --- | --- |
-| 执行隔离与控制 | 在进程模式下独立运行任务；超时或取消时按平台尝试清理受监督的工作，清理可能失败或结果未知 |
-| 沙箱执行 | 通过可插拔的 `SandboxBackend`（沙箱后端接口）运行脚本，按设定的上限收集输出和制品，并保存清理和恢复所需的状态；可选的 OpenSandbox 适配器需要对应 SDK 和独立的沙箱服务 |
-| 持久化执行 | 将任务、结果和通知保存到 SQLite；关闭后重开原数据库，已入队的任务仍然存在 |
-| 有限重试 | 为允许重试的执行失败设置次数和退避间隔，避免无限重跑 |
-| 外部操作恢复 | 通过 Effect（登记外部操作的接口）记录文件写入、API 调用等操作并保存回执；中断后结果不确定时，等待应用核对并裁决 |
-| 多步任务编排 | 记录任务依赖、业务尝试和等待条件，由应用决定派发、返工或结束 |
-| 结果与通知 | 读取执行结果和脚本日志，把任务状态通知应用，让 Agent 接续流程，不必由 LLM（大语言模型）反复查询进度 |
-| 执行观测 | 查询进程状态、输出字节、模型与工具活动、应用进展和结构化等待；心跳和日志不会被算作应用进展 |
-| 继承执行预算 | 将 Run、父任务和本地期限传给子任务；恢复保留时钟下界，必要采样尚未确认时拒绝新业务 |
-| 受管停滞监管 | 用预留容量、内存限制和原通知预算运行已注册的监管处理函数；容量或内存不足会保留明确状态，由应用决定继续观察还是取消任务 |
-| 声明式 Agent 控制与混合挂载 | 通过 `AgentApp` 编排多 Agent 依赖图、动态调用组、返工、会话与预算，或通过 `Orchestrator.mount_agents` 挂载到单一共享执行引擎 |
-| 分级持久化、滑动清理与安全护栏 | 支持 `durability="tiered"` 结算同步屏障、4 KiB 内容去重、`RetentionPolicy.sliding_window`、`Orchestrator.upgrade_run` 与 64 KiB `application_state` 上限护栏 |
+- **零外部设施的嵌入式架构**：单包内置任务队列、WAL 状态存储、事件通知收件箱与会话管理，无需维护 Redis、PostgreSQL 或独立工作流集群。
+- **多模式 Agent 协同编排**：支持通过 Python API 或 YAML 定义多角色拓扑，提供基于输出与版本化制品（Artifact）的数据依赖触发、运行期受控动态调用与显式返工路由。
+- **权限边界与工作区隔离**：采用默认拒绝（Default-Deny）的跨角色访问控制（ACL），内置受管文件读写路径校验及私有、持久、共享工作区所有权锁，避免多 Agent 并发写冲突。
+- **全链路配额与进程级回收**：统一管控请求链截止时间、Agent 调用次数、模型推理轮次、并发上限与内存预留；超时或取消时通过平台原生机制（Linux `subreaper` / Windows `Job Object`）清理受管子进程树。
+- **确定性的故障恢复语义**：执行状态、会话上下文与外部副作用回执全程落盘；进程重启后支持按稳定 `request_id` 幂等续接，对结果未决的外部操作显式保留 `recovery_required` 状态以待核验。
 
-无需另外部署队列服务，也不绑定特定模型或 Agent 框架。
+## 架构定位对比
 
-## 什么时候使用 Dispatcher
-
-如果 Agent 应用需要运行工具或脚本、限制执行时长、保留任务状态，
-或把多个任务组织成可恢复的流程，就可以接入 Dispatcher。
-即使只运行一个函数任务，也不必先接入通知或多步编排。
-
-应用决定任务内容、验收标准和下一步操作。Dispatcher 负责执行控制、状态记录和消息投递。
-后台执行期间，宿主进程必须保持运行。
-
-接入边界：
-
-- 进程模式用于约束可信代码，提供超时、取消和进程清理。它不是不可信代码所需的文件、网络或权限沙箱；Agent 生成的代码仍需经过应用审查，或放进额外沙箱。
-- Linux 进程模式通过 subreaper 清理脱离原进程组的后代；其他 POSIX 平台提供进程组清理。Windows 使用 Job Object 执行原生进程和脚本。较早版本已在 Windows 11 x64（build 10.0.26100.9168）、Python 3.12.10 上通过原生测试，范围见 [Windows 运行时](docs/WINDOWS_RUNTIME.md)；当前原生矩阵证据与范围见验收索引。线程模式不能强制停止阻塞处理器。
-- 恢复时必须使用原数据库和匹配的 handler（任务处理函数）部署。重开数据库不会重置重试次数，也不保证中断的任务一定自动重跑。
-- SDK 不能撤销已经发生的写入或 API 调用。结果不确定时必须先核对再恢复；不能保证任意操作只发生一次。
-- `Dispatcher` 内置收件箱负责通知的持久化接收和去重。业务回调仍为至少一次调用；外部请求需要幂等键。本地业务 SQL 可用 `consume_results` 与消费标记一起提交。
-
-当前工作区版本为 `0.8.2`，要求 Python 3.10+。是否正式发布请查看
-[GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)。真实 ModPort 旧 Run
-接入和宿主验收与 SDK 发布分别核对；请使用与实际安装版本对应的文档。
-Kernel 存储使用 schema 20，Orchestrator 存储使用 schema 6，Agent 控制存储使用 schema 2，新建 Settlement Journal 使用 schema 4。旧数据库需要显式升级，
-打开前请阅读[存储与升级](docs/STORAGE_AND_UPGRADES.md)、[存储保留与维护](docs/STORAGE_RETENTION.md)、
-[Agent 控制层](docs/AGENT_CONTROL.md)和[兼容性说明](docs/PUBLIC_API.md)。
-[实施记录](docs/SDK_0_7_2_IMPLEMENTATION_STATUS.md)区分本地验证、平台覆盖、宿主接入和真实 Run 验收。
-
-执行观测与受管监管的用法见[执行指南](docs/EXECUTION_OBSERVABILITY.md)。
-[验收索引](docs/EXECUTION_OBSERVABILITY_ACCEPTANCE.md)记录安装包与原生矩阵证据、适用的平台跳过项和验证边界。
-可选的 OpenSandbox 适配器需要额外安装固定版本的 `opensandbox` 依赖，并连接独立的沙箱服务。
+| 评估维度 | 常规多 Agent 编排框架 | 分布式工作流系统 | Dispatcher SDK |
+| --- | --- | --- | --- |
+| 基础设施与依赖 | 进程内运行，第三方依赖链较重 | 需额外部署调度服务端与外部存储 | **Python 标准库 + SQLite 嵌入式运行**，核心零第三方依赖 |
+| 编码环境与进程管控 | 聚焦对话与状态图，缺乏子进程回收与目录锁 | 面向通用微服务，无内置编码工作区与角色权限模型 | **内置工作区所有权锁、文件工具边界与系统级子进程树清理** |
+| 资源与预算治理 | 需在业务层自行维护计数与超时透传 | 支持步骤超时，无模型轮次与多级调用配额核算 | **全链路自动继承时间窗口、调用次数、模型轮次与内存预留** |
+| 任务混编能力 | 确定性工具多作为普通内联函数执行 | 擅长确定性步骤，缺少原生多 Agent 协同原语 | **支持多 Agent 工作流与确定性 Python 任务共享同一持久化内核** |
 
 ## 安装
 
-在 Linux 终端运行以下命令，从源码安装：
+环境要求：Python 3.10 及以上版本。
 
 ```sh
-git clone https://github.com/FlightDan/dispatcher-sdk.git
-cd dispatcher-sdk
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install .
+# 安装核心执行与编排引擎（零第三方依赖）
+pip install dispatcher-sdk
+
+# 安装可选的 YAML 配置解析支持
+pip install "dispatcher-sdk[agents]"
 ```
 
-在 Windows PowerShell 中，使用 `.venv\Scripts\Activate.ps1` 激活环境。
-也可以从 [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases) 下载 wheel 包，
-再用 `python -m pip install <wheel文件路径>` 安装。
+使用默认编码运行时驱动真实模型任务前，需确保宿主环境已安装 `opencode` 可执行文件，并配置对应的模型服务凭据（如环境变量 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`）。如需对接远程沙箱服务，可选装 `pip install "dispatcher-sdk[opensandbox]"`。
 
-## 快速开始：一个托管任务
+## 快速开始
 
-`Dispatcher` 统一管理运行时、后台 Host、启动部署检查和通知收件箱。
-普通任务只需理解处理函数、任务和稳定请求 ID；复杂编排仍可使用下方的底层接口。
+### 1. 声明并调用单个编程 Agent
+
+通过 `ApplicationSpec` 与 `AgentSpec` 定义一个受限于指定代码目录的 `coder` 角色，并通过 `AgentApp` 启动本地受管宿主执行任务：
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "coder": AgentSpec(
+            "coder",
+            files={"read": ["src", "tests"], "write": ["src"]},
+            tools={"shell": False},
+        )
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    task = app.coder("分析 src 目录下的代码结构并给出优化建议")
+    print(task.wait(timeout=120))
+```
+
+同等配置也可声明为 `agents.yaml`：
+
+```yaml
+schema_version: 1
+defaults:
+  runtime:
+    model: openai/gpt-4o
+agents:
+  coder:
+    files:
+      read: ["src", "tests"]
+      write: ["src"]
+    tools:
+      shell: false
+```
+
+通过 `AgentApp.from_file("agents.yaml")` 在 Python 中加载并同步调用：
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp
+
+with AgentApp.from_file("agents.yaml", state_dir="./agent-state") as app:
+    print(app.run_once("coder", "分析 src 目录下的代码结构并给出优化建议", timeout=120))
+```
+
+或直接使用内置命令行工具完成无副作用环境预检与单次调用：
+
+```sh
+dispatcher-agents doctor -f agents.yaml
+dispatcher-agents run -f agents.yaml -a coder "分析 src 目录下的代码结构并给出优化建议"
+```
+
+### 2. 多 Agent 协同与任务交接
+
+Dispatcher SDK 支持**声明式数据流交接**与**运行期受控委派**两种多 Agent 协作模式。
+
+**（1）声明式数据依赖交接（DAG）**
+
+下游角色通过 `inputs` 引用上游角色的输出（`output`）或已发布制品（`artifacts.<name>`）。引擎自动解析依赖拓扑，在上游节点完成且必需制品就绪后调度下游节点：
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "planner": AgentSpec("planner"),
+        "coder": AgentSpec(
+            "coder",
+            inputs={"plan": {"ref": "planner.output"}},
+            files={"read": ["src", "tests"], "write": ["src"]},
+            output={"declared": {"patch": {}}, "required": ["patch"]},
+        ),
+        "reviewer": AgentSpec(
+            "reviewer",
+            inputs={
+                "plan": {"ref": "planner.output"},
+                "patch": {"ref": "coder.artifacts.patch"},
+            },
+        ),
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    root = app.planner("为订单结算模块补充幂等校验方案")
+    root.run.wait(timeout=300)
+    for invocation in root.run.invocations:
+        snap = invocation.snapshot
+        print(snap["agent"], snap["state"])
+```
+
+**（2）运行期动态委派（ACL 授权调用）**
+
+跨角色主动调用默认拒绝。通过 `can_invoke`（同步调用并等待结果）或 `can_send`（异步派发并共享当前 Run 预算）显式声明调用权限后，主控 Agent 可在执行过程中按需调度子 Agent：
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "lead": AgentSpec("lead", can_invoke=["coder", "reviewer"]),
+        "coder": AgentSpec("coder", files={"read": ["src"], "write": ["src"]}),
+        "reviewer": AgentSpec("reviewer"),
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    task = app.lead("定位并修复登录接口超时重试缺陷，修改完成后交由 reviewer 复核")
+    print(task.wait(timeout=300))
+```
+
+### 3. 资源配额治理与确定性任务托管
+
+**（1）Agent 并发度、内存预留与预算控制**
+
+应用层可统一设定最大活跃并发数、内存预留准入池及单次请求链预算（截止时间、Agent 调用上限、模型推理轮次）；单个角色可在此范围内进一步收紧配额。当父 Agent 等待子调用返回时，会自动释放活跃执行槽位并保留内存预留，引擎同步检测潜在的资源等待环：
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "coder": AgentSpec(
+            "coder",
+            concurrency={"agent": 2},
+            workspace={"mode": "private"},
+            budget={"seconds": 300, "model_turns": 20},
+        )
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+        "concurrency": {"application": 4},
+        "resources": {
+            "memory": {
+                "capacity_bytes": 2 * 1024**3,
+                "reservation_bytes": 512 * 1024**2,
+            }
+        },
+        "budget": {
+            "seconds": 600,
+            "agent_calls": 16,
+            "model_turns": 40,
+        },
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    task = app.coder("重构日志序列化模块并验证兼容性")
+    result = task.wait(timeout=300)
+    usage = task.run.usage
+    print("result:", result)
+    print("agent_calls:", usage["agent_calls"]["spent"], "/", usage["agent_calls"]["allowance"])
+    print("model_turns:", usage["model_turns"]["spent"], "/", usage["model_turns"]["allowance"])
+```
+
+**（2）本地 Python 任务的进程隔离与断点恢复**
+
+对于确定性的本地函数或脚本执行，可直接使用 `Dispatcher` 接口（亦可通过 `app.mount_agents(...)` 将上述多 Agent 编排挂载至同一 `Dispatcher` 引擎）。任务默认在独立进程中受控运行，超时自动回收，且重启应用后可通过原 `request_id` 直接读取持久化结果：
 
 ```python
 from pathlib import Path
 import tempfile
+import time
 
-from dispatcher_sdk import Dispatcher
+from dispatcher_sdk import Dispatcher, sdk_handler
 
 
-def double(payload, context):
-    return payload * 2
+@sdk_handler(revision="check-v1")
+def run_check(payload, context):
+    if payload.get("slow"):
+        time.sleep(5)
+    return {"files_checked": len(payload["files"])}
 
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "tasks.sqlite3"
-        with Dispatcher(path, {"double": double}) as app:
-            task = app.submit("double", 21, request_id="message-42")
-            result = task.wait(timeout=10)
-            print(result["value"])
+        db = Path(directory) / "tasks.sqlite3"
+        with Dispatcher(db, {"check": run_check}) as app:
+            stuck = app.submit("check", {"files": ["a.py"], "slow": True}, request_id="chk-1", timeout_seconds=0.5)
+            stuck.wait(timeout=10)
+            print("stuck:", stuck.state)
+
+            ok = app.submit("check", {"files": ["a.py", "b.py"]}, request_id="chk-2", timeout_seconds=5)
+            print("ok:", ok.wait(timeout=10)["value"])
+
+        with Dispatcher(db, {"check": run_check}) as reopened:
+            recovered = reopened.task("chk-2")
+            print("reopened:", recovered.state, recovered.wait(timeout=5)["value"])
 
 
 if __name__ == "__main__":
@@ -102,238 +249,38 @@ if __name__ == "__main__":
 ```
 
 ```text
-42
+stuck: timed_out
+ok: {'files_checked': 2}
+reopened: succeeded {'files_checked': 2}
 ```
 
-实际应用应使用固定数据库路径；临时目录仅用于示例。重启后打开同一路径，
-通过 `app.task("message-42")` 取回任务。相同请求 ID 和内容会返回原任务；
-内容改变则报冲突。上下文运行期间仍需维持应用进程，默认使用进程隔离。
+## 架构分层
 
-后台接收结果时，向 `Dispatcher` 传入 `on_result=callback`。SDK 先可靠接收通知，
-再调用业务回调；回调失败只重试消费，不重跑任务。本地业务 SQL 可改用
-`app.consume_results(mutation)`，回调接收 `(connection, notification)`，业务 SQL
-与消费标记在一个事务中提交。外部 API 调用仍需业务幂等；执行成功也不代替业务验收。
+SDK 按职责划分为三层公共接口，业务系统可按需组合接入：
 
-参见 [0.7 开发设计与迁移说明](docs/DEV_0_7.md)和[统一应用接口](docs/MANAGED_APPLICATION.md)。
+| 模块层级 | 核心接口 | 职责说明 |
+| --- | --- | --- |
+| **多 Agent 控制层** | `AgentApp`、`ApplicationSpec`、`AgentServer`、`dispatcher-agents` | 负责角色定义、依赖拓扑调度、持久会话、访问控制、工作区锁、Goal 验证与多维配额治理 |
+| **托管应用与混编层** | `Dispatcher`、`Task`、`@sdk_handler`、`mount_agents` | 提供单库托管执行、幂等任务提交、持久化通知收件箱，以及确定性任务与多 Agent 的单引擎混合挂载 |
+| **编排与执行内核层** | `Orchestrator`、`Kernel`、`ScriptSpec`、`SandboxBackend` | 提供底层状态机原语、进程隔离控制、外部副作用回执裁决（`effects.execute_once`）、分级 WAL 存储与远程沙箱适配 |
 
-### 快速开始：Agent CLI 与 Python 快捷接口
+## 运行与安全边界
 
-声明式多 Agent 工作流（使用 `pip install 'dispatcher-sdk[agents]'` 安装可选 YAML 支持）现已提供无副作用预检与单次命令行执行：
+- **进程隔离与安全沙箱的区别**：默认进程隔离用于管理可信代码的执行生命周期（超时控制、取消与后代进程清理），不构成针对不可信代码的文件系统或网络隔离沙箱。执行不可信生成代码需结合宿主审查或接入远程 [沙箱后端](docs/SANDBOX_RUNTIME.md)（如 [OpenSandbox 适配器](docs/SANDBOX_ADAPTERS.md)）。
+- **工具权限的作用范围**：`files.read` 与 `files.write` 作用于 SDK 内置文件工具的路径与句柄校验（拒绝通配符、路径越界与符号链接替换）；若宿主显式授予 `tools.shell` 或本地 MCP 服务权限，对应原生进程不受 SDK 文件工具路径策略限制。
+- **未决外部副作用的恢复策略**：SDK 不自动回滚已发生的外部写入或网络调用。当进程中断导致外部操作结果不确定时，任务将进入 `recovery_required` 或隔离状态，需由宿主依据外部证据执行显式裁决（详见 [恢复与副作用指南](docs/SDK_RECOVERY.md)）。
+- **版本升级与存储迁移**：后台任务运行期间宿主进程需保持存活。跨版本打开既有状态目录或 SQLite 数据库前，请先查阅 [存储与升级指南](docs/STORAGE_AND_UPGRADES.md) 与 [公开 API 兼容性说明](docs/PUBLIC_API.md) 并执行显式迁移。
 
-```sh
-dispatcher-agents doctor --model openai/gpt-4o
-dispatcher-agents run --model openai/gpt-4o "说明这个 SDK 的用途。"
-dispatcher-agents validate agents.yaml --env
-dispatcher-agents run -f agents.yaml -a planner --allow-internal-calls "起草执行计划。"
-dispatcher-agents status --state-dir ./.dispatcher-state --invocation-id <ID>
-dispatcher-agents cancel --state-dir ./.dispatcher-state --invocation-id <ID>
-dispatcher-agents upgrade-agent-store --state-dir ./.dispatcher-state --from-version 1
-```
+## 文档索引
 
-Python 侧提供 `AgentApp(model=...)`、`AgentApp.from_file("agents.yaml")` 和 `app.run_once("prompt")` 快捷入口，同时保持 `AgentApp.run(run_id)` 语义不变。ACL 仍保持默认拒绝；可在 `AgentSpec` 上声明调用方语法糖 `can_invoke` / `can_send`，或在可信内部协作场景传入 `allow_internal_calls=True`。完整说明见 [Agent 控制层](docs/AGENT_CONTROL.md)。
+- **多 Agent 控制层**：[Agent 控制层参考文档](docs/AGENT_CONTROL.md) | [Wiki：Agent 控制指南](wiki/Agent-Control-zh-CN.md)
+- **托管任务与通知消费**：[统一应用接口](docs/MANAGED_APPLICATION.md) | [原子任务提交](docs/TASK_SUBMISSION.md) | [持久化通知收件箱](docs/NOTIFICATION_INBOX.md)
+- **运行观测与停滞监管**：[执行观测与监管指南](docs/EXECUTION_OBSERVABILITY.md) | [进程清理证据说明](docs/CANCELLATION_EVIDENCE.md)
+- **底层编排、恢复与沙箱**：[SDK 编排操作](docs/SDK.md) | [故障恢复与外部副作用](docs/SDK_RECOVERY.md) | [远程沙箱运行时](docs/SANDBOX_RUNTIME.md) | [Windows 运行时说明](docs/WINDOWS_RUNTIME.md)
+- **存储维护与工程接入**：[存储与升级](docs/STORAGE_AND_UPGRADES.md) | [存储保留策略](docs/STORAGE_RETENTION.md) | [Coding Agent 接入索引](DocsforAgents/README.md)
 
-## 高级接入案例
+参与开发与测试请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，安全漏洞报告请参见 [SECURITY.md](SECURITY.md)，源码溯源记录见 [PROVENANCE.md](PROVENANCE.md)。
 
-### 1. 任务卡住时，超时终止任务和子进程
+## 许可证
 
-工具调用有时会阻塞，也可能启动其他子进程。任务超时后，进程模式按平台尝试清理；
-确认完成前，请核对该执行的[清理证据](docs/CANCELLATION_EVIDENCE.md)。
-
-这个 Linux 示例运行一个休眠 30 秒的函数；函数还会启动一个同样休眠的子进程。
-执行超时设为 2 秒。示例先确认函数进程和子进程都已退出，再用同一个 runtime（运行时实例）
-执行正常任务，验证后续任务仍能运行。
-
-```sh
-python examples/isolation_timeout.py
-```
-
-预期输出：
-
-```text
-timeout: timed_out; handler and child are gone
-next task: succeeded
-```
-
-<details>
-<summary>展开完整 Python 示例：进程隔离、超时清理、继续执行</summary>
-
-将代码保存为 `isolation_demo.py`，在 Linux 上运行 `python isolation_demo.py`。
-也可直接查看[示例文件](examples/isolation_timeout.py)。
-
-<!-- example-platform: linux -->
-
-```python
-import os
-from pathlib import Path
-import sys
-import tempfile
-import time
-
-from dispatcher_sdk.execution_kernel import ExecutionCommandV2, Kernel, RetryPolicy
-
-
-def sleep_with_child(payload, _context):
-    child = os.fork()
-    if child == 0:
-        time.sleep(30)
-        os._exit(0)
-    Path(payload["pid_file"]).write_text(f"{os.getpid()} {child}", encoding="ascii")
-    time.sleep(30)
-
-
-sleep_with_child.__execution_kernel_revision__ = "isolation-timeout-v1"
-
-
-def echo(payload, _context):
-    return payload
-
-
-echo.__execution_kernel_revision__ = "isolation-timeout-v1"
-
-
-def command(runtime, execution_id, handler_id, payload, timeout_seconds):
-    return ExecutionCommandV2(
-        execution_id=execution_id,
-        idempotency_key=execution_id,
-        registry_revision=runtime.registry_revision,
-        correlation_id=execution_id,
-        causation_id=None,
-        handler_id=handler_id,
-        handler_contract_version=1,
-        retry_policy=RetryPolicy(max_attempts=1),
-        timeout_seconds=timeout_seconds,
-        payload=payload,
-    )
-
-
-def assert_gone(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return
-    raise AssertionError(f"PID {pid} survived timeout cleanup")
-
-
-def main():
-    if os.name != "posix" or not sys.platform.startswith("linux"):
-        raise SystemExit("This example requires Linux process isolation.")
-
-    with tempfile.TemporaryDirectory(prefix="dispatcher-isolation-") as directory:
-        root = Path(directory)
-        pid_file = root / "pids.txt"
-        handlers = {"sleep": sleep_with_child, "echo": echo}
-        with Kernel.open_sqlite(root / "jobs.sqlite3", handlers, isolation_mode="process") as runtime:
-            runtime.submit(command(runtime, "timeout", "sleep", {"pid_file": str(pid_file)}, 2))
-            timed_out = runtime.run_once()
-            assert timed_out.state == "timed_out", timed_out.state
-            assert timed_out.result.error.code == "handler_timeout"
-            assert pid_file.exists(), "timed-out handler never reached startup"
-            pids = [int(value) for value in pid_file.read_text(encoding="ascii").split()]
-            assert len(pids) == 2, pids
-            for pid in pids:
-                assert_gone(pid)
-            print("timeout: timed_out; handler and child are gone")
-
-            runtime.submit(command(runtime, "next", "echo", {"message": "reused"}, 2))
-            succeeded = runtime.run_once()
-            assert succeeded.state == "succeeded"
-            assert succeeded.result.value == {"message": "reused"}
-            print("next task: succeeded")
-
-
-if __name__ == "__main__":
-    main()
-```
-
-示例运行的是可信函数。它把进程 ID（PID）写入临时目录，供示例检查进程是否已退出。
-这个模式负责控制进程生命周期，但不限制函数访问文件或网络。
-
-</details>
-
-应用也可以调用 `runtime.cancel` 显式取消任务。进程模式会尝试清理，结果可能未知；
-线程模式只能撤销提交结果和 Effect 的权限，无法强制停止阻塞线程。
-如果中断时有未决外部操作，任务可能进入 `recovery_required`（需要恢复），而不是直接结束。
-`ScriptSpec` 执行会登记 Effect，因此脚本中断时尤其需要检查恢复状态。
-详见[隔离与生命周期说明](docs/PUBLIC_API.md)。
-
-### 2. 重启后继续处理任务，中断后核对外部操作
-
-任务提交后即使应用退出，重新打开同一个数据库也能领取之前排队的任务。
-[持久化示例](examples/kernel_task.py)提交任务后关闭 runtime，再重开数据库执行任务，输出 `{'total': 60}`：
-
-```sh
-python examples/kernel_task.py
-```
-
-如果任务已经写入文件，却在保存操作回执前崩溃，直接重跑可能再次写入。
-[恢复示例](examples/effect_recovery.py)让 worker（负责执行任务的进程）在这个时点退出；应用检查文件，
-确认写入已发生后，通过 `resolve_effect` 记录裁决，再恢复执行，验证没有第二次写入：
-
-```sh
-python examples/effect_recovery.py
-```
-
-外部操作必须通过 `context.effects.execute_once` 登记。已提交的回执可以复用；
-未决操作会进入 `recovery_required`，由应用依据外部事实作出裁决。
-示例使用可控时钟跳过租约等待，只操作临时文件。
-
-普通执行失败和租约（领取任务后暂时占用它的期限）过期后的重投共用 `RetryPolicy.max_attempts`；
-这个数包括第一次领取，默认值是 1。应用应根据任务是否可安全重试，设置有限的次数和退避间隔。
-业务返工通过显式的新尝试完成，和执行重试、通知重投分别计数。
-详见[恢复与重试指南](docs/SDK_RECOVERY.md)。
-
-### 3. 根据前一步结果，决定下一项任务
-
-Agent 的多步工作通常要先检查结果，再决定继续、返工还是等待。
-应用可以在一个 Run（一次应用工作）中组织任务依赖，读到结果后显式提交下一步。
-
-[依赖任务示例](examples/dependent_tasks.py)先计算金额；应用检查结果后，
-把总额传给依赖它的收据任务，最后显式结束 Run，输出 `Invoice total: 60`：
-
-```sh
-python examples/dependent_tasks.py
-```
-
-即使依赖任务成功，也不会自动派发后继任务；单个任务成功也不会自动结束 Run。
-应用还可以登记等待条件，在条件满足后解除等待，或提交新的业务尝试。
-详见[SDK 操作与编排](docs/SDK.md)。
-
-## 接入自己的 Agent 应用
-
-根据要接入的能力选择入口：
-
-| 你要接入的能力 | 入口与应用责任 |
-| --- | --- |
-| 函数执行与隔离 | 用 `Kernel.open_sqlite` 注册 handler、选择隔离模式；命令设置超时与 `RetryPolicy`（重试策略） |
-| 脚本执行与日志 | 用 `ScriptSpec`（脚本配置）指定脚本、解释器、工作目录和日志目录，再由 `.command()` 设置超时 |
-| 持久化与恢复 | 使用固定数据库路径和匹配的 handler 部署；通过 `context.effects.execute_once` 记录外部操作，再按证据调用 `resolve_effect` |
-| 依赖、等待与业务返工 | 用 `Orchestrator` 创建 Run，通过 `apply_operations` 显式提交任务、依赖、等待、新尝试和结束操作 |
-| 后台运行 | 单独执行可用 `RuntimeHost`；编排场景用 `OrchestratorHost` 驱动执行、同步和通知投递 |
-| 应用通知 | 用 `watch_task` 的 `target` 关联对话或业务任务；回调可靠保存并去重通知，再由消费者接续流程 |
-| 活动与子任务 | 通过 `context.activity` 上报活动，用 `task.observe()` 查询；通过 `context.budget` 和 `context.children` 传递期限并执行子任务 |
-| 停滞监管 | 用 `task.watch_stall(...)` 配置策略，通过 `app.subscribe_stalls(...)` 订阅，并用 `app.stall_supervisor_status(...)` 查询预留监管执行；回调和受管处理函数的配置见执行观测文档 |
-
-## 深入阅读
-
-- [执行观测与监管](docs/EXECUTION_OBSERVABILITY.md)：活动、继承期限、子任务容量和独立受管监管处理器。
-- [原子提交单个任务](docs/TASK_SUBMISSION.md)：稳定请求 ID 与单处理器绑定。
-- [存储与升级](docs/STORAGE_AND_UPGRADES.md)：持久化配置、部署预检、备份、Run 分页与分段延续。
-- [Run 存储验证](docs/RUN_STORAGE_VALIDATION.md)：增量历史的实测增长与完整 Run 读取成本。
-- [可靠通知收件箱](docs/NOTIFICATION_INBOX.md)：带租约和 fence（防止旧消费者继续写入的标记）的消费及同事务业务 SQL。
-- [沙箱运行时](docs/SANDBOX_RUNTIME.md)与 [OpenSandbox 适配器](docs/SANDBOX_ADAPTERS.md)：远程执行、产物与销毁恢复。
-- [进程清理验证](docs/PROCESS_CLEANUP_VALIDATION.md)：Linux 清理证据与回退路径的限制。
-- [SDK 操作与示例](docs/SDK.md)：任务、依赖、等待与显式编排。
-- [Kernel 执行契约](src/dispatcher_sdk/execution_kernel/README.md)：隔离、超时、取消和持久化机制。
-- [恢复、重试与外部副作用](docs/SDK_RECOVERY.md)：中断后如何判断、等待和恢复。
-- [脚本执行与应用通知](docs/SDK_SCRIPT_WAKEUPS.md)：脚本、日志、回调和通知重试。
-- [可靠审计与业务放行](docs/SDK_INTEGRATION_FAQ.md)：独立游标、落盘后确认、终态排空和依赖结果检查。
-- [公开 API 与兼容性](docs/PUBLIC_API.md)：接口、平台差异和升级约束。
-
-开发和测试见 [CONTRIBUTING.md](CONTRIBUTING.md)，漏洞报告见
-[SECURITY.md](SECURITY.md)，源码来源见 [PROVENANCE.md](PROVENANCE.md)。
-
-## 开源许可证
-
-Dispatcher SDK 采用 [Apache License 2.0](LICENSE) 开源许可证。
-完整条款见 [LICENSE](LICENSE)，版权与署名信息见 [NOTICE](NOTICE)。
-源码分发包和 wheel 安装包均包含这两个文件。
+Dispatcher SDK 基于 [Apache License 2.0](LICENSE) 开源发布。完整许可条款见 [LICENSE](LICENSE)，版权与署名声明见 [NOTICE](NOTICE)。

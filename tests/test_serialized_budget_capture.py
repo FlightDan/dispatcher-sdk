@@ -108,11 +108,11 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
 
     def test_context_reuses_original_observation_after_later_watermark(self):
         context = self.context_after_initial_capture()
-        observation = _capture_serialized_completion_observation(context)
+        observation = _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 2)
         self.wall[0] += 3
         self.kernel.submit(replace(self.command, execution_id='later', idempotency_key='later'))
         with patch.object(self.kernel, '_wall_time', side_effect=AssertionError('must not resample')):
-            replay = _capture_serialized_completion_observation(context)
+            replay = _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 2)
         self.assertEqual(observation, replay)
         self.assertLess(replay.completed_at, self.kernel.current_time())
 
@@ -122,7 +122,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         token = self.kernel._begin_budget_sample('job', timeout_seconds=2, _owner=owner, _lease=self.lease)
         fact = self.envelope.recheckpoint(sample=sample_clock(wall_time=self.kernel._wall_time()))
         owner._captured(token, fact)
-        observed = _capture_serialized_completion_observation(context)
+        observed = _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 2)
         self.assertIsNone(owner._pending)
         self.assertEqual(token, owner._published_token)
         self.assertGreaterEqual(observed.completed_at, fact.checkpoint.wall_at)
@@ -177,12 +177,12 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
 
         with patch.object(owner, '_captured', side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
-                _capture_serialized_completion_observation(context)
+                _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 2)
         original_fact, original_sample = owner._serialized_fact, owner._serialized_sample
         self.wall[0] += 3
         self.kernel.submit(replace(self.command, execution_id='later', idempotency_key='later'))
         with patch.object(self.kernel, '_wall_time', side_effect=AssertionError('must not resample')):
-            observation = _capture_serialized_completion_observation(context)
+            observation = _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 2)
         self.assertEqual(original_fact, observation.envelope)
         self.assertEqual(original_sample, observation.sample)
         self.assertLess(observation.completed_at, self.kernel.current_time())
@@ -207,7 +207,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
 
     def test_prior_unbound_observation_cannot_authorize_new_owned_outcome(self):
         context = self.context_after_initial_capture()
-        _capture_serialized_completion_observation(context)
+        _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 2)
         active = threading.Event()
         active.set()
         owner = self.kernel._register_handler_completion_owner(self.lease, active, threading.Event())

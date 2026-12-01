@@ -1,116 +1,247 @@
-# Dispatcher SDK: local task execution and orchestration
+# Dispatcher SDK
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Wiki](wiki/Home.md) | [Docs for coding agents](DocsforAgents/README.md) | [API documentation](docs/SDK.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Wiki](wiki/Home.md) | [Docs for Coding Agents](DocsforAgents/README.md) | [API Documentation](docs/SDK.md)
 
-Dispatcher runs Python functions and scripts, controls timeouts and cancellation,
-and saves task state, results and notifications in SQLite. An Agent application
-can resume queued work after restart and subscribe to completion or recovery
-notifications.
+Dispatcher SDK is an embedded Python orchestration and durable execution engine for multi-agent coding and automation systems. It provides coordinated multi-agent scheduling, cross-platform process-level task isolation, end-to-end resource quota enforcement, and SQLite-backed state persistence.
 
-Scripts can also run in remote sandboxes. The SDK collects output and artifacts
-within configured limits and records the resources that still need cleanup after
-an interruption. The core uses only Python's standard library and SQLite.
+The core runtime depends only on the Python standard library and SQLite. It requires no external message broker, database server, or standalone orchestration cluster, and embeds directly into developer toolchains, CLI clients, desktop applications, and backend services.
 
-## What you can do
+## Key Capabilities
 
-| Capability | Where it helps |
-| --- | --- |
-| Execution isolation and control | Run tasks in separate processes. In process mode, timeouts and cancellation trigger platform-specific cleanup of supervised work. Cleanup can fail or remain unknown. |
-| Sandbox execution | Run scripts through a pluggable `SandboxBackend`, collect bounded output and artifacts, and persist lifecycle state for cleanup and recovery. The optional OpenSandbox adapter requires its SDK and a separate sandbox service. |
-| Durable execution | Save tasks, results, and notifications in SQLite. Queued work remains available when you close and reopen the database. |
-| Bounded retries | Configure attempt limits and backoff for retryable failures, avoiding endless reruns. |
-| External effect recovery | Save receipts for file writes and API calls registered through the Effect interface. When an interruption leaves the outcome uncertain, wait for the application to verify and resolve it. |
-| Multi-step orchestration | Record dependencies, business attempts, and wait conditions. The application decides when to dispatch, rework, or finish. |
-| Results and notifications | Read execution results and script logs, and notify the application so its Agent can continue without repeated LLM progress checks. |
-| Execution observations | Inspect process state, output bytes, model and tool activity, application progress and structured waits. Heartbeats and logs do not count as application progress. |
-| Inherited execution budgets | Carry Run, parent and local deadlines into child work. Recovery retains clock floors and refuses new work while a required clock sample remains unresolved. |
-| Managed stall supervision | Run a registered supervisor handler with reserved capacity, memory limits and an original notice budget. Capacity or memory shortages remain visible; the application decides whether to continue or cancel work. |
-| Declarative Agent control and hybrid mounting | Configure multi-agent DAGs, dynamic groups, rework, sessions and scoped budgets via `AgentApp`, or mount `Orchestrator.mount_agents` onto one shared execution engine. |
-| Tiered durability, sliding retention and live guardrails | Use `durability="tiered"` with settlement sync barriers, 4 KiB content deduplication, `RetentionPolicy.sliding_window`, `Orchestrator.upgrade_run` and a 64 KiB `application_state` guardrail. |
+- **Embedded Zero-Infrastructure Architecture**: Packages task queueing, WAL state storage, a durable notification inbox, and session management in a single Python library without requiring Redis, PostgreSQL, or an external workflow server.
+- **Multi-Pattern Agent Orchestration**: Define multi-role topologies through Python APIs or YAML, with declarative output and versioned artifact dependencies (DAG), controlled runtime delegation, and explicit rework routing.
+- **Access Control and Workspace Isolation**: Enforces default-deny inter-agent access control lists (ACLs), path-validated file tool boundaries, and ownership locks across private, persistent, and shared workspaces to prevent concurrent write conflicts.
+- **End-to-End Quotas and Process Cleanup**: Tracks request-chain deadlines, agent call counts, model inference turns, concurrency limits, and memory reservations; cleans up supervised descendant process trees on timeout or cancellation via platform-native mechanisms (Linux `subreaper` and Windows `Job Object`).
+- **Deterministic Crash Recovery**: Persists execution states, session context, and external side-effect receipts in SQLite. Applications can resume queued work idempotently by stable `request_id` after restart, while leaving uncertain external operations explicitly parked in `recovery_required` for host verification.
 
-Dispatcher is a Python SDK embedded in your application. It needs no separate
-queue service and is not tied to a particular model or Agent framework.
-The optional OpenSandbox adapter
-adds the pinned `opensandbox` dependency and requires a separate sandbox service.
+## Architectural Positioning
 
-## When to use Dispatcher
+| Dimension | Conventional Agent Frameworks | Distributed Workflow Engines | Dispatcher SDK |
+| --- | --- | --- | --- |
+| Infrastructure and Dependencies | In-process execution with heavy third-party dependency trees | Requires deploying external scheduler servers and database clusters | **Embedded Python stdlib + SQLite** with zero core third-party dependencies |
+| Coding Environment Controls | Focused on prompts and state graphs; lacks descendant process cleanup and workspace locks | Built for general microservices; no native agent sessions, ACLs, or workspace ownership | **Built-in workspace locks, file-tool boundaries, and OS-level process-tree cleanup** |
+| Resource and Budget Governance | Custom application counters; deadlines and quotas rarely propagate across nested calls | Step timeouts without model-turn accounting or multi-agent quota inheritance | **Inherited chain deadlines, agent call limits, model turns, and memory reservations** |
+| Hybrid Task Composition | Deterministic tools typically run as unisolated inline Python functions | Strong deterministic steps without native multi-agent coordination primitives | **Single-engine mounting for both declarative multi-agent graphs and deterministic Python tasks** |
 
-Use Dispatcher when your Agent application needs to run tools or scripts, limit
-execution time, retain task state, or organize tasks into a recoverable workflow.
-You can also use it for a single function task without adding notifications or
-multi-step orchestration.
+## Installation
 
-Your application defines the work and its acceptance criteria, then decides what
-happens next. Dispatcher controls execution, records state and delivers messages.
-Keep the host process running while work executes in the background.
-
-Integration boundaries:
-
-- Process mode contains trusted code with timeouts, cancellation, and process cleanup. It does not provide a filesystem, network, or permission sandbox for untrusted code. Agent-generated code still needs application review or an additional sandbox.
-- Linux process mode uses subreaper cleanup for detached descendants; other POSIX platforms use process-group cleanup. Native Windows process and script execution uses Job Objects. Earlier native tests passed on Windows 11 x64 (build 10.0.26100.9168) with Python 3.12.10; see [Windows runtime](docs/WINDOWS_RUNTIME.md) for their scope. The acceptance index records native matrix evidence and its scope. Thread mode cannot forcibly stop a blocked handler.
-- Resume with the original database and matching handler deployment. Reopening the database does not reset retry budgets or guarantee that interrupted tasks will automatically rerun.
-- The SDK cannot undo a write or API call that has already happened. Uncertain outcomes require verification before recovery; arbitrary operations are not guaranteed to happen exactly once.
-- `Dispatcher` durably accepts and deduplicates notifications in its built-in inbox. User callbacks remain at-least-once; external calls need idempotency. Use `consume_results` for atomic local SQL and receipt settlement.
-
-This checkout identifies itself as `0.8.2` and requires Python 3.10+.
-Check [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)
-for its publication status. Real ModPort old-Run adoption and host acceptance
-remain separate from the SDK release. Read the documentation shipped with the
-version you install.
-Kernel storage uses schema 20; Orchestrator storage uses schema 6; Agent control
-storage uses schema 2; new Settlement Journals use schema 4. Older databases
-need an explicit upgrade. Read [storage and upgrades](docs/STORAGE_AND_UPGRADES.md),
-[storage retention](docs/STORAGE_RETENTION.md), [Agent control](docs/AGENT_CONTROL.md)
-and the [compatibility guide](docs/PUBLIC_API.md) before opening them with this version.
-The [implementation status](docs/SDK_0_7_2_IMPLEMENTATION_STATUS.md) separates
-local validation from platform coverage, host integration, and real Run acceptance.
-
-Execution observations and managed supervision are documented in the
-[execution guide](docs/EXECUTION_OBSERVABILITY.md). The
-[acceptance index](docs/EXECUTION_OBSERVABILITY_ACCEPTANCE.md) records installed-package
-and native matrix evidence, applicable skips and validation limits.
-
-## Install
-
-To install from source, run these commands in a Linux terminal:
+Requires Python 3.10 or later.
 
 ```sh
-git clone https://github.com/FlightDan/dispatcher-sdk.git
-cd dispatcher-sdk
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install .
+# Install the zero-dependency core execution and orchestration engine
+pip install dispatcher-sdk
+
+# Install optional YAML configuration support for declarative agents
+pip install "dispatcher-sdk[agents]"
 ```
 
-In Windows PowerShell, activate the environment with `.venv\Scripts\Activate.ps1`.
-You can also download a wheel from
-[GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)
-and install it with `python -m pip install <path-to-wheel>`.
+Running real model workloads with the default coding runtime requires an `opencode` executable on `PATH` and provider credentials in the host environment (such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). For remote sandbox execution, install the optional adapter with `pip install "dispatcher-sdk[opensandbox]"`.
 
-## Quick start: one managed task
+## Quick Start
 
-`Dispatcher` owns the runtime, background host, startup deployment checks and
-notification inbox. Start with handlers, tasks and stable request IDs. Advanced
-workflows can still use the Kernel and Orchestrator APIs below.
+### 1. Declare and Invoke a Coding Agent
+
+Define a `coder` role scoped to explicit source directories using `ApplicationSpec` and `AgentSpec`, then run it through a local managed `AgentApp` host:
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "coder": AgentSpec(
+            "coder",
+            files={"read": ["src", "tests"], "write": ["src"]},
+            tools={"shell": False},
+        )
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    task = app.coder("Analyze the code structure under src and propose optimizations.")
+    print(task.wait(timeout=120))
+```
+
+The equivalent configuration can also be stored in `agents.yaml`:
+
+```yaml
+schema_version: 1
+defaults:
+  runtime:
+    model: openai/gpt-4o
+agents:
+  coder:
+    files:
+      read: ["src", "tests"]
+      write: ["src"]
+    tools:
+      shell: false
+```
+
+Load the YAML configuration and invoke it synchronously from Python via `AgentApp.from_file`:
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp
+
+with AgentApp.from_file("agents.yaml", state_dir="./agent-state") as app:
+    print(app.run_once("coder", "Analyze the code structure under src and propose optimizations.", timeout=120))
+```
+
+Or run side-effect-free preflight diagnostics and one-shot execution through the built-in CLI:
+
+```sh
+dispatcher-agents doctor -f agents.yaml
+dispatcher-agents run -f agents.yaml -a coder "Analyze the code structure under src and propose optimizations."
+```
+
+### 2. Multi-Agent Coordination and Handoffs
+
+Dispatcher SDK supports both **declarative data-flow handoffs** and **runtime delegated calls**.
+
+**(1) Declarative Data-Flow Handoffs (DAG)**
+
+Downstream agents reference upstream outputs (`output`) or published artifacts (`artifacts.<name>`) through `inputs`. The engine resolves the dependency graph and dispatches downstream nodes only after upstream producers succeed and all required artifacts are committed:
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "planner": AgentSpec("planner"),
+        "coder": AgentSpec(
+            "coder",
+            inputs={"plan": {"ref": "planner.output"}},
+            files={"read": ["src", "tests"], "write": ["src"]},
+            output={"declared": {"patch": {}}, "required": ["patch"]},
+        ),
+        "reviewer": AgentSpec(
+            "reviewer",
+            inputs={
+                "plan": {"ref": "planner.output"},
+                "patch": {"ref": "coder.artifacts.patch"},
+            },
+        ),
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    root = app.planner("Design idempotency checks for the order settlement module.")
+    root.run.wait(timeout=300)
+    for invocation in root.run.invocations:
+        snap = invocation.snapshot
+        print(snap["agent"], snap["state"])
+```
+
+**(2) Dynamic Delegated Calls (ACL-Authorized)**
+
+Inter-agent calls are denied by default. Grant explicit caller permissions with `can_invoke` (call-and-wait) or `can_send` (asynchronous dispatch under the shared Run budget) so a coordinator agent can delegate work dynamically at runtime:
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "lead": AgentSpec("lead", can_invoke=["coder", "reviewer"]),
+        "coder": AgentSpec("coder", files={"read": ["src"], "write": ["src"]}),
+        "reviewer": AgentSpec("reviewer"),
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    task = app.lead("Diagnose and fix the login timeout retry defect, then have reviewer verify the change.")
+    print(task.wait(timeout=300))
+```
+
+### 3. Resource Governance and Deterministic Task Execution
+
+**(1) Concurrency, Memory Reservations, and Execution Budgets**
+
+Applications can configure global active concurrency, memory reservation admission pools, and request-chain budgets (wall-clock deadline, agent calls, and model turns), with per-role overrides that tighten local allowances. Waiting parents yield their active execution slot while retaining their memory reservation, and the scheduler detects capacity or wait cycles:
+
+<!-- example-requires: opencode -->
+```python
+from dispatcher_sdk.agents import AgentApp, AgentSpec, ApplicationSpec
+
+spec = ApplicationSpec(
+    {
+        "coder": AgentSpec(
+            "coder",
+            concurrency={"agent": 2},
+            workspace={"mode": "private"},
+            budget={"seconds": 300, "model_turns": 20},
+        )
+    },
+    defaults={
+        "runtime": {"model": "openai/gpt-4o"},
+        "concurrency": {"application": 4},
+        "resources": {
+            "memory": {
+                "capacity_bytes": 2 * 1024**3,
+                "reservation_bytes": 512 * 1024**2,
+            }
+        },
+        "budget": {
+            "seconds": 600,
+            "agent_calls": 16,
+            "model_turns": 40,
+        },
+    },
+)
+
+with AgentApp(spec, state_dir="./agent-state") as app:
+    task = app.coder("Refactor the log serializer and verify backwards compatibility.")
+    result = task.wait(timeout=300)
+    usage = task.run.usage
+    print("result:", result)
+    print("agent_calls:", usage["agent_calls"]["spent"], "/", usage["agent_calls"]["allowance"])
+    print("model_turns:", usage["model_turns"]["spent"], "/", usage["model_turns"]["allowance"])
+```
+
+**(2) Process-Isolated Python Tasks and Restart Recovery**
+
+For deterministic Python functions or scripts, use `Dispatcher` directly (or call `app.mount_agents(...)` to run declarative multi-agent graphs on the same `Dispatcher` engine). Tasks run in isolated worker processes by default, terminate cleanly on timeout, and retain durable results across restarts under their stable `request_id`:
 
 ```python
 from pathlib import Path
 import tempfile
+import time
 
-from dispatcher_sdk import Dispatcher
+from dispatcher_sdk import Dispatcher, sdk_handler
 
 
-def double(payload, context):
-    return payload * 2
+@sdk_handler(revision="check-v1")
+def run_check(payload, context):
+    if payload.get("slow"):
+        time.sleep(5)
+    return {"files_checked": len(payload["files"])}
 
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "tasks.sqlite3"
-        with Dispatcher(path, {"double": double}) as app:
-            task = app.submit("double", 21, request_id="message-42")
-            result = task.wait(timeout=10)
-            print(result["value"])
+        db = Path(directory) / "tasks.sqlite3"
+        with Dispatcher(db, {"check": run_check}) as app:
+            stuck = app.submit("check", {"files": ["a.py"], "slow": True}, request_id="chk-1", timeout_seconds=0.5)
+            stuck.wait(timeout=10)
+            print("stuck:", stuck.state)
+
+            ok = app.submit("check", {"files": ["a.py", "b.py"]}, request_id="chk-2", timeout_seconds=5)
+            print("ok:", ok.wait(timeout=10)["value"])
+
+        with Dispatcher(db, {"check": run_check}) as reopened:
+            recovered = reopened.task("chk-2")
+            print("reopened:", recovered.state, recovered.wait(timeout=5)["value"])
 
 
 if __name__ == "__main__":
@@ -118,258 +249,38 @@ if __name__ == "__main__":
 ```
 
 ```text
-42
+stuck: timed_out
+ok: {'files_checked': 2}
+reopened: succeeded {'files_checked': 2}
 ```
 
-Use a persistent database path in your application; the temporary directory is
-only for this demo. Reopen the same path and call `app.task("message-42")` to
-recover the handle. Repeating the same submission and request ID returns the
-original task; changing its content raises a conflict. Keep the application
-process alive while the context is running. The default is process isolation.
+## Architecture Overview
 
-For background results, pass `on_result=callback` to `Dispatcher`. Notifications
-are durably accepted before callback processing, and callback failures retry
-without rerunning the task. For local application SQL, use
-`app.consume_results(mutation)` instead: its `(connection, notification)` callback
-commits SQL and the consumed marker together. Neither API promises exactly-once
-external API calls. Execution success does not decide business acceptance.
+Dispatcher SDK is structured into three public layers that applications can adopt incrementally:
 
-See the [0.7 design and migration notes](docs/DEV_0_7.md) and
-[managed application API](docs/MANAGED_APPLICATION.md).
+| Layer | Core Entry Points | Responsibilities |
+| --- | --- | --- |
+| **Agent Control Layer** | `AgentApp`, `ApplicationSpec`, `AgentServer`, `dispatcher-agents` | Role specifications, DAG and dynamic handoff scheduling, persistent sessions, ACLs, workspace locks, goal validation, and budget governance |
+| **Managed Application & Hybrid Layer** | `Dispatcher`, `Task`, `@sdk_handler`, `mount_agents` | Single-file managed execution, idempotent task submission, durable notification inbox, and shared-engine mounting of deterministic tasks with multi-agent graphs |
+| **Orchestration & Execution Kernel** | `Orchestrator`, `Kernel`, `ScriptSpec`, `SandboxBackend` | Explicit Run state-machine operations, process isolation, two-phase external effect recovery (`effects.execute_once`), tiered WAL durability, and remote sandbox adapters |
 
-### Quick start: Agent CLI and Python ergonomics
+## Operational and Security Boundaries
 
-For declarative multi-agent workflows (install optional YAML support with `pip install 'dispatcher-sdk[agents]'`), use side-effect-free preflight diagnostics and one-shot CLI execution:
+- **Process Isolation vs. Security Sandboxes**: Default process isolation manages the lifecycle of trusted code (timeouts, cancellation, and descendant process cleanup). It does not provide a filesystem, network, or OS permission sandbox for untrusted code. Run untrusted generated code behind host review or a remote [Sandbox Backend](docs/SANDBOX_RUNTIME.md) such as the optional [OpenSandbox Adapter](docs/SANDBOX_ADAPTERS.md).
+- **Scope of File-Tool Grants**: `files.read` and `files.write` enforce handle-relative path validation on SDK file tools (rejecting wildcards, path traversal, and symlink substitution). Explicitly granting `tools.shell` or local MCP servers executes native host commands outside SDK file-tool path bounds.
+- **Unresolved External Side Effects**: The SDK cannot undo disk writes or remote API calls that already occurred. When an interruption leaves an external effect uncertain, execution remains in `recovery_required` or quarantine until the host reconciles external evidence (see [Recovery, Retries, and External Effects](docs/SDK_RECOVERY.md)).
+- **Storage Compatibility and Explicit Upgrades**: Keep the host process alive while background work executes. Before opening existing state directories or SQLite databases with a newer release, review [Storage and Upgrades](docs/STORAGE_AND_UPGRADES.md) and [Public API and Compatibility](docs/PUBLIC_API.md) and run explicit schema upgrades.
 
-```sh
-dispatcher-agents doctor --model openai/gpt-4o
-dispatcher-agents run --model openai/gpt-4o "Explain what this SDK does."
-dispatcher-agents validate agents.yaml --env
-dispatcher-agents run -f agents.yaml -a planner --allow-internal-calls "Draft a plan."
-dispatcher-agents status --state-dir ./.dispatcher-state --invocation-id <ID>
-dispatcher-agents cancel --state-dir ./.dispatcher-state --invocation-id <ID>
-dispatcher-agents upgrade-agent-store --state-dir ./.dispatcher-state --from-version 1
-```
+## Documentation
 
-In Python, `AgentApp(model=...)`, `AgentApp.from_file("agents.yaml")`, and `app.run_once("prompt")` provide concise entry points while preserving `AgentApp.run(run_id)` for run handles. Default-deny ACLs remain intact; you can declare caller-side `can_invoke` / `can_send` sugar on `AgentSpec` or pass `allow_internal_calls=True` for trusted internal multi-agent graphs. See [Agent control](docs/AGENT_CONTROL.md) for full details.
+- **Agent Control**: [Agent Control Reference](docs/AGENT_CONTROL.md) | [Wiki: Agent Control](wiki/Agent-Control.md)
+- **Managed Tasks and Notifications**: [Managed Application API](docs/MANAGED_APPLICATION.md) | [Atomic Task Submission](docs/TASK_SUBMISSION.md) | [Durable Notification Inbox](docs/NOTIFICATION_INBOX.md)
+- **Observability and Supervision**: [Execution Observability Guide](docs/EXECUTION_OBSERVABILITY.md) | [Cancellation and Cleanup Evidence](docs/CANCELLATION_EVIDENCE.md)
+- **Orchestration, Recovery, and Sandboxes**: [SDK Operations](docs/SDK.md) | [Recovery and External Effects](docs/SDK_RECOVERY.md) | [Sandbox Runtime](docs/SANDBOX_RUNTIME.md) | [Windows Runtime](docs/WINDOWS_RUNTIME.md)
+- **Storage Operations and Agent Guides**: [Storage and Upgrades](docs/STORAGE_AND_UPGRADES.md) | [Storage Retention](docs/STORAGE_RETENTION.md) | [Docs for Coding Agents](DocsforAgents/README.md)
 
-## Advanced integration examples
-
-### 1. Stop a stuck task and its child process on timeout
-
-Tool calls can block or launch additional child processes. After a timeout,
-process mode attempts platform-specific cleanup. Check the exact execution's
-[cleanup evidence](docs/CANCELLATION_EVIDENCE.md) before treating it as complete.
-
-In this Linux example, a function sleeps for 30 seconds and starts a child that
-also sleeps. Its execution timeout is 2 seconds. After checking that the function
-process and its child have exited, the example runs a normal task with the same
-runtime to verify that it can continue working.
-
-```sh
-python examples/isolation_timeout.py
-```
-
-Expected output:
-
-```text
-timeout: timed_out; handler and child are gone
-next task: succeeded
-```
-
-<details>
-<summary>Show the complete Python example: process isolation, timeout cleanup, and another task</summary>
-
-Save this code as `isolation_demo.py` and run `python isolation_demo.py` on Linux.
-You can also read the [example file](examples/isolation_timeout.py).
-
-<!-- example-platform: linux -->
-
-```python
-import os
-from pathlib import Path
-import sys
-import tempfile
-import time
-
-from dispatcher_sdk.execution_kernel import ExecutionCommandV2, Kernel, RetryPolicy
-
-
-def sleep_with_child(payload, _context):
-    child = os.fork()
-    if child == 0:
-        time.sleep(30)
-        os._exit(0)
-    Path(payload["pid_file"]).write_text(f"{os.getpid()} {child}", encoding="ascii")
-    time.sleep(30)
-
-
-sleep_with_child.__execution_kernel_revision__ = "isolation-timeout-v1"
-
-
-def echo(payload, _context):
-    return payload
-
-
-echo.__execution_kernel_revision__ = "isolation-timeout-v1"
-
-
-def command(runtime, execution_id, handler_id, payload, timeout_seconds):
-    return ExecutionCommandV2(
-        execution_id=execution_id,
-        idempotency_key=execution_id,
-        registry_revision=runtime.registry_revision,
-        correlation_id=execution_id,
-        causation_id=None,
-        handler_id=handler_id,
-        handler_contract_version=1,
-        retry_policy=RetryPolicy(max_attempts=1),
-        timeout_seconds=timeout_seconds,
-        payload=payload,
-    )
-
-
-def assert_gone(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return
-    raise AssertionError(f"PID {pid} survived timeout cleanup")
-
-
-def main():
-    if os.name != "posix" or not sys.platform.startswith("linux"):
-        raise SystemExit("This example requires Linux process isolation.")
-
-    with tempfile.TemporaryDirectory(prefix="dispatcher-isolation-") as directory:
-        root = Path(directory)
-        pid_file = root / "pids.txt"
-        handlers = {"sleep": sleep_with_child, "echo": echo}
-        with Kernel.open_sqlite(root / "jobs.sqlite3", handlers, isolation_mode="process") as runtime:
-            runtime.submit(command(runtime, "timeout", "sleep", {"pid_file": str(pid_file)}, 2))
-            timed_out = runtime.run_once()
-            assert timed_out.state == "timed_out", timed_out.state
-            assert timed_out.result.error.code == "handler_timeout"
-            assert pid_file.exists(), "timed-out handler never reached startup"
-            pids = [int(value) for value in pid_file.read_text(encoding="ascii").split()]
-            assert len(pids) == 2, pids
-            for pid in pids:
-                assert_gone(pid)
-            print("timeout: timed_out; handler and child are gone")
-
-            runtime.submit(command(runtime, "next", "echo", {"message": "reused"}, 2))
-            succeeded = runtime.run_once()
-            assert succeeded.state == "succeeded"
-            assert succeeded.result.value == {"message": "reused"}
-            print("next task: succeeded")
-
-
-if __name__ == "__main__":
-    main()
-```
-
-The example runs a trusted function and records its PIDs in a temporary directory
-for the cleanup checks. It controls the process lifecycle without restricting
-the function's filesystem or network access.
-
-</details>
-
-Applications can also cancel tasks explicitly with `runtime.cancel`. Process mode
-attempts supervised cleanup; its outcome may remain unknown. Thread mode only revokes authority to
-publish results and Effects; it cannot forcibly stop a blocked thread.
-If an interruption leaves an unresolved external operation, the task may enter
-`recovery_required` instead of ending immediately. `ScriptSpec` executions register
-an Effect, so check recovery state when a script is interrupted.
-See [isolation and lifecycle behavior](docs/PUBLIC_API.md).
-
-### 2. Resume queued work after restart and reconcile interrupted external operations
-
-If your application exits after submission, reopening the same database lets it
-claim work that was already queued. The [persistence example](examples/kernel_task.py)
-submits a task, closes the runtime, reopens the database, and executes the task,
-printing `{'total': 60}`:
-
-```sh
-python examples/kernel_task.py
-```
-
-If a task writes a file but crashes before saving its operation receipt, rerunning
-it directly could duplicate the write. The [recovery example](examples/effect_recovery.py)
-exits its worker at this point. The application inspects the file,
-confirms the write happened, records that decision with `resolve_effect`, and
-resumes execution while verifying there was no second write:
-
-```sh
-python examples/effect_recovery.py
-```
-
-Register external operations through `context.effects.execute_once`. Committed
-receipts can be reused; unresolved operations enter `recovery_required` for the
-application to resolve using external evidence. The example uses a controllable
-clock to skip the lease wait and operates only on temporary files.
-
-Ordinary execution failures and lease-expiry redelivery share
-`RetryPolicy.max_attempts`, which includes the first claim and defaults to 1.
-Set bounded attempts and backoff according to whether the task is safe to retry.
-Business rework uses explicit new attempts, counted separately from execution
-retries and notification redelivery. See the [recovery and retry guide](docs/SDK_RECOVERY.md).
-
-### 3. Choose the next task based on the previous result
-
-Before continuing, reworking, or waiting in an Agent workflow, your application
-may need to inspect the previous result. Organize task dependencies within a Run
-and explicitly submit the next step after reading that result.
-
-The [dependency example](examples/dependent_tasks.py) first calculates an invoice
-total. The application checks the result, passes it to a dependent receipt task,
-and explicitly finishes the Run, printing `Invoice total: 60`:
-
-```sh
-python examples/dependent_tasks.py
-```
-
-A successful dependency does not automatically dispatch its successor, and a
-successful task does not automatically finish the Run. Applications can also
-register wait conditions, release them when satisfied, or submit a new business
-attempt. See [SDK operations and orchestration](docs/SDK.md).
-
-## Integrate with your Agent application
-
-Choose the entry points you need:
-
-| Capability | Entry points and application responsibilities |
-| --- | --- |
-| Function execution and isolation | Register handlers and select isolation with `Kernel.open_sqlite`; set the command timeout and `RetryPolicy`. |
-| Scripts and logs | Use `ScriptSpec` to specify source, interpreter, working directory, and log directory; set the timeout with `.command()`. |
-| Persistence and recovery | Keep a fixed database path and matching handler deployment. Record external operations with `context.effects.execute_once` and use evidence to `resolve_effect`. |
-| Dependencies, waits, and business rework | Create a Run with `Orchestrator`; use `apply_operations` to explicitly submit tasks, dependencies, waits, new attempts, and completion. |
-| Background execution | Use `RuntimeHost` for standalone execution or `OrchestratorHost` to drive execution, synchronization, and notifications for orchestration. |
-| Application notifications | Associate a conversation or business task through `watch_task`'s `target`. Durably accept and deduplicate notifications in the callback; let the inbox consumer continue the workflow. |
-| Activity and child work | Report through `context.activity`, inspect with `task.observe()`, and use `context.budget` and `context.children` for inherited deadlines and child execution. |
-| Stall supervision | Configure `task.watch_stall(...)`, subscribe with `app.subscribe_stalls(...)`, and inspect reserved supervisor execution with `app.stall_supervisor_status(...)`. See the observation guide for callback and managed-handler options. |
-
-## Further reading
-
-- [Execution observations and supervision](docs/EXECUTION_OBSERVABILITY.md): activity, inherited deadlines, child capacity and reserved supervisor handlers.
-- [Atomic task submission](docs/TASK_SUBMISSION.md): stable request IDs and per-handler command bindings.
-- [Storage and upgrades](docs/STORAGE_AND_UPGRADES.md): durability profiles, preflight, backups, paged Run reads, and linked Run continuation.
-- [Run storage validation](docs/RUN_STORAGE_VALIDATION.md): measured incremental history growth and remaining full-Run costs.
-- [Durable notification inbox](docs/NOTIFICATION_INBOX.md): fenced processing and atomic application SQL.
-- [Sandbox runtime](docs/SANDBOX_RUNTIME.md) and [OpenSandbox adapter](docs/SANDBOX_ADAPTERS.md): remote execution, artifacts, and disposal recovery.
-- [Process cleanup validation](docs/PROCESS_CLEANUP_VALIDATION.md): Linux containment evidence and fallback limitations.
-- [SDK operations and examples](docs/SDK.md): tasks, dependencies, waits, and explicit orchestration.
-- [Reliable audit and dependency approval](docs/SDK_INTEGRATION_FAQ.md): integration FAQ and a runnable durable consumer example (Chinese).
-- [Kernel execution contract](src/dispatcher_sdk/execution_kernel/README.md): isolation, timeouts, cancellation, and persistence.
-- [Recovery, retries, and external effects](docs/SDK_RECOVERY.md): inspecting, waiting, and recovering after interruptions.
-- [Script execution and application notifications](docs/SDK_SCRIPT_WAKEUPS.md): scripts, logs, callbacks, and notification retries.
-- [Public API and compatibility](docs/PUBLIC_API.md): interfaces, platform differences, and upgrade constraints.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development and tests,
-[SECURITY.md](SECURITY.md) for vulnerability reports, and
-[PROVENANCE.md](PROVENANCE.md) for source provenance.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and testing workflows, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [PROVENANCE.md](PROVENANCE.md) for source provenance.
 
 ## License
 
-Dispatcher SDK is open source under the [Apache License, Version 2.0](LICENSE).
-See [LICENSE](LICENSE) for the full terms and [NOTICE](NOTICE) for copyright and
-attribution notices. Both files are included in the source distribution and wheel.
+Dispatcher SDK is open source under the [Apache License, Version 2.0](LICENSE). See [LICENSE](LICENSE) for full terms and [NOTICE](NOTICE) for copyright and attribution notices.

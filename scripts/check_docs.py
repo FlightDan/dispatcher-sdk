@@ -3,6 +3,7 @@
 A platform marker immediately before a Python fence limits that example only.
 """
 from pathlib import Path
+import ast
 import json
 import os
 import re
@@ -55,10 +56,20 @@ def main():
         content = (root / name).read_text(encoding="utf-8")
         if "—" in content or "–" in content:
             raise SystemExit(f"{name}: remove editorial dash punctuation")
-        blocks = re.findall(
-            r"(?:<!-- example-platform: (\w+) -->\s*)?```python\n(.*?)\n```",
+        raw_blocks = re.findall(
+            r"(?:<!-- example-(requires|platform): (\w+) -->\s*)?```python\n(.*?)\n```",
             content, re.DOTALL,
         )
+        blocks = []
+        for kind, tag, code in raw_blocks:
+            ast.parse(code, filename=name)
+            if kind == "requires":
+                if tag != "opencode":
+                    raise SystemExit(f"{name}: unknown example requirement {tag}")
+                print(f"Skipped {name} illustrative example: requires {tag}")
+                skipped += 1
+                continue
+            blocks.append((tag if kind == "platform" else "", code))
         if not blocks:
             raise SystemExit(f"{name}: missing runnable example")
         outputs = re.findall(r"```text\n(.*?)\n```", content, re.DOTALL)

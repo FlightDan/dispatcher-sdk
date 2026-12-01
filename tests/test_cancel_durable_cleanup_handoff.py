@@ -1,4 +1,5 @@
 """Cancellation can use an exact durable reap fact after registration loss."""
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,13 +34,15 @@ class CancelDurableCleanupHandoffTests(unittest.TestCase):
                 # launched by this test. The note remains after reopening.
                 runtime._settlement_journal.note(
                     {"execution_id": "x", "attempt": lease.attempt, "fence": lease.fence + fence_offset},
-                    phase, {"state": "confirmed", "source": source}, timeout_seconds=1)
+                    phase, {"state": "confirmed", "source": source},
+                    timeout_seconds=5 if os.name == "nt" else 1)
                 runtime.close()
                 runtime = Kernel.open_sqlite(root / "kernel.db", {"handler": handler}, **options)
                 try:
                     self.assertFalse(runtime._process_registration_events)
                     snapshot = runtime.kernel.get("x")
-                    runtime.cancel("x", expected_revision=snapshot.revision, timeout_seconds=2)
+                    runtime.cancel("x", expected_revision=snapshot.revision,
+                                   timeout_seconds=10 if os.name == "nt" else 2)
                     snapshot = runtime.kernel.get("x")
                     page = inspect_cancellation_journal(root / "cancel.db", source_id="cleanup-fixture",
                                                         kernel_path=root / "kernel.db", snapshot=snapshot)

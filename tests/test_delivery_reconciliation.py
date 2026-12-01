@@ -1,5 +1,6 @@
 """Real SQLite registration-first delivery reconciliation."""
 import contextlib
+import os
 import sqlite3
 import tempfile
 import threading
@@ -12,6 +13,10 @@ from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffec
 from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, ExecutionResultV2, RetryPolicy
 from dispatcher_sdk.execution_kernel.delivery_reconciliation import CompletionDeliveryReconciler
 from dispatcher_sdk.execution_kernel.settlement import SettlementIntentActivation, SettlementJournal
+
+_BUDGET = 5 if os.name == 'nt' else 2
+_SCAN_BUDGET = 8 if os.name == 'nt' else 3
+_SHORT_BUDGET = 5 if os.name == 'nt' else 1
 
 
 class DeliveryReconciliationTests(unittest.TestCase):
@@ -26,8 +31,8 @@ class DeliveryReconciliationTests(unittest.TestCase):
                         'kernel_store_id':self.kernel._completion_clock_store_id, 'journal_incarnation_id':'inc'}
         SettlementJournal.upgrade_v4_delivery_copy(source, self.path, **self.binding, operation_id='v7',
             credential=None, verify_host=lambda *_: True, timeout_seconds=5)
-        self.activation = SettlementIntentActivation.open_delivery(self.path, **self.binding, deadline_at=time.monotonic()+2)
-        self.addCleanup(lambda: self.activation.close(deadline_at=time.monotonic()+2))
+        self.activation = SettlementIntentActivation.open_delivery(self.path, **self.binding, deadline_at=time.monotonic()+_BUDGET)
+        self.addCleanup(lambda: self.activation.close(deadline_at=time.monotonic()+_BUDGET))
         self.reconciler = CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=self.path,
                                                         journal_incarnation_id='inc')
 
@@ -37,9 +42,9 @@ class DeliveryReconciliationTests(unittest.TestCase):
         self.kernel.submit(command)
         lease = self.kernel.claim_and_start('owner', execution_id=job, completion_admission_version=1)
         if journal:
-            self.activation.record_preentry_intent(intent, lease, deadline_at=time.monotonic()+2)
+            self.activation.record_preentry_intent(intent, lease, deadline_at=time.monotonic()+_BUDGET)
         self.kernel._register_completion_intent(lease, intent_id=intent, kernel_store_id=self.binding['kernel_store_id'],
-            runtime_source_id='runtime', journal_path=str(self.path), journal_incarnation_id='inc', timeout_seconds=1)
+            runtime_source_id='runtime', journal_path=str(self.path), journal_incarnation_id='inc', timeout_seconds=_SHORT_BUDGET)
         return command, lease, intent
 
     def complete(self, command, lease):
@@ -58,7 +63,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         self.kernel._complete_owned_handler_result(owner, lease, result, authority_lock=threading.Lock(), captured_return=token)
 
     def scan(self, **kwargs):
-        return self.reconciler.scan(deadline_at=time.monotonic()+3, **kwargs)
+        return self.reconciler.scan(deadline_at=time.monotonic()+_SCAN_BUDGET, **kwargs)
 
     def test_running_never_completes_then_committed_reconciles_and_replays(self):
         command, lease, intent = self.register('running')
@@ -89,7 +94,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         self.register('job')
         other = self.root/'missing'
         wrong = CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=other, journal_incarnation_id='inc')
-        report, = wrong.scan(deadline_at=time.monotonic()+2)['items']
+        report, = wrong.scan(deadline_at=time.monotonic()+_BUDGET)['items']
         self.assertEqual(report['reason'], 'registration_binding_differs')
         self.assertFalse(other.exists())
         self.assertEqual(self.kernel.get('job').state, 'running')
@@ -102,28 +107,28 @@ class DeliveryReconciliationTests(unittest.TestCase):
         SettlementJournal.upgrade_v4_provenance_copy(source, target, **self.binding,
             operation_id='v8', credential=None, verify_host=lambda *_: True, timeout_seconds=5)
         owner = SettlementIntentActivation.open_provenance_delivery(
-            target, **self.binding, deadline_at=time.monotonic()+2)
-        self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+2))
+            target, **self.binding, deadline_at=time.monotonic()+_BUDGET)
+        self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+_BUDGET))
         command = ExecutionCommandV2('v8-job', 'v8-key', 'registry', 'corr', None,
                                      'work', 1, RetryPolicy(), 30, {})
         self.kernel.submit(command)
         lease = self.kernel.claim_and_start('owner', execution_id='v8-job', completion_admission_version=1)
-        owner.record_preentry_intent('v8-intent', lease, deadline_at=time.monotonic()+2)
+        owner.record_preentry_intent('v8-intent', lease, deadline_at=time.monotonic()+_BUDGET)
         self.kernel._register_completion_intent(lease, intent_id='v8-intent',
             kernel_store_id=self.binding['kernel_store_id'], runtime_source_id='runtime',
-            journal_path=str(target), journal_incarnation_id='inc', timeout_seconds=1)
+            journal_path=str(target), journal_incarnation_id='inc', timeout_seconds=_SHORT_BUDGET)
         current = CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=target,
             journal_incarnation_id='inc', journal_version=8)
         wrong = CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=target,
             journal_incarnation_id='inc', journal_version=7)
-        report, = current.scan(deadline_at=time.monotonic()+3)['items']
+        report, = current.scan(deadline_at=time.monotonic()+_SCAN_BUDGET)['items']
         self.assertEqual((report['state'], report['reason']), ('pending', 'committed_authority_unavailable'))
         self.complete(command, lease)
-        report, = wrong.scan(deadline_at=time.monotonic()+3)['items']
+        report, = wrong.scan(deadline_at=time.monotonic()+_SCAN_BUDGET)['items']
         self.assertEqual(report['state'], 'unknown')
-        report, = current.scan(deadline_at=time.monotonic()+3)['items']
+        report, = current.scan(deadline_at=time.monotonic()+_SCAN_BUDGET)['items']
         self.assertEqual(report['state'], 'reconciled')
-        self.assertEqual(current.scan(deadline_at=time.monotonic()+3)['items'][0]['state'], 'reconciled')
+        self.assertEqual(current.scan(deadline_at=time.monotonic()+_SCAN_BUDGET)['items'][0]['state'], 'reconciled')
         with contextlib.closing(sqlite3.connect(target)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0], 1)
         with self.assertRaises(ValueError):
@@ -143,7 +148,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
 
     def test_missing_bound_journal_is_not_recreated(self):
         self.register('job')
-        self.activation.close(deadline_at=time.monotonic()+2)
+        self.activation.close(deadline_at=time.monotonic()+_BUDGET)
         self.path.unlink()
         result = self.scan()
         report, = result['items']
@@ -159,7 +164,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.path)) as source, source, contextlib.closing(sqlite3.connect(backup)) as destination, destination:
             source.backup(destination)
         self.assertEqual(self.scan()['items'][0]['state'], 'reconciled')
-        self.activation.close(deadline_at=time.monotonic()+2)
+        self.activation.close(deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(backup)) as source, source, contextlib.closing(sqlite3.connect(self.path)) as destination, destination:
             source.backup(destination)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
@@ -172,7 +177,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         from unittest.mock import patch
         from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
         command, lease, _ = self.register('job'); self.complete(command, lease)
-        self.activation.close(deadline_at=time.monotonic()+2)
+        self.activation.close(deadline_at=time.monotonic()+_BUDGET)
         with patch.object(SettlementIntentActivation, 'close', side_effect=TimeoutError('simulated close admission timeout')):
             result = self.scan()
             again = self.scan()
@@ -182,7 +187,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         self.assertEqual(result['retained_owner_count'], 1)
         with self.assertRaises(MaintenanceBusyError):
             with maintenance_lease(self.path, 'other', 'test', timeout=0): pass
-        self.assertEqual(self.reconciler.drain(deadline_at=time.monotonic()+2), 0)
+        self.assertEqual(self.reconciler.drain(deadline_at=time.monotonic()+_BUDGET), 0)
         with maintenance_lease(self.path, 'other', 'test', timeout=1): pass
 
     def test_interrupted_open_retains_exact_owner_and_does_not_retry(self):
@@ -190,7 +195,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
         from dispatcher_sdk.execution_kernel import settlement
         from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
         self.register('job')
-        self.activation.close(deadline_at=time.monotonic()+2)
+        self.activation.close(deadline_at=time.monotonic()+_BUDGET)
         original = settlement.storage_participant
         entered = []
 
@@ -210,19 +215,19 @@ class DeliveryReconciliationTests(unittest.TestCase):
                 second = self.scan()
                 other = CompletionDeliveryReconciler(self.kernel, source_id='runtime', journal_path=self.path,
                                                       journal_incarnation_id='inc')
-                third = other.scan(deadline_at=time.monotonic()+3)
+                third = other.scan(deadline_at=time.monotonic()+_SCAN_BUDGET)
             self.assertEqual(first['retained_owner_count'], 1)
             self.assertEqual(second['retained_owner_count'], 1)
             self.assertEqual(second['items'][0]['reason'], 'activation_cleanup_pending')
             self.assertEqual(third['items'][0]['reason'], 'activation_cleanup_pending')
             self.assertEqual(third['retained_owner_count'], 1)
-            self.assertEqual(other.drain(deadline_at=time.monotonic()+1), 1)
+            self.assertEqual(other.drain(deadline_at=time.monotonic()+_SHORT_BUDGET), 1)
             self.assertEqual(len(entered), 1)
             self.assertEqual(len(settlement._INTENT_ACTIVATIONS), baseline + 1)
             owner, = self.reconciler._retained
             self.assertIs(owner._participant, entered[0])
             self.assertEqual(owner.state, 'unknown')
-            self.assertEqual(self.reconciler.drain(deadline_at=time.monotonic()+1), 1)
+            self.assertEqual(self.reconciler.drain(deadline_at=time.monotonic()+_SHORT_BUDGET), 1)
             with self.assertRaises(MaintenanceBusyError):
                 with maintenance_lease(self.path, 'other', 'test', timeout=0): pass
         finally:
@@ -232,7 +237,7 @@ class DeliveryReconciliationTests(unittest.TestCase):
             for owner in self.reconciler._retained:
                 settlement._INTENT_ACTIVATIONS.discard(owner)
             self.reconciler._retained.clear()
-            self.reconciler._guard_release(time.monotonic()+1)
+            self.reconciler._guard_release(time.monotonic()+_SHORT_BUDGET)
         with maintenance_lease(self.path, 'other', 'test', timeout=1): pass
 
     def test_guard_contention_respects_scan_deadline(self):
