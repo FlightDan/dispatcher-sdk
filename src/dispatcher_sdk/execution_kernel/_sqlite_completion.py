@@ -1154,7 +1154,8 @@ class ExecutionCompletionMixin:
         # connection or lifecycle lock. Legacy return facts are unchanged.
         self._assert_boundary_capability_process(owner, captured_return)
         with authority_lock:
-            return self._complete_result(lease, result, timeout_seconds=.1,
+            return self._complete_result(lease, result,
+                                         timeout_seconds=.5 if (os.name == 'nt' and strict_deadline is None) else .1,
                                          handler_owner=owner, captured_return=captured_return,
                                          _owned_strict_deadline=strict_deadline,
                                          _begin_failure=_begin_failure,

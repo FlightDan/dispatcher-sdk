@@ -2315,14 +2315,15 @@ class InProcessRuntime:
                         # The Kernel supplies this receipt as a singleton.
                         use_batch = False
                     operation = 'journal note'
+                    _note_timeout = min(.5 if wait_for_writer else .1, remaining())
                     if use_batch:
                         self._settlement_journal.lifecycle_note_batch(
                             [{**item, 'store_id': item.get('receiver_store_id') or receiver_store_id} for item in events],
-                            timeout_seconds=min(.1, remaining()))
+                            timeout_seconds=_note_timeout)
                     else:
                         self._settlement_journal.lifecycle_note(identity, event['phase'], event['payload'],
                             store_id=receiver_store_id, outbox_sequence=event['sequence'],
-                            legacy_note_id=event.get('receiver_note_id'), timeout_seconds=min(.1, remaining()))
+                            legacy_note_id=event.get('receiver_note_id'), timeout_seconds=_note_timeout)
                     with self._diagnostic_pending_lock:
                         for item in events:
                             if item['event_id'] in self._diagnostic_pending:
@@ -2378,9 +2379,11 @@ class InProcessRuntime:
                     self._diagnostic_errors[identity['execution_id']] = f'lifecycle {operation}: {type(exc).__name__}: {exc}'
                     if operation == 'peek':
                         self._lifecycle_delivery_error = f'{type(exc).__name__}: {exc}'
-                    if (priority_execution_id is not None and
+                    if ((priority_execution_id is not None or wait_for_writer) and
                             (self._storage_contention(exc) or isinstance(exc, TimeoutError)) and
                             time.monotonic() < deadline):
+                        if priority_execution_id is None and isinstance(event, dict) and isinstance(event.get('sequence'), int):
+                            self._lifecycle_scan_cursor = max(0, event['sequence'] - 1)
                         self._stop_event.wait(min(.01, max(0.0, deadline - time.monotonic())))
                         continue
                     if identity['execution_id'] == '<unknown>' or len(failed_receivers) >= 127:
@@ -4770,7 +4773,7 @@ class InProcessRuntime:
             # attempts never acquire that privilege or extend the work budget.
             late_first = first_attempt and time.monotonic() >= deadline
             evidence, guard_evidence, delivery_evidence = [], [], []
-            attempt_deadline = time.monotonic() + .1
+            attempt_deadline = time.monotonic() + (.5 if (os.name == 'nt' and late_first) else .1)
             if not late_first:
                 attempt_deadline = min(deadline, attempt_deadline)
             # This refusal is positively before the decision guard, result
@@ -5063,12 +5066,11 @@ class InProcessRuntime:
                                          or live_handler_expiry is not None
                                          or preentry_timeout))
             bounded_lifecycle_admission = park_timeout and self._delivery_activation is not None
-            _monitor_window = .25 if os.name == 'nt' else .1
             if (proven_legacy_expiry or bounded_lifecycle_admission) and timeout_control_deadline is None:
                 # One control window belongs to this live monitor, including
                 # lock admission and the eventual timeout CAS. Re-entering to
                 # consume an exact publication cannot renew that window.
-                timeout_control_deadline = _monotonic_deadline(_monitor_window)
+                timeout_control_deadline = _monotonic_deadline(.1)
             if not completion_gate.acquire(blocking=False):
                 if (not proven_legacy_expiry or not completion_gate.acquire(
                         timeout=max(0., timeout_control_deadline - time.monotonic()))):
@@ -5083,7 +5085,7 @@ class InProcessRuntime:
                 if self._stop_event.is_set():
                     return 'stopped', None
                 if bounded_lifecycle_admission:
-                    remaining = min(_monitor_window, timeout_control_deadline - time.monotonic())
+                    remaining = min(.1, timeout_control_deadline - time.monotonic())
                     lifecycle_acquired = remaining > 0 and self._lifecycle_lock.acquire(timeout=remaining)
                 else:
                     lifecycle_acquired = self._lifecycle_lock.acquire(blocking=False)
@@ -5110,7 +5112,7 @@ class InProcessRuntime:
                         # this decision after excluding published completion.
                         control_deadline = timeout_control_deadline
                         if control_deadline is None:
-                            control_deadline = _monotonic_deadline(_monitor_window)
+                            control_deadline = _monotonic_deadline(.1)
                         candidate = None
                         try:
                             with self._delivery_decision_guard(
@@ -5803,7 +5805,9 @@ class InProcessRuntime:
                             # it must not acquire a fresh retry window.
                             if read_deadline is not None and time.monotonic() >= read_deadline:
                                 read_deadline = None
-                            with self.kernel._control_lock(.1, _retry_until=read_deadline,
+                            with self.kernel._control_lock(
+                                    .5 if (os.name == 'nt' and read_deadline is None) else .1,
+                                    _retry_until=read_deadline,
                                     _retry_check=check_candidate_read_authority if read_deadline is not None else None):
                                 check_candidate_read_authority()
                                 current = self.kernel.get(lease.execution_id)
@@ -6493,7 +6497,7 @@ class InProcessRuntime:
         owned_retry_revision = outcome.pop('_sdk_kernel_committed_retry_revision', None)
         if owned_result is not None:
             candidate = ExecutionResultV2.from_dict(owned_result)
-            _owned_verify_timeout = .5 if os.name == 'nt' else .1
+            _owned_verify_timeout = .5
             with self.kernel._control_lock(_owned_verify_timeout):
                 committed = self.kernel.get(lease.execution_id)
             if (candidate.execution_id != lease.execution_id

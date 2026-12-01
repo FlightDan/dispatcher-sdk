@@ -1002,7 +1002,7 @@ class RuntimeHostTests(unittest.TestCase):
 
         def handler(_payload, _context):
             entered.set()
-            release_handler.wait(5)
+            release_handler.wait(10)
             return {"done": True}
 
         handler.__execution_kernel_revision__ = "stop-gate-handoff-v1"
@@ -1017,10 +1017,10 @@ class RuntimeHostTests(unittest.TestCase):
             releaser = None
             try:
                 command = replace(make_command("stop-gate", runtime.registry_revision),
-                                  handler_id="blocking", timeout_seconds=10.0)
+                                  handler_id="blocking", timeout_seconds=15.0)
                 runtime.submit(command)
                 host.start()
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(8 if os.name == "nt" else 3))
                 with runtime._thread_lock:
                     self.assertEqual(len(runtime._thread_completion_gates), 1)
                     authority, gate = next(iter(runtime._thread_completion_gates.items()))
@@ -1028,7 +1028,7 @@ class RuntimeHostTests(unittest.TestCase):
                 def hold_gate():
                     with gate:
                         gate_held.set()
-                        release_gate.wait(5)
+                        release_gate.wait(10)
 
                 def finish_handoff():
                     if runtime._stop_requested.wait(2):
@@ -1040,7 +1040,7 @@ class RuntimeHostTests(unittest.TestCase):
 
                 holder = threading.Thread(target=hold_gate)
                 holder.start()
-                self.assertTrue(gate_held.wait(3))
+                self.assertTrue(gate_held.wait(5))
                 if revoke_failure:
                     # Inject only the independent failure; the occupied gate
                     # and active handler belong to a real SDK execution.

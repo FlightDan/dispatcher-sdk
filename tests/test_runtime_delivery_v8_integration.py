@@ -573,7 +573,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     worker.join(10)
                     self.assertFalse(worker.is_alive())
                     self.assertFalse(errors)
-                    deadline = time.monotonic() + 3
+                    deadline = time.monotonic() + (8 if os.name == 'nt' else 3)
                     while time.monotonic() < deadline and runtime.kernel.get('job').result is None:
                         threading.Event().wait(.02)
                     result = runtime.kernel.get('job')

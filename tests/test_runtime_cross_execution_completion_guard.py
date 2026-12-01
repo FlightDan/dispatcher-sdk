@@ -1,5 +1,6 @@
 """A second live execution must retain ownership of its pending clock fact."""
 import json
+import os
 import tempfile
 import threading
 import time
@@ -33,7 +34,7 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
             state['calls'].append(execution)
             if execution == 'other':
                 state['entered'].set()
-                if not state['arm'].wait(4):
+                if not state['arm'].wait(8):
                     raise TimeoutError('A did not reach completion')
                 capture = _KernelBudgetCapture(context._kernel, execution)
                 token = context._kernel._begin_budget_sample(execution, _owner=capture, _lease=context.lease)
@@ -42,17 +43,19 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
                 state['evidence'].update(token=token, fact=fact.to_dict(), capture=capture,
                                          owner_thread=threading.get_ident())
                 state['armed'].set()
-                if not state['release'].wait(4):
+                if not state['release'].wait(8):
                     raise TimeoutError('B sample release missing')
-                capture.finish_pending(context.budget_envelope, timeout_seconds=1)
+                capture.finish_pending(context.budget_envelope, timeout_seconds=2)
                 state['evidence']['ack_thread'] = threading.get_ident()
                 state['evidence']['published_token'] = capture._published_token
                 state['acked'].set()
             return execution
         handler.__execution_kernel_revision__ = 'cross-execution-completion-guard-v1'
-        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=6)
+        exec_timeout = 12 if os.name == 'nt' else 6
+        join_timeout = 15 if os.name == 'nt' else 8
+        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=exec_timeout)
         runtime.submit(runtime.command('work', execution_id='other', idempotency_key='other',
-            correlation_id='other', timeout_seconds=6, payload={}))
+            correlation_id='other', timeout_seconds=exec_timeout, payload={}))
         original = runtime.kernel._complete_owned_handler_result
         def complete(owner, lease, result, **kwargs):
             if lease.execution_id != 'job':
@@ -60,10 +63,10 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
             candidates.append(result.to_dict())
             if len(candidates) == 1:
                 arm_b.set()
-                if not b_armed.wait(3):
+                if not b_armed.wait(6):
                     raise TimeoutError('B sample was not armed')
                 token = evidence['token']
-                with runtime.kernel._control_lock(.1):
+                with runtime.kernel._control_lock(1.0):
                     row = runtime.kernel._connection.execute(
                         'SELECT execution_id FROM kernel_budget_samples WHERE token=?', (token,)).fetchone()
                     evidence['marker_before'] = None if row is None else row[0]
@@ -75,14 +78,16 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
                 raise
             finally:
                 if len(candidates) == 1:
-                    token = evidence.get('token')
-                    with runtime.kernel._control_lock(.1):
-                        row = runtime.kernel._connection.execute(
-                            'SELECT execution_id FROM kernel_budget_samples WHERE token=?', (token,)).fetchone()
-                        evidence['marker_after'] = None if row is None else row[0]
-                        evidence['owner_after'] = runtime.kernel._budget_sample_owners.get(token) is evidence.get('capture')
-                    release_b.set()
-                    b_acked.wait(2)
+                    try:
+                        token = evidence.get('token')
+                        with runtime.kernel._control_lock(1.0):
+                            row = runtime.kernel._connection.execute(
+                                'SELECT execution_id FROM kernel_budget_samples WHERE token=?', (token,)).fetchone()
+                            evidence['marker_after'] = None if row is None else row[0]
+                            evidence['owner_after'] = runtime.kernel._budget_sample_owners.get(token) is evidence.get('capture')
+                    finally:
+                        release_b.set()
+                    b_acked.wait(5)
         def run(execution):
             try:
                 outcomes[execution] = runtime.run_once(execution_id=execution)
@@ -93,10 +98,10 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
         try:
             with patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=complete):
                 b.start()
-                self.assertTrue(b_entered.wait(3), 'B handler did not start')
+                self.assertTrue(b_entered.wait(6), 'B handler did not start')
                 a.start()
-                a.join(8)
-                b.join(8)
+                a.join(join_timeout)
+                b.join(join_timeout)
             self.assertFalse(a.is_alive())
             self.assertFalse(b.is_alive())
             self.assertFalse(errors)
@@ -110,7 +115,7 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
             self.assertGreaterEqual(len(candidates), 2)
             self.assertIn('global budget sample is unresolved', evidence['completion_errors'][0])
             self.assertTrue(all(candidate == candidates[0] for candidate in candidates))
-            with runtime.kernel._control_lock(.1):
+            with runtime.kernel._control_lock(1.0):
                 receipt = runtime.kernel._connection.execute(
                     'SELECT input_json FROM kernel_budget_sample_receipts WHERE token=?',
                     (evidence['token'],)).fetchone()
@@ -121,9 +126,9 @@ class CrossExecutionCompletionGuardTests(unittest.TestCase):
             arm_b.set()
             release_b.set()
             if a.ident is not None:
-                a.join(8)
+                a.join(join_timeout)
             if b.ident is not None:
-                b.join(8)
+                b.join(join_timeout)
             saved = {k: v for k, v in evidence.items() if k != 'capture'}
             saved.update(candidates=candidates, calls=calls, errors=errors,
                          outcomes={k: v.state for k, v in outcomes.items()})

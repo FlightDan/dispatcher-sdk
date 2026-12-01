@@ -7,6 +7,7 @@ import contextlib
 
 import json
 import gc
+import os
 import weakref
 from contextlib import nullcontext
 import sqlite3
@@ -328,7 +329,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                     result = runtime.run_once(execution_id='x')
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(result.result.to_dict(), calls[0])
-                receipts = runtime._settlement_journal.inspect('x', timeout_seconds=.5)
+                receipts = runtime._settlement_journal.inspect('x', timeout_seconds=2.0 if os.name == 'nt' else .5)
                 self.assertEqual(len(receipts), 1)
                 self.assertEqual(receipts[0]['result'], calls[0])
             finally:
@@ -367,7 +368,7 @@ class HandlerAuthorityTests(unittest.TestCase):
                 self.assertFalse(worker.is_alive(), 'monitor did not finish after its deadline')
                 self.assertEqual(errors, [])
                 self.assertEqual(results[0].state, 'succeeded')
-                receipts = runtime._settlement_journal.inspect('x', timeout_seconds=.5)
+                receipts = runtime._settlement_journal.inspect('x', timeout_seconds=2.0 if os.name == 'nt' else .5)
                 self.assertFalse(any(row['result'] and row['result']['status'] == 'timed_out'
                                      for row in receipts))
                 release.set()

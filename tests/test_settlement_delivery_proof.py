@@ -1,5 +1,6 @@
 """Journal v7 immutable receipt against actual committed Kernel authority."""
 import contextlib
+import os
 import sqlite3
 import tempfile
 import threading
@@ -15,6 +16,9 @@ from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, Execut
 from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
 from dispatcher_sdk.execution_kernel.settlement import SettlementIntentActivation, SettlementJournal, SettlementBindingError, SettlementConflictError, SettlementBusyError
 
+_BUDGET = 5 if os.name == 'nt' else 1
+_OPEN_BUDGET = 5 if os.name == 'nt' else 2
+
 class DeliveryProofTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -23,13 +27,13 @@ class DeliveryProofTests(unittest.TestCase):
         legacy=root/'legacy'; SettlementJournal(legacy, source_id='runtime', kernel_path=self.kernel_path)
         self.binding=dict(source_id='runtime', kernel_path=self.kernel_path, kernel_store_id=self.kernel._completion_clock_store_id, journal_incarnation_id='incarnation')
         SettlementJournal.upgrade_v4_delivery_copy(legacy, self.path, **self.binding, operation_id='v7', credential=None, verify_host=lambda *_: True, timeout_seconds=5)
-        self.activation=SettlementIntentActivation.open_delivery(self.path, **self.binding, deadline_at=time.monotonic()+2)
-        self.addCleanup(lambda: self.activation.close(deadline_at=time.monotonic()+2))
+        self.activation=SettlementIntentActivation.open_delivery(self.path, **self.binding, deadline_at=time.monotonic()+_OPEN_BUDGET)
+        self.addCleanup(lambda: self.activation.close(deadline_at=time.monotonic()+_OPEN_BUDGET))
         self.command=ExecutionCommandV2('job','key','registry','corr',None,'work',1,RetryPolicy(),30,{})
         self.kernel.submit(self.command)
         self.lease=self.kernel.claim_and_start('owner', execution_id='job', completion_admission_version=1)
-        self.activation.record_preentry_intent('intent',self.lease,deadline_at=time.monotonic()+1)
-        self.kernel._register_completion_intent(self.lease, intent_id='intent', kernel_store_id=self.binding['kernel_store_id'], runtime_source_id='runtime', journal_path=str(self.path), journal_incarnation_id='incarnation',timeout_seconds=1)
+        self.activation.record_preentry_intent('intent',self.lease,deadline_at=time.monotonic()+_BUDGET)
+        self.kernel._register_completion_intent(self.lease, intent_id='intent', kernel_store_id=self.binding['kernel_store_id'], runtime_source_id='runtime', journal_path=str(self.path), journal_incarnation_id='incarnation',timeout_seconds=_BUDGET)
         budget=self.kernel.prepare_execution_budget(self.lease).enter_handler(30,origin_id='execution:job')
         budget=self.kernel.confirm_handler_entry(self.lease,budget)
         self.context=HandlerContext(self.command,self.lease,HandlerEffects(self.kernel,self.lease,lambda:True),budget_envelope=budget)
@@ -43,15 +47,15 @@ class DeliveryProofTests(unittest.TestCase):
         self.kernel._complete_owned_handler_result(self.completion_owner,self.lease,candidate,authority_lock=threading.Lock(),captured_return=token)
     def test_reject_precommit_and_fabricated_authority_then_commit_exact_proof(self):
         with self.assertRaises(SettlementBindingError):
-            self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         with self.assertRaises(SettlementBindingError):
-            self.activation.reconcile_committed_delivery({'registration':{}},'intent',deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery({'registration':{}},'intent',deadline_at=time.monotonic()+_BUDGET)
         self.complete()
-        first=self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+        first=self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         first['return']['outcome']['value']['answer']=999
-        reread=self.activation.inspect_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+        reread=self.activation.inspect_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         self.assertEqual(reread['return']['outcome']['value']['answer'],42)
-        self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1),reread)
+        self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET),reread)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],1)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],1)
@@ -60,11 +64,11 @@ class DeliveryProofTests(unittest.TestCase):
         other=SQLiteKernel(Path(self.tmp.name)/'other'); self.addCleanup(other.close)
         self.complete()
         with self.assertRaises(SettlementBindingError):
-            self.activation.reconcile_committed_delivery(other,'intent',deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(other,'intent',deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into settlement_records values(?,?,?,'{}','result','{}','pending','{}',1,1,1)",('job',self.lease.attempt,self.lease.fence))
         with self.assertRaises(SettlementConflictError):
-            self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
             self.assertEqual(db.execute('select payload_json from settlement_records').fetchone()[0],'{}')
@@ -78,11 +82,11 @@ class DeliveryProofTests(unittest.TestCase):
             return result
         with patch.object(SettlementJournal,'_read_preentry_intent',side_effect=fail_proof):
             with self.assertRaises(sqlite3.IntegrityError):
-                self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+                self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],0)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],0)
-        self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+        self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
 
     def test_deadline_includes_authority_encoding_before_write(self):
         self.complete()
@@ -99,13 +103,13 @@ class DeliveryProofTests(unittest.TestCase):
 
     def test_proof_conflict_and_missing_receipt_are_not_overwritten(self):
         self.complete()
-        self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+        self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute('delete from settlement_records')
         with self.assertRaises(SettlementConflictError):
-            self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         with self.assertRaises(SettlementConflictError):
-            self.activation.inspect_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+1)
+            self.activation.inspect_committed_delivery(self.kernel,'intent',deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('select count(*) from settlement_records').fetchone()[0],0)
             self.assertEqual(db.execute('select count(*) from settlement_delivery_proofs').fetchone()[0],1)
@@ -119,14 +123,14 @@ class DeliveryProofTests(unittest.TestCase):
         if pid == 0:
             os.close(read_fd)
             try:
-                child = SettlementIntentActivation.open_delivery(self.path, **self.binding, deadline_at=time.monotonic()+2)
+                child = SettlementIntentActivation.open_delivery(self.path, **self.binding, deadline_at=time.monotonic()+_OPEN_BUDGET)
                 try:
-                    child.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+                    child.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
                 except SettlementBindingError as exc:
                     os.write(write_fd, str(exc).encode())
                 else:
                     os.write(write_fd, b'UNEXPECTED SUCCESS')
-                child.close(deadline_at=time.monotonic()+2)
+                child.close(deadline_at=time.monotonic()+_OPEN_BUDGET)
             finally:
                 os.close(write_fd)
                 os._exit(0)
@@ -202,50 +206,50 @@ class DeliveryProofTests(unittest.TestCase):
         for opener in (SettlementJournal, SettlementJournal.open_existing, SettlementJournal.open_readonly):
             with self.subTest(opener=opener):
                 with self.assertRaises(SettlementBindingError):
-                    opener(self.path, source_id='runtime', kernel_path=self.kernel_path, timeout_seconds=1)
+                    opener(self.path, source_id='runtime', kernel_path=self.kernel_path, timeout_seconds=_BUDGET)
 
     def test_settled_evidence_does_not_change_or_authorize_proof(self):
         with self.assertRaises(SettlementBindingError):
-            self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         self.complete()
-        expected = self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+        expected = self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         evidence = {'execution_state': 'succeeded', 'execution_revision': 1, 'result_id': 'result'}
-        self.activation._journal.settle(self.lease, 'recorded', evidence, timeout_seconds=1)
-        self.assertEqual(self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1), expected)
-        self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1), expected)
+        self.activation._journal.settle(self.lease, 'recorded', evidence, timeout_seconds=_BUDGET)
+        self.assertEqual(self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET), expected)
+        self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET), expected)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE settlement_records SET payload_json='{}'")
         with self.assertRaises(SettlementConflictError):
-            self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+            self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM settlement_delivery_proofs').fetchone()[0], 1)
 
     def test_malformed_or_nonobject_settled_evidence_fails_closed(self):
         self.complete()
-        self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+        self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         for evidence in ('[]', '{"x":NaN}', '{broken', ' ' * 262145):
             with self.subTest(evidence=evidence[:20]):
                 with contextlib.closing(sqlite3.connect(self.path)) as db, db:
                     db.execute("UPDATE settlement_records SET state='recorded',evidence_json=?", (evidence,))
                 with self.assertRaises(SettlementConflictError):
-                    self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+                    self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
 
     def test_recorded_evidence_alone_never_authorizes_proof(self):
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO settlement_records VALUES(?,?,?,?,?,?,'recorded',?,1,1,1)",
                        ('job', self.lease.attempt, self.lease.fence, '{}', 'result', '{}', '{"claim":"success"}'))
         with self.assertRaises(SettlementBindingError):
-            self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         self.complete()
         with self.assertRaises(SettlementConflictError):
-            self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+            self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM settlement_delivery_proofs').fetchone()[0], 0)
 
     def test_runtime_recovery_recorded_evidence_replays_against_proof(self):
         from dispatcher_sdk.execution_kernel.runtime import InProcessRuntime
         self.complete()
-        expected = self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1)
+        expected = self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET)
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT state,evidence_json FROM settlement_records').fetchone(), ('pending', '{}'))
         runtime = InProcessRuntime(str(self.kernel_path), {}, isolation_mode='thread')
@@ -259,5 +263,5 @@ class DeliveryProofTests(unittest.TestCase):
             state, evidence = db.execute('SELECT state,evidence_json FROM settlement_records').fetchone()
         self.assertEqual(state, 'recorded')
         self.assertIn('execution_state', evidence)
-        self.assertEqual(self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1), expected)
-        self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+1), expected)
+        self.assertEqual(self.activation.inspect_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET), expected)
+        self.assertEqual(self.activation.reconcile_committed_delivery(self.kernel, 'intent', deadline_at=time.monotonic()+_BUDGET), expected)

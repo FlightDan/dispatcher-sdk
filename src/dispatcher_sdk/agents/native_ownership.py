@@ -148,7 +148,7 @@ class NativeOwnershipLedger:
 
     def for_invocation(self, invocation_id):
         with self.store.transaction(_read_only=True) as db:
-            rows = db.execute('SELECT operation_id,identity,state,receipt FROM agent_native_ownership WHERE invocation_id=? ORDER BY created,operation_id', (invocation_id,)).fetchall()
+            rows = db.execute('SELECT operation_id,identity,state,receipt FROM agent_native_ownership WHERE invocation_id=? ORDER BY created,rowid,operation_id', (invocation_id,)).fetchall()
             return [{'operation_id': row['operation_id'], **json.loads(row['identity']), 'state': row['state'],
                      'receipt': None if row['receipt'] is None else json.loads(row['receipt'])} for row in rows]
 

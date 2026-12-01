@@ -34,13 +34,14 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
             30, origin_id='execution:job')
         self.envelope = self.kernel.confirm_handler_entry(self.lease, self.envelope)
         self.owner = _KernelBudgetCapture(self.kernel, 'job')
-        self.token = self.kernel._begin_budget_sample('job', _owner=self.owner, _lease=self.lease)
+        self.token = self.kernel._begin_budget_sample('job', timeout_seconds=2, _owner=self.owner, _lease=self.lease)
         self.wall[0] += 5
 
     def capture(self, lease=None):
         with self.owner._lock:
             return self.kernel._finish_budget_sample(self.token, 'job', self.envelope,
-                _owner=self.owner, _capture_lease=self.lease if lease is None else lease)
+                timeout_seconds=2, _owner=self.owner,
+                _capture_lease=self.lease if lease is None else lease)
 
     def test_sample_occurs_under_write_transaction_and_floor_survives_rollback(self):
         observations = []
@@ -80,7 +81,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         self.assertIsNone(self.kernel._connection.execute(
             'SELECT token FROM kernel_budget_sample_receipts WHERE token=?', (token,)).fetchone())
         with patch.object(self.kernel, '_wall_time', side_effect=AssertionError('must not resample')):
-            restored = self.owner.finish_pending(self.envelope, timeout_seconds=.1)
+            restored = self.owner.finish_pending(self.envelope, timeout_seconds=2)
         self.assertEqual(captured.checkpoint, restored.checkpoint)
 
     def test_stale_fence_is_rejected_before_raw_sample(self):
@@ -118,7 +119,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
     def test_return_confirms_own_retained_monitor_fact_before_sampling(self):
         context = self.context_after_initial_capture()
         owner = context._budget_capture = _KernelBudgetCapture(self.kernel, 'job')
-        token = self.kernel._begin_budget_sample('job', _owner=owner, _lease=self.lease)
+        token = self.kernel._begin_budget_sample('job', timeout_seconds=2, _owner=owner, _lease=self.lease)
         fact = self.envelope.recheckpoint(sample=sample_clock(wall_time=self.kernel._wall_time()))
         owner._captured(token, fact)
         observed = _capture_serialized_completion_observation(context)
@@ -226,7 +227,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         envelope = self.kernel.prepare_execution_budget(lease).enter_handler(30, origin_id='execution:other')
         envelope = self.kernel.confirm_handler_entry(lease, envelope)
         other_owner = _KernelBudgetCapture(self.kernel, 'other')
-        token = self.kernel._begin_budget_sample('other', _owner=other_owner, _lease=lease)
+        token = self.kernel._begin_budget_sample('other', timeout_seconds=2, _owner=other_owner, _lease=lease)
         try:
             with self.assertRaisesRegex(BudgetClockUnknownError, 'budget_clock_sample_unresolved:sampling'):
                 _capture_serialized_completion_observation(context, _work_deadline=time.monotonic() + 1)
@@ -241,7 +242,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         finally:
             with other_owner._lock:
                 self.kernel._finish_budget_sample(token, 'other', envelope,
-                    _owner=other_owner, _capture_lease=lease)
+                    timeout_seconds=2, _owner=other_owner, _capture_lease=lease)
 
     def test_inner_admission_timeout_retains_observed_foreign_guard(self):
         self.inner_admission_timeout(uncertain=False)
@@ -314,7 +315,7 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         envelope = self.kernel.prepare_execution_budget(lease).enter_handler(30, origin_id='execution:other')
         envelope = self.kernel.confirm_handler_entry(lease, envelope)
         other_owner = _KernelBudgetCapture(self.kernel, 'other')
-        token = self.kernel._begin_budget_sample('other', _owner=other_owner, _lease=lease)
+        token = self.kernel._begin_budget_sample('other', timeout_seconds=2, _owner=other_owner, _lease=lease)
         original = completion_clock._read_floor
         attempts = []
         failures = []

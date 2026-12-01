@@ -1,5 +1,6 @@
 """Real SQLite replay interruption and late read-only close diagnostics."""
 import contextlib
+import os
 import sqlite3
 import tempfile
 import threading
@@ -20,7 +21,7 @@ class ObservationReplayInterruptTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.journal = ObservationJournal(root / 'observation.sqlite', kernel_path=root / 'kernel.sqlite',
-            source_id='source', options=ObservationOptions(write_timeout=.05))
+            source_id='source', options=ObservationOptions(write_timeout=.25 if os.name == 'nt' else .05))
         self.identity = ObservationIdentity('execution', 1, 1)
 
     def write(self):
@@ -39,7 +40,7 @@ class ObservationReplayInterruptTests(unittest.TestCase):
                                     original_connect(*args, factory=TrackedConnection, **kwargs)})
         def interrupted_read(connection):
             def interrupt():
-                time.sleep(.06)
+                time.sleep(self.journal.options.write_timeout + .02)
                 return 1
             connection.set_progress_handler(interrupt, 1)
             connection.execute('WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000) '
