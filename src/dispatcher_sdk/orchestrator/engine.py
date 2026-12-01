@@ -283,7 +283,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         if self.retention_policy is None:
             return total, all_clean
         try:
-            with self._pool.writer(busy_timeout_ms=0, participant_timeout=0.05) as conn:
+            with self._pool.writer(busy_timeout_ms=50, participant_timeout=0.05) as conn:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     cursor = self._retention_cursor_run_id

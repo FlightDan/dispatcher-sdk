@@ -1653,12 +1653,6 @@ class SettlementJournal:
         if self._readonly and (write or initialize or _write_profile):
             raise SettlementBindingError("settlement inspector is read-only")
         deadline = min(time.monotonic() + _positive(timeout_seconds, "timeout_seconds"), deadline_at) if deadline_at is not None else time.monotonic() + _positive(timeout_seconds, "timeout_seconds")
-        # Never os.open()+os.close() self.path here: on POSIX, closing any fd
-        # to the same inode releases all fcntl SQLite locks held in this process.
-        try_rw_for_read = not write and not initialize and not self._readonly
-        if try_rw_for_read and os.path.exists(self.path) and not os.access(self.path, os.W_OK):
-            try_rw_for_read = False
-        mode = "rwc" if initialize else ("rw" if (write or try_rw_for_read) else "ro")
         use_intent = self._intent_connection
         if (
             use_intent
@@ -1673,6 +1667,12 @@ class SettlementJournal:
             and not _has_coordination_storage(self.path)
         ):
             use_intent = False
+        # Never os.open()+os.close() self.path here: on POSIX, closing any fd
+        # to the same inode releases all fcntl SQLite locks held in this process.
+        try_rw_for_read = not write and not initialize and not self._readonly
+        if try_rw_for_read and os.path.exists(self.path) and not os.access(self.path, os.W_OK):
+            try_rw_for_read = False
+        mode = "rwc" if initialize else ("rw" if (write or try_rw_for_read) else "ro")
         gate = (
             inprocess_write_gate(
                 self.path,
@@ -1715,47 +1715,14 @@ class SettlementJournal:
                     or "unable to open" in msg
                 )
 
-            def _close_candidate(conn: sqlite3.Connection) -> None:
-                try:
-                    if use_intent:
-                        _close_intent_connection(conn)
-                    else:
-                        conn.close()
-                except BaseException:
-                    pass
-
-            if try_rw_for_read and mode == "rw":
-                connection = None
+            if try_rw_for_read and mode == "rw" and not use_intent:
                 try:
                     connection = _open_mode("rw")
-                    connection.row_factory = sqlite3.Row
-                    retry_sqlite_admission(
-                        lambda: connection.execute("PRAGMA trusted_schema=OFF"),
-                        deadline=deadline,
-                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
-                    )
-                    retry_sqlite_admission(
-                        lambda: connection.execute("PRAGMA query_only=ON"),
-                        deadline=deadline,
-                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
-                    )
-                    retry_sqlite_admission(
-                        lambda: connection.execute("BEGIN"),
-                        deadline=deadline,
-                        expired=SettlementBusyError("settlement journal operation budget elapsed"),
-                    )
-                    connection.rollback()
                 except (sqlite3.OperationalError, PermissionError) as exc:
-                    if connection is not None:
-                        _close_candidate(connection)
                     if not _is_readonly_fallback_error(exc):
                         raise
                     mode = "ro"
                     connection = _open_mode("ro")
-                except BaseException:
-                    if connection is not None:
-                        _close_candidate(connection)
-                    raise
             else:
                 connection = _open_mode(mode)
 

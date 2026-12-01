@@ -9,7 +9,7 @@ delivery leases single-writer while allowing Kernel executions to overlap.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import inspect
 import math
@@ -335,6 +335,7 @@ class RuntimeHost:
         self._runtime_stop_completed = False
         self._runtime_stop_owner_failed = False
         self._shutdown_lock = threading.RLock()
+        self._idle_prune_lock = threading.Lock()
         self._shutdown_attempted = False
         self._runtime_close_completed = False
         self._runtime_close_pending: _ObservationCleanupPendingError | None = None
@@ -2422,38 +2423,39 @@ class RuntimeHost:
         min_age = self.idle_prune_min_age_seconds
         if min_age is None:
             return
-        with self._lock:
-            if not self._idle_prune_dirty:
-                return
-            if self._futures:
-                return
-            last_activity = self._last_activity_mono
-        if min_age > 0 and (time.monotonic() - last_activity) < min_age:
-            return
-        bridge_prune_status = getattr(self.bridge, "_idle_prune_status", None)
-        bridge_prune = getattr(self.bridge, "idle_prune", None)
-        try:
-            if callable(bridge_prune_status):
-                removed, all_clean = bridge_prune_status(
-                    min_age_seconds=min_age, batch_limit=self.idle_prune_batch_limit
-                )
-                removed = int(removed)
-                all_clean = bool(all_clean)
-            elif callable(bridge_prune):
-                removed = int(bridge_prune(
-                    min_age_seconds=min_age, batch_limit=self.idle_prune_batch_limit
-                ))
-                all_clean = (removed == 0 and (time.monotonic() - last_activity) >= min_age)
-            else:
-                removed, all_clean = self._prune_kernel_transport_idle_status(
-                    min_age_seconds=min_age, batch_limit=self.idle_prune_batch_limit
-                )
-        except Exception:
-            return
-        if all_clean and removed == 0 and (time.monotonic() - last_activity) >= min_age:
+        prune_lock = getattr(self, "_idle_prune_lock", None)
+        with (prune_lock if prune_lock is not None else nullcontext()):
             with self._lock:
-                if self._last_activity_mono == last_activity and not self._futures:
-                    self._idle_prune_dirty = False
+                if not self._idle_prune_dirty:
+                    return
+                has_active = bool(self._futures)
+                last_activity = self._last_activity_mono
+            if min_age > 0 and (has_active or (time.monotonic() - last_activity) < min_age):
+                return
+            bridge_prune_status = getattr(self.bridge, "_idle_prune_status", None)
+            bridge_prune = getattr(self.bridge, "idle_prune", None)
+            try:
+                if callable(bridge_prune_status):
+                    removed, all_clean = bridge_prune_status(
+                        min_age_seconds=min_age, batch_limit=self.idle_prune_batch_limit
+                    )
+                    removed = int(removed)
+                    all_clean = bool(all_clean)
+                elif callable(bridge_prune):
+                    removed = int(bridge_prune(
+                        min_age_seconds=min_age, batch_limit=self.idle_prune_batch_limit
+                    ))
+                    all_clean = (removed == 0 and (time.monotonic() - last_activity) >= min_age)
+                else:
+                    removed, all_clean = self._prune_kernel_transport_idle_status(
+                        min_age_seconds=min_age, batch_limit=self.idle_prune_batch_limit
+                    )
+            except Exception:
+                return
+            if all_clean and removed == 0 and not has_active and (time.monotonic() - last_activity) >= min_age:
+                with self._lock:
+                    if self._last_activity_mono == last_activity and not self._futures:
+                        self._idle_prune_dirty = False
 
     def _sweep(self) -> object | None:
         try:
