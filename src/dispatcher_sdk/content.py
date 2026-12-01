@@ -48,6 +48,12 @@ MAX_LOGICAL_BYTES = 128 * 1024 * 1024
 MAX_ENCODED_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 100
 
+_CHUNK_MAX_ITEMS = 512
+_CHUNK_TRIGGER_ITEMS = 512
+_CHUNK_TARGET_ENCODED_BYTES = 64 * 1024
+_CHUNK_MAX_REFS = 256
+_MAX_CHUNK_TREE_DEPTH = 16
+
 _DIGEST_DOMAIN = b"dispatcher-sdk-content-object-v1\x00"
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -95,6 +101,25 @@ def _canonical(value: Any) -> str:
         raise ValueError("value must be finite, acyclic strict JSON") from exc
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _dump_trusted_ast(node: Any) -> str:
+    """Serialize an already-validated strict JSON AST without pure-Python re-validation."""
+    return json.dumps(
+        node,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def _canonical_bytes_reference(value: Any) -> int:
+    return len(_canonical(value).encode("utf-8"))
+
+
 def _canonical_bytes(value: Any) -> int:
     value_type = type(value)
     if value_type is str:
@@ -103,14 +128,17 @@ def _canonical_bytes(value: Any) -> int:
             return len(encoded)
         return len(encoded.encode("utf-8"))
     if value_type is int:
-        return len(str(value))
+        try:
+            return len(str(value))
+        except ValueError as exc:
+            raise ValueError("value must be finite, acyclic strict JSON") from exc
     if value is None:
         return 4
     if value_type is bool:
         return 4 if value else 5
     if value_type is float and math.isfinite(value):
         return len(repr(value))
-    return len(_canonical(value).encode("utf-8"))
+    return _canonical_bytes_reference(value)
 
 
 def _object_digest(encoded: str) -> str:
@@ -128,6 +156,8 @@ def _utf8_size_with_limit(value: str, limit: int) -> int:
     """Measure UTF-8 without allocating one encoded copy of the whole string."""
     if len(value) > limit:
         return limit + 1
+    if value.isascii():
+        return len(value)
     total = 0
     for offset in range(0, len(value), 64 * 1024):
         total += len(value[offset : offset + 64 * 1024].encode("utf-8"))
@@ -149,26 +179,27 @@ class _Encoder:
         if depth > self.max_depth:
             raise ValueError(f"JSON value exceeds maximum depth {self.max_depth}")
 
+        value_type = type(value)
         if value is None:
             node: list[Any] = ["null"]
             logical_bytes = 4
-        elif type(value) is bool:
+        elif value_type is bool:
             node = ["bool", value]
             logical_bytes = 4 if value else 5
-        elif type(value) is int:
+        elif value_type is int:
             node = ["int", value]
             logical_bytes = _canonical_bytes(value)
-        elif type(value) is float:
+        elif value_type is float:
             if not math.isfinite(value):
                 raise ValueError("value must be finite, acyclic strict JSON")
             node = ["float", value]
-            logical_bytes = _canonical_bytes(value)
-        elif type(value) is str:
+            logical_bytes = len(repr(value))
+        elif value_type is str:
             node = ["string", value]
             logical_bytes = _canonical_bytes(value)
-        elif type(value) is list:
+        elif value_type is list:
             node, logical_bytes = self._list(value, depth)
-        elif type(value) is dict and all(type(key) is str for key in value):
+        elif value_type is dict:
             node, logical_bytes = self._dict(value, depth)
         else:
             raise ValueError("value must be strict JSON with string object keys")
@@ -180,19 +211,43 @@ class _Encoder:
         # Keep the deepest logical node inline so a depth-N value never
         # creates N+1 references that its decoder would reject.
         if logical_bytes >= self.threshold and depth < self.max_depth:
-            encoded = _canonical(node)
-            if _utf8_size_with_limit(encoded, self.encoded_limit) > self.encoded_limit:
-                raise ValueError(
-                    f"encoded content exceeds maximum size {self.encoded_limit} bytes"
-                )
-            digest = _object_digest(encoded)
-            existing = self.objects.get(digest)
-            record = (encoded, logical_bytes)
-            if existing is not None and existing != record:
-                raise ContentIntegrityError("content digest collision")
-            self.objects[digest] = record
-            return ["ref", digest, logical_bytes], logical_bytes
+            return self._store_object(node, logical_bytes), logical_bytes
         return node, logical_bytes
+
+    def _store_object(self, node: list[Any], logical_bytes: int) -> list[Any]:
+        encoded = _dump_trusted_ast(node)
+        if _utf8_size_with_limit(encoded, self.encoded_limit) > self.encoded_limit:
+            raise ValueError(
+                f"encoded content exceeds maximum size {self.encoded_limit} bytes"
+            )
+        digest = _object_digest(encoded)
+        existing = self.objects.get(digest)
+        record = (encoded, logical_bytes)
+        if existing is not None and existing != record:
+            raise ContentIntegrityError("content digest collision")
+        self.objects[digest] = record
+        return ["ref", digest, logical_bytes]
+
+    @staticmethod
+    def _estimate_node_encoded_bytes(node: list[Any], logical_bytes: int) -> int:
+        tag = node[0]
+        if tag == "ref":
+            return 84
+        if tag in ("list", "dict", "list_chunks", "dict_chunks"):
+            return logical_bytes * 2 + 32
+        return logical_bytes + 12
+
+    def _group_chunk_refs(self, tag: str, chunk_refs: list[list[Any]]) -> list[list[Any]]:
+        while len(chunk_refs) > _CHUNK_MAX_REFS:
+            next_level: list[list[Any]] = []
+            for start in range(0, len(chunk_refs), _CHUNK_MAX_REFS):
+                grp = chunk_refs[start : start + _CHUNK_MAX_REFS]
+                grp_bytes = 2
+                for idx, ref_node in enumerate(grp):
+                    grp_bytes += (ref_node[2] - 2) + (1 if idx else 0)
+                next_level.append(self._store_object([tag, grp], grp_bytes))
+            chunk_refs = next_level
+        return chunk_refs
 
     def _list(self, value: list[Any], depth: int) -> tuple[list[Any], int]:
         identity = id(value)
@@ -200,51 +255,211 @@ class _Encoder:
             raise ValueError("value must be finite, acyclic strict JSON")
         self.active.add(identity)
         try:
+            n = len(value)
+            if n == 0:
+                return ["list", []], 2
             children: list[list[Any]] = []
+            maximum = self.maximum
+            next_depth = depth + 1
+            build = self.build
+            if n <= _CHUNK_TRIGGER_ITEMS:
+                logical_bytes = 2
+                child_sizes: list[int] | None = None
+                for index, item in enumerate(value):
+                    child, child_bytes = build(item, next_depth)
+                    children.append(child)
+                    logical_bytes += child_bytes + (1 if index else 0)
+                    if logical_bytes > maximum:
+                        raise ValueError(
+                            f"JSON value exceeds maximum size {maximum} bytes"
+                        )
+                    if child_sizes is not None:
+                        child_sizes.append(child_bytes)
+                    elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
+                        # Switch to tracking sizes only if this small-count list has large inline elements
+                        child_sizes = [0] * index + [child_bytes]
+                if (
+                    child_sizes is None
+                    or depth >= self.max_depth
+                    or sum(self._estimate_node_encoded_bytes(c, b) + 1 for c, b in zip(children, child_sizes)) + 16
+                    <= _CHUNK_TARGET_ENCODED_BYTES
+                ):
+                    return ["list", children], logical_bytes
+                # Re-measure exact logical sizes for the prefix before switching
+                exact_sizes = [
+                    c[2] if c[0] == "ref" else (b if b else _node_logical_size(c))
+                    for c, b in zip(children, child_sizes)
+                ]
+                return self._chunk_list(children, exact_sizes, logical_bytes)
+            child_sizes_large: list[int] = []
             logical_bytes = 2
             for index, item in enumerate(value):
-                child, child_bytes = self.build(item, depth + 1)
+                child, child_bytes = build(item, next_depth)
                 children.append(child)
+                child_sizes_large.append(child_bytes)
                 logical_bytes += child_bytes + (1 if index else 0)
-                if logical_bytes > self.maximum:
+                if logical_bytes > maximum:
                     raise ValueError(
-                        f"JSON value exceeds maximum size {self.maximum} bytes"
+                        f"JSON value exceeds maximum size {maximum} bytes"
                     )
+            if depth < self.max_depth:
+                return self._chunk_list(children, child_sizes_large, logical_bytes)
             return ["list", children], logical_bytes
         finally:
             self.active.remove(identity)
 
+    def _chunk_list(
+        self, children: list[list[Any]], child_sizes: list[int], logical_bytes: int
+    ) -> tuple[list[Any], int]:
+        chunk_refs: list[list[Any]] = []
+        cur_items: list[list[Any]] = []
+        cur_logical = 2
+        cur_est = 16
+        est_fn = self._estimate_node_encoded_bytes
+        for child, c_bytes in zip(children, child_sizes):
+            c_est = est_fn(child, c_bytes)
+            if cur_items and (
+                len(cur_items) >= _CHUNK_MAX_ITEMS
+                or cur_est + c_est + 1 > _CHUNK_TARGET_ENCODED_BYTES
+            ):
+                chunk_refs.append(self._store_object(["list", cur_items], cur_logical))
+                cur_items = []
+                cur_logical = 2
+                cur_est = 16
+            cur_logical += c_bytes + (1 if cur_items else 0)
+            cur_est += c_est + 1
+            cur_items.append(child)
+        if cur_items:
+            chunk_refs.append(self._store_object(["list", cur_items], cur_logical))
+        chunk_refs = self._group_chunk_refs("list_chunks", chunk_refs)
+        return ["list_chunks", chunk_refs], logical_bytes
+
     def _dict(self, value: dict[str, Any], depth: int) -> tuple[list[Any], int]:
+        for key in value:
+            if type(key) is not str:
+                raise ValueError("value must be strict JSON with string object keys")
         identity = id(value)
         if identity in self.active:
             raise ValueError("value must be finite, acyclic strict JSON")
         self.active.add(identity)
         try:
+            n = len(value)
+            if n == 0:
+                return ["dict", []], 2
             entries: list[list[Any]] = []
-            logical_bytes = 2
-            for index, key in enumerate(sorted(value)):
-                child, child_bytes = self.build(value[key], depth + 1)
-                entries.append([key, child])
-                logical_bytes += _canonical_bytes(key) + 1 + child_bytes
-                logical_bytes += 1 if index else 0
-                if logical_bytes > self.maximum:
-                    raise ValueError(
-                        f"JSON value exceeds maximum size {self.maximum} bytes"
+            maximum = self.maximum
+            next_depth = depth + 1
+            build = self.build
+            sorted_keys = sorted(value)
+            if n <= _CHUNK_TRIGGER_ITEMS:
+                logical_bytes = 2
+                entry_sizes: list[int] | None = None
+                for index, key in enumerate(sorted_keys):
+                    child, child_bytes = build(value[key], next_depth)
+                    entries.append([key, child])
+                    e_bytes = _canonical_bytes(key) + 1 + child_bytes
+                    logical_bytes += e_bytes + (1 if index else 0)
+                    if logical_bytes > maximum:
+                        raise ValueError(
+                            f"JSON value exceeds maximum size {maximum} bytes"
+                        )
+                    if entry_sizes is not None:
+                        entry_sizes.append(e_bytes)
+                    elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
+                        entry_sizes = [0] * index + [e_bytes]
+                if (
+                    entry_sizes is None
+                    or depth >= self.max_depth
+                    or sum(
+                        _canonical_bytes(e[0]) + 5 + self._estimate_node_encoded_bytes(e[1], b)
+                        for e, b in zip(entries, entry_sizes)
                     )
+                    + 16
+                    <= _CHUNK_TARGET_ENCODED_BYTES
+                ):
+                    return ["dict", entries], logical_bytes
+                exact_entry_sizes = [
+                    b if b else (_canonical_bytes(e[0]) + 1 + (e[1][2] if e[1][0] == "ref" else _node_logical_size(e[1])))
+                    for e, b in zip(entries, entry_sizes)
+                ]
+                return self._chunk_dict(entries, exact_entry_sizes, logical_bytes)
+            entry_sizes_large: list[int] = []
+            logical_bytes = 2
+            for index, key in enumerate(sorted_keys):
+                child, child_bytes = build(value[key], next_depth)
+                entries.append([key, child])
+                e_bytes = _canonical_bytes(key) + 1 + child_bytes
+                entry_sizes_large.append(e_bytes)
+                logical_bytes += e_bytes + (1 if index else 0)
+                if logical_bytes > maximum:
+                    raise ValueError(
+                        f"JSON value exceeds maximum size {maximum} bytes"
+                    )
+            if depth < self.max_depth:
+                return self._chunk_dict(entries, entry_sizes_large, logical_bytes)
             return ["dict", entries], logical_bytes
         finally:
             self.active.remove(identity)
+
+    def _chunk_dict(
+        self, entries: list[list[Any]], entry_sizes: list[int], logical_bytes: int
+    ) -> tuple[list[Any], int]:
+        chunk_refs: list[list[Any]] = []
+        cur_entries: list[list[Any]] = []
+        cur_logical = 2
+        cur_est = 16
+        est_fn = self._estimate_node_encoded_bytes
+        for entry, e_bytes in zip(entries, entry_sizes):
+            key_bytes = _canonical_bytes(entry[0])
+            c_bytes = e_bytes - key_bytes - 1
+            e_est = key_bytes + 4 + est_fn(entry[1], c_bytes)
+            if cur_entries and (
+                len(cur_entries) >= _CHUNK_MAX_ITEMS
+                or cur_est + e_est + 1 > _CHUNK_TARGET_ENCODED_BYTES
+            ):
+                chunk_refs.append(self._store_object(["dict", cur_entries], cur_logical))
+                cur_entries = []
+                cur_logical = 2
+                cur_est = 16
+            cur_logical += e_bytes + (1 if cur_entries else 0)
+            cur_est += e_est + 1
+            cur_entries.append(entry)
+        if cur_entries:
+            chunk_refs.append(self._store_object(["dict", cur_entries], cur_logical))
+        chunk_refs = self._group_chunk_refs("dict_chunks", chunk_refs)
+        return ["dict_chunks", chunk_refs], logical_bytes
+
+
+def _node_logical_size(node: list[Any]) -> int:
+    tag = node[0]
+    if tag == "null":
+        return 4
+    if tag == "bool":
+        return 4 if node[1] else 5
+    if tag in ("int", "float", "string"):
+        return _canonical_bytes(node[1])
+    if tag == "ref":
+        return int(node[2])
+    if tag == "list":
+        return 2 + sum(_node_logical_size(c) for c in node[1]) + max(0, len(node[1]) - 1)
+    if tag == "dict":
+        return 2 + sum(_canonical_bytes(e[0]) + 1 + _node_logical_size(e[1]) for e in node[1]) + max(0, len(node[1]) - 1)
+    if tag in ("list_chunks", "dict_chunks"):
+        return 2 + sum((_node_logical_size(c) - 2) for c in node[1]) + max(0, len(node[1]) - 1)
+    raise ContentIntegrityError(f"invalid node tag {tag!r}")
 
 
 def _insert_objects(
     connection: sqlite3.Connection, objects: dict[str, tuple[str, int]]
 ) -> None:
     for digest, (encoded, logical_bytes) in objects.items():
-        connection.execute(
+        cursor = connection.execute(
             "INSERT OR IGNORE INTO sdk_content_objects(digest, encoded, logical_bytes) "
             "VALUES(?,?,?)",
             (digest, encoded, logical_bytes),
         )
+        if cursor.rowcount == 1:
+            continue
         row = connection.execute(
             "SELECT encoded, logical_bytes FROM sdk_content_objects WHERE digest=?",
             (digest,),
@@ -277,7 +492,7 @@ def encode_value(
     depth_limit = _positive_integer(max_depth, "max_depth")
     encoder = _Encoder(threshold, maximum, encoded_limit, depth_limit)
     root, _ = encoder.build(value)
-    root_encoded = _canonical(root)
+    root_encoded = _dump_trusted_ast(root)
     root_bytes = _utf8_size_with_limit(root_encoded, encoded_limit)
     if len(CONTENT_PREFIX.encode("utf-8")) + root_bytes > encoded_limit:
         raise ValueError(f"encoded content exceeds maximum size {encoded_limit} bytes")
@@ -313,13 +528,13 @@ class _Decoder:
                 f"{label} exceeds maximum encoded size {self.encoded_limit} bytes"
             )
         try:
-            node = json.loads(encoded)
+            node = json.loads(encoded, parse_constant=_reject_json_constant)
         except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
             raise ContentIntegrityError(f"{label} is not valid encoded content") from exc
         try:
-            if _canonical(node) != encoded:
+            if _dump_trusted_ast(node) != encoded:
                 raise ContentIntegrityError(f"{label} is not canonically encoded")
-        except ValueError as exc:
+        except (RecursionError, ValueError, TypeError) as exc:
             if isinstance(exc, ContentIntegrityError):
                 raise
             raise ContentIntegrityError(f"{label} is not strict JSON") from exc
@@ -327,7 +542,7 @@ class _Decoder:
             raise ContentIntegrityError(f"{label} has an invalid typed node")
         return node
 
-    def measure(self, node: list[Any], depth: int = 0) -> int:
+    def measure(self, node: list[Any], depth: int = 0, _chunk_depth: int = 0) -> int:
         if depth > self.max_depth:
             raise ContentIntegrityError(
                 f"encoded content exceeds maximum depth {self.max_depth}"
@@ -381,9 +596,31 @@ class _Decoder:
                 total += self.measure(entry[1], depth + 1) + (1 if index else 0)
                 self._check_bound(total)
             return total
+        if tag in ("list_chunks", "dict_chunks") and len(node) == 2 and type(node[1]) is list and node[1]:
+            if _chunk_depth >= _MAX_CHUNK_TREE_DEPTH:
+                raise ContentIntegrityError("chunked content exceeds maximum chunk nesting depth")
+            min_chunk_bytes = 3 if tag == "list_chunks" else 6
+            allowed_inline = ("list", "list_chunks") if tag == "list_chunks" else ("dict", "dict_chunks")
+            total = 2
+            for index, chunk in enumerate(node[1]):
+                if type(chunk) is not list or not chunk or type(chunk[0]) is not str:
+                    raise ContentIntegrityError("chunked container has an invalid chunk node")
+                if chunk[0] == "ref":
+                    c_bytes = self._reference_fields(chunk)[1]
+                elif chunk[0] in allowed_inline:
+                    c_bytes = self.measure(chunk, depth, _chunk_depth + 1)
+                else:
+                    raise ContentIntegrityError(f"chunked container has invalid child tag {chunk[0]!r}")
+                if c_bytes < min_chunk_bytes:
+                    raise ContentIntegrityError("chunked container has an empty or malformed chunk")
+                total += (c_bytes - 2) + (1 if index else 0)
+                self._check_bound(total)
+            return total
         raise ContentIntegrityError(f"encoded content has invalid node tag {tag!r}")
 
-    def _decode_and_measure(self, node: list[Any], depth: int = 0) -> tuple[Any, int]:
+    def _decode_and_measure(
+        self, node: list[Any], depth: int = 0, _chunk_depth: int = 0
+    ) -> tuple[Any, int]:
         if depth > self.max_depth:
             raise ContentIntegrityError(
                 f"encoded content exceeds maximum depth {self.max_depth}"
@@ -399,7 +636,7 @@ class _Decoder:
             self._check_bound(size)
             return node[1], size
         if tag == "int" and len(node) == 2 and type(node[1]) is int:
-            size = len(str(node[1]))
+            size = _canonical_bytes(node[1])
             self._check_bound(size)
             return node[1], size
         if (
@@ -418,7 +655,7 @@ class _Decoder:
         if tag == "ref":
             digest, expected = self._reference_fields(node)
             self._check_bound(expected)
-            return self._load(digest, expected, depth), expected
+            return self._load(digest, expected, depth, _chunk_depth=_chunk_depth), expected
         if tag == "list" and len(node) == 2 and type(node[1]) is list:
             total = 2
             items = []
@@ -456,6 +693,73 @@ class _Decoder:
                 result[key] = decoded_val
             self._check_bound(total)
             return result, total
+        if tag == "list_chunks" and len(node) == 2 and type(node[1]) is list and node[1]:
+            if _chunk_depth >= _MAX_CHUNK_TREE_DEPTH:
+                raise ContentIntegrityError("chunked content exceeds maximum chunk nesting depth")
+            items = []
+            total = 2
+            for index, chunk in enumerate(node[1]):
+                if type(chunk) is not list or not chunk or type(chunk[0]) is not str:
+                    raise ContentIntegrityError("list_chunks contains an invalid chunk node")
+                if chunk[0] == "ref":
+                    digest, expected = self._reference_fields(chunk)
+                    self._check_bound(expected)
+                    chunk_val = self._load(
+                        digest,
+                        expected,
+                        depth,
+                        expected_tags=("list", "list_chunks"),
+                        _chunk_depth=_chunk_depth + 1,
+                    )
+                    chunk_size = expected
+                elif chunk[0] in ("list", "list_chunks"):
+                    chunk_val, chunk_size = self._decode_and_measure(chunk, depth, _chunk_depth + 1)
+                else:
+                    raise ContentIntegrityError(f"list_chunks has invalid child tag {chunk[0]!r}")
+                if type(chunk_val) is not list or not chunk_val or chunk_size < 3:
+                    raise ContentIntegrityError("list_chunks contains an empty or malformed chunk")
+                total += (chunk_size - 2) + (1 if index else 0)
+                self._check_bound(total)
+                items.extend(chunk_val)
+            self._check_bound(total)
+            return items, total
+        if tag == "dict_chunks" and len(node) == 2 and type(node[1]) is list and node[1]:
+            if _chunk_depth >= _MAX_CHUNK_TREE_DEPTH:
+                raise ContentIntegrityError("chunked content exceeds maximum chunk nesting depth")
+            result = {}
+            total = 2
+            previous = None
+            for index, chunk in enumerate(node[1]):
+                if type(chunk) is not list or not chunk or type(chunk[0]) is not str:
+                    raise ContentIntegrityError("dict_chunks contains an invalid chunk node")
+                if chunk[0] == "ref":
+                    digest, expected = self._reference_fields(chunk)
+                    self._check_bound(expected)
+                    chunk_val = self._load(
+                        digest,
+                        expected,
+                        depth,
+                        expected_tags=("dict", "dict_chunks"),
+                        _chunk_depth=_chunk_depth + 1,
+                    )
+                    chunk_size = expected
+                elif chunk[0] in ("dict", "dict_chunks"):
+                    chunk_val, chunk_size = self._decode_and_measure(chunk, depth, _chunk_depth + 1)
+                else:
+                    raise ContentIntegrityError(f"dict_chunks has invalid child tag {chunk[0]!r}")
+                if type(chunk_val) is not dict or not chunk_val or chunk_size < 6:
+                    raise ContentIntegrityError("dict_chunks contains an empty or malformed chunk")
+                first_key = next(iter(chunk_val))
+                if previous is not None and first_key <= previous:
+                    raise ContentIntegrityError(
+                        "object keys are duplicated or not canonically ordered"
+                    )
+                previous = next(reversed(chunk_val))
+                total += (chunk_size - 2) + (1 if index else 0)
+                self._check_bound(total)
+                result.update(chunk_val)
+            self._check_bound(total)
+            return result, total
         raise ContentIntegrityError(f"encoded content has invalid node tag {tag!r}")
 
     def decode(self, node: list[Any], depth: int = 0) -> Any:
@@ -463,7 +767,15 @@ class _Decoder:
         self._check_bound(logical_bytes)
         return decoded
 
-    def _load(self, digest: str, expected: int, depth: int) -> Any:
+    def _load(
+        self,
+        digest: str,
+        expected: int,
+        depth: int,
+        *,
+        expected_tags: tuple[str, ...] | None = None,
+        _chunk_depth: int = 0,
+    ) -> Any:
         self._check_bound(expected)
         if digest in self.active:
             raise ContentIntegrityError(f"content object cycle detected at {digest}")
@@ -516,9 +828,13 @@ class _Decoder:
                 raise ContentIntegrityError(
                     f"content object {digest} failed digest verification"
                 )
+            if expected_tags is not None and (not node or node[0] not in expected_tags):
+                raise ContentIntegrityError(
+                    f"content object {digest} has unexpected chunk tag {node[0] if node else None!r}"
+                )
             self.active.add(digest)
             try:
-                decoded, measured = self._decode_and_measure(node, depth)
+                decoded, measured = self._decode_and_measure(node, depth, _chunk_depth)
             finally:
                 self.active.remove(digest)
             if measured != logical_bytes:
@@ -531,9 +847,13 @@ class _Decoder:
             raise ContentIntegrityError(
                 f"content object {digest} logical length does not match reference"
             )
+        if expected_tags is not None and (not verified[0] or verified[0][0] not in expected_tags):
+            raise ContentIntegrityError(
+                f"content object {digest} has unexpected chunk tag {verified[0][0] if verified[0] else None!r}"
+            )
         self.active.add(digest)
         try:
-            decoded, _ = self._decode_and_measure(verified[0], depth)
+            decoded, _ = self._decode_and_measure(verified[0], depth, _chunk_depth)
             return decoded
         finally:
             self.active.remove(digest)
@@ -556,30 +876,61 @@ class _Decoder:
             )
 
 
+def _check_json_depth(value: Any, max_depth: int, depth: int = 0) -> None:
+    """Fast depth check for strict JSON parsed via json.loads(..., parse_constant=...)."""
+    value_type = type(value)
+    if value_type is list:
+        if not value:
+            return
+        next_depth = depth + 1
+        if next_depth > max_depth:
+            raise ContentIntegrityError(f"legacy JSON exceeds maximum depth {max_depth}")
+        for child in value:
+            child_type = type(child)
+            if child_type is list or child_type is dict:
+                _check_json_depth(child, max_depth, next_depth)
+    elif value_type is dict:
+        if not value:
+            return
+        next_depth = depth + 1
+        if next_depth > max_depth:
+            raise ContentIntegrityError(f"legacy JSON exceeds maximum depth {max_depth}")
+        for child in value.values():
+            child_type = type(child)
+            if child_type is list or child_type is dict:
+                _check_json_depth(child, max_depth, next_depth)
+
+
 def _legacy_measure(value: Any, maximum: int, max_depth: int, depth: int = 0) -> int:
     if depth > max_depth:
         raise ContentIntegrityError(f"legacy JSON exceeds maximum depth {max_depth}")
+    value_type = type(value)
     if value is None:
         size = 4
-    elif type(value) is bool:
+    elif value_type is bool:
         size = 4 if value else 5
-    elif type(value) in {int, float, str}:
+    elif value_type is int or value_type is float or value_type is str:
         try:
             size = _canonical_bytes(value)
         except ValueError as exc:
             raise ContentIntegrityError("legacy value is not strict JSON") from exc
-    elif type(value) is list:
+    elif value_type is list:
         size = 2
         for index, child in enumerate(value):
             size += _legacy_measure(child, maximum, max_depth, depth + 1)
             size += 1 if index else 0
             if size > maximum:
                 break
-    elif type(value) is dict and all(type(key) is str for key in value):
+    elif value_type is dict:
         size = 2
-        for index, key in enumerate(sorted(value)):
-            size += _canonical_bytes(key) + 1
-            size += _legacy_measure(value[key], maximum, max_depth, depth + 1)
+        for index, (key, child) in enumerate(value.items()):
+            if type(key) is not str:
+                raise ContentIntegrityError("legacy value is not strict JSON")
+            try:
+                size += _canonical_bytes(key) + 1
+            except ValueError as exc:
+                raise ContentIntegrityError("legacy value is not strict JSON") from exc
+            size += _legacy_measure(child, maximum, max_depth, depth + 1)
             size += 1 if index else 0
             if size > maximum:
                 break
@@ -588,6 +939,166 @@ def _legacy_measure(value: Any, maximum: int, max_depth: int, depth: int = 0) ->
     if size > maximum:
         raise ContentSizeLimitError(f"content is {size} bytes; maximum is {maximum}")
     return size
+
+
+def _verify_stored_content_refs(
+    connection: sqlite3.Connection,
+    encoded: str,
+    *,
+    max_logical_bytes: int = MAX_LOGICAL_BYTES,
+    max_encoded_bytes: int = MAX_ENCODED_BYTES,
+    max_depth: int = MAX_DEPTH,
+) -> None:
+    """Verify root AST structure and that top-level content refs exist without full decode."""
+    if not encoded.startswith(CONTENT_PREFIX):
+        return
+    maximum = _positive_integer(max_logical_bytes, "max_logical_bytes")
+    encoded_limit = _encoded_limit(maximum, _positive_integer(max_encoded_bytes, "max_encoded_bytes"))
+    depth_limit = _positive_integer(max_depth, "max_depth")
+    if _utf8_size_with_limit(encoded, encoded_limit) > encoded_limit:
+        raise ContentSizeLimitError(
+            f"encoded root exceeds maximum encoded size {encoded_limit} bytes"
+        )
+    decoder = _Decoder(connection, maximum, depth_limit, encoded_limit=encoded_limit)
+    root = decoder.parse(encoded[len(CONTENT_PREFIX) :], "encoded root")
+    decoder.measure(root)
+    stack: list[list[Any]] = [root]
+    seen_refs: dict[str, int] = {}
+    while stack:
+        node = stack.pop()
+        tag = node[0]
+        if tag == "ref":
+            digest_val, expected_len = decoder._reference_fields(node)
+            prev = seen_refs.get(digest_val)
+            if prev is not None and prev != expected_len:
+                raise ContentIntegrityError(
+                    f"content object {digest_val} logical length does not match reference"
+                )
+            seen_refs[digest_val] = expected_len
+        elif tag in ("list", "list_chunks", "dict_chunks"):
+            for child in node[1]:
+                if type(child) is list:
+                    stack.append(child)
+        elif tag == "dict":
+            for entry in node[1]:
+                if type(entry) is list and len(entry) == 2 and type(entry[1]) is list:
+                    stack.append(entry[1])
+    for digest_val, expected_len in seen_refs.items():
+        row = connection.execute(
+            "SELECT logical_bytes FROM sdk_content_objects WHERE digest=?",
+            (digest_val,),
+        ).fetchone()
+        if row is None:
+            raise ContentIntegrityError(f"content object {digest_val} is missing")
+        if type(row[0]) is not int or row[0] != expected_len:
+            raise ContentIntegrityError(
+                f"content object {digest_val} logical length does not match reference"
+            )
+
+
+def _decode_internal(
+    connection: sqlite3.Connection,
+    encoded: str,
+    *,
+    max_logical_bytes: int = MAX_LOGICAL_BYTES,
+    max_encoded_bytes: int = MAX_ENCODED_BYTES,
+    max_depth: int = MAX_DEPTH,
+    read_budget: ContentReadBudget | None = None,
+    need_size: bool = False,
+) -> tuple[Any, int | None]:
+    maximum = _positive_integer(max_logical_bytes, "max_logical_bytes")
+    requested_encoded = _positive_integer(max_encoded_bytes, "max_encoded_bytes")
+    encoded_limit = _encoded_limit(maximum, requested_encoded)
+    depth_limit = _positive_integer(max_depth, "max_depth")
+    if type(encoded) is not str:
+        raise TypeError("encoded must be a string")
+    raw_utf8 = _utf8_size_with_limit(encoded, encoded_limit)
+    if read_budget is not None:
+        if not isinstance(read_budget, ContentReadBudget):
+            raise TypeError("read_budget must be a ContentReadBudget")
+        read_budget.consume(raw_utf8)
+    if not encoded.startswith(CONTENT_PREFIX):
+        if raw_utf8 > encoded_limit:
+            raise ContentSizeLimitError(
+                f"legacy encoded content exceeds maximum encoded size {encoded_limit} bytes"
+            )
+        try:
+            value = json.loads(encoded, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
+            raise ContentIntegrityError("legacy value is not valid JSON") from exc
+        if not need_size and raw_utf8 * 5 <= maximum and "\\u" not in encoded:
+            if encoded.count("[") + encoded.count("{") > depth_limit:
+                _check_json_depth(value, depth_limit)
+            return value, None
+        size = _legacy_measure(value, maximum, depth_limit)
+        return value, size
+
+    if raw_utf8 > encoded_limit:
+        raise ContentSizeLimitError(
+            f"encoded root exceeds maximum encoded size {encoded_limit} bytes"
+        )
+    decoder = _Decoder(
+        connection, maximum, depth_limit, encoded_limit=encoded_limit, read_budget=read_budget
+    )
+    root_encoded = encoded[len(CONTENT_PREFIX) :]
+    root = decoder.parse(root_encoded, "encoded root")
+    decoded, logical_bytes = decoder._decode_and_measure(root)
+    decoder._check_bound(logical_bytes)
+    return decoded, logical_bytes
+
+
+def _decode_plain_json(
+    encoded: str,
+    *,
+    max_logical_bytes: int = MAX_LOGICAL_BYTES,
+    max_encoded_bytes: int = MAX_ENCODED_BYTES,
+    max_depth: int = MAX_DEPTH,
+) -> Any:
+    """Decode a plain JSON (non-codec) value without needing a SQLite connection."""
+    maximum = _positive_integer(max_logical_bytes, "max_logical_bytes")
+    requested_encoded = _positive_integer(max_encoded_bytes, "max_encoded_bytes")
+    encoded_limit = _encoded_limit(maximum, requested_encoded)
+    depth_limit = _positive_integer(max_depth, "max_depth")
+    if type(encoded) is not str:
+        raise TypeError("encoded must be a string")
+    raw_utf8 = _utf8_size_with_limit(encoded, encoded_limit)
+    if raw_utf8 > encoded_limit:
+        raise ContentSizeLimitError(
+            f"legacy encoded content exceeds maximum encoded size {encoded_limit} bytes"
+        )
+    try:
+        value = json.loads(encoded, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
+        raise ContentIntegrityError("legacy value is not valid JSON") from exc
+    if raw_utf8 * 5 <= maximum and "\\u" not in encoded:
+        if encoded.count("[") + encoded.count("{") > depth_limit:
+            _check_json_depth(value, depth_limit)
+        return value
+    _legacy_measure(value, maximum, depth_limit)
+    return value
+
+
+def decode_value_with_size(
+    connection: sqlite3.Connection,
+    encoded: str,
+    *,
+    max_logical_bytes: int = MAX_LOGICAL_BYTES,
+    max_encoded_bytes: int = MAX_ENCODED_BYTES,
+    max_depth: int = MAX_DEPTH,
+    read_budget: ContentReadBudget | None = None,
+) -> tuple[Any, int]:
+    """Decode a codec value (or legacy JSON) and return ``(value, canonical_logical_bytes)``."""
+    value, size = _decode_internal(
+        connection,
+        encoded,
+        max_logical_bytes=max_logical_bytes,
+        max_encoded_bytes=max_encoded_bytes,
+        max_depth=max_depth,
+        read_budget=read_budget,
+        need_size=True,
+    )
+    assert size is not None
+    return value, size
 
 
 def decode_value(
@@ -600,39 +1111,16 @@ def decode_value(
     read_budget: ContentReadBudget | None = None,
 ) -> Any:
     """Decode a codec value, or plain legacy JSON, under logical and wire limits."""
-
-    maximum = _positive_integer(max_logical_bytes, "max_logical_bytes")
-    requested_encoded = _positive_integer(max_encoded_bytes, "max_encoded_bytes")
-    encoded_limit = _encoded_limit(maximum, requested_encoded)
-    depth_limit = _positive_integer(max_depth, "max_depth")
-    if type(encoded) is not str:
-        raise TypeError("encoded must be a string")
-    if read_budget is not None:
-        if not isinstance(read_budget, ContentReadBudget):
-            raise TypeError("read_budget must be a ContentReadBudget")
-        read_budget.consume(_utf8_size_with_limit(encoded, encoded_limit))
-    if not encoded.startswith(CONTENT_PREFIX):
-        if _utf8_size_with_limit(encoded, encoded_limit) > encoded_limit:
-            raise ContentSizeLimitError(
-                f"legacy encoded content exceeds maximum encoded size {encoded_limit} bytes"
-            )
-        try:
-            value = json.loads(encoded)
-        except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
-            raise ContentIntegrityError("legacy value is not valid JSON") from exc
-        _legacy_measure(value, maximum, depth_limit)
-        return value
-
-    if _utf8_size_with_limit(encoded, encoded_limit) > encoded_limit:
-        raise ContentSizeLimitError(
-            f"encoded root exceeds maximum encoded size {encoded_limit} bytes"
-        )
-    decoder = _Decoder(
-        connection, maximum, depth_limit, encoded_limit=encoded_limit, read_budget=read_budget
+    value, _ = _decode_internal(
+        connection,
+        encoded,
+        max_logical_bytes=max_logical_bytes,
+        max_encoded_bytes=max_encoded_bytes,
+        max_depth=max_depth,
+        read_budget=read_budget,
+        need_size=False,
     )
-    root_encoded = encoded[len(CONTENT_PREFIX) :]
-    root = decoder.parse(root_encoded, "encoded root")
-    return decoder.decode(root)
+    return value
 
 
 __all__ = [
@@ -647,4 +1135,5 @@ __all__ = [
     "ContentReadBudget",
     "encode_value",
     "decode_value",
+    "decode_value_with_size",
 ]

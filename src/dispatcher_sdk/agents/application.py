@@ -285,8 +285,7 @@ class Invocation:
     app: AgentApp
     invocation_id: str
 
-    @property
-    def snapshot(self):
+    def _snapshot(self, *, include_diagnostics: bool = True):
         self.app._reconcile_one(self.invocation_id)
         row = self.app.store.get(self.invocation_id)
         with self.app._lock:
@@ -300,8 +299,13 @@ class Invocation:
         result["permission_revocation"] = row.get("permission_revocation")
         result["service"] = row.get("service")
         result["instance"] = _instance_binding(row)
-        result["diagnostics"] = self.app.store.diagnostics(self.invocation_id)
+        if include_diagnostics:
+            result["diagnostics"] = self.app.store.diagnostics(self.invocation_id)
         return result
+
+    @property
+    def snapshot(self):
+        return self._snapshot(include_diagnostics=True)
 
     @property
     def request_id(self):
@@ -342,18 +346,28 @@ class Invocation:
         end = time.monotonic() + timeout
         next_unknown_probe = 0.0
         cond = getattr(self.app, "_invocation_wakeup", None)
+        custom_snapshot = (
+            Invocation.__dict__.get("snapshot") is not _DEFAULT_INVOCATION_SNAPSHOT
+            or type(self) is not Invocation
+        )
         while True:
             seq = None
             if cond is not None:
                 with cond:
                     seq = getattr(self.app, "_invocation_seq", 0)
-            with self.app._wait_iteration(end):
-                value = self.snapshot
+            with self.app._wait_iteration(end), _batch_read_scope(getattr(self.app, "store", None)):
+                value = self.snapshot if custom_snapshot else self._snapshot(include_diagnostics=False)
                 unknown = None
                 if (value["state"] not in _TERMINAL and time.time() >= value["deadline"]
                         and time.monotonic() >= next_unknown_probe):
                     unknown = self.app._unknown_completion(self.invocation_id, end)
                     next_unknown_probe = time.monotonic() + .25
+                if (
+                    not custom_snapshot
+                    and (value["state"] in {"failed", "cancelled", "recovery_required"} or unknown is not None)
+                    and "diagnostics" not in value
+                ):
+                    value["diagnostics"] = self.app.store.diagnostics(self.invocation_id)
             if value["state"] == "succeeded":
                 return value["result"]["value"]["output"]
             if value["state"] in {"failed", "cancelled", "recovery_required"}:
@@ -414,7 +428,13 @@ class AgentRun:
                 or getattr(self.app, "orchestrator", None) is None
             )
             with self.app._wait_iteration(end), _batch_read_scope(getattr(self.app, "store", None)):
-                self.app._pump()
+                if (
+                    type(self.app)._pump is _BASE_APP_PUMP
+                    and "_pump" not in vars(self.app)
+                ):
+                    self.app._pump(_coalesce=True)
+                else:
+                    self.app._pump()
                 if custom_snapshot:
                     snapshot = self.snapshot
                     controller = None
@@ -423,7 +443,13 @@ class AgentRun:
                 recovery_required = False
                 unknown = None
                 if snapshot["state"] not in {"succeeded", "failed", "cancelled", "recovery_required"}:
-                    rows = self.app.store.run_rows(self.run_id)
+                    if (
+                        type(self.app.store) is AgentStore
+                        and "run_rows" not in vars(self.app.store)
+                    ):
+                        rows = self.app.store._run_wait_rows(self.run_id)
+                    else:
+                        rows = self.app.store.run_rows(self.run_id)
                     recovery_required = any(row["state"] == "recovery_required" for row in rows)
                     coord = getattr(self.app, "coordination", None)
                     if custom_snapshot and not recovery_required and coord is not None and coord.enabled(self.run_id):
@@ -496,6 +522,7 @@ class AgentRun:
         return self._snapshot_with_controller()[0]
 
 
+_DEFAULT_INVOCATION_SNAPSHOT = Invocation.snapshot
 _DEFAULT_AGENT_RUN_SNAPSHOT = AgentRun.snapshot
 
 
@@ -980,6 +1007,7 @@ class AgentApp:
         self._lock = threading.RLock()
         self._invocation_wakeup = threading.Condition()
         self._invocation_seq = 0
+        self._last_idle_pump = None
         self._created_orchestrator_runs = set()
         self._checked_no_finish_receipt = {}
         self._finish_attempted_runs = set()
@@ -1185,14 +1213,14 @@ class AgentApp:
             if self._owns_orchestrator:
                 self.host = OrchestratorHost(self.orchestrator,
                     worker_count=self.spec.to_dict()["defaults"]["concurrency"]["application"],
-                    progress_hook=self._pump, before_runtime_close=self._before_runtime_close)
+                    progress_hook=self._pump_host_hook, before_runtime_close=self._before_runtime_close)
             else:
                 self.host = None
                 if self._shared_runtime_host is not None:
                     self._shared_runtime_host.ensure_worker_capacity(
                         max(4, self.spec.to_dict()["defaults"]["concurrency"]["application"] + 2)
                     )
-                    self._shared_runtime_host.add_progress_hook(self._pump)
+                    self._shared_runtime_host.add_progress_hook(self._pump_host_hook)
                     self._shared_runtime_host.add_before_runtime_close(self._before_runtime_close_once)
                     self._shared_hooks_installed = True
             with _HOSTS_LOCK:
@@ -1211,7 +1239,7 @@ class AgentApp:
                     if _HOSTS.get(self.host_key) is self:
                         _HOSTS.pop(self.host_key)
                 if self._shared_hooks_installed and self._shared_runtime_host is not None:
-                    self._shared_runtime_host.remove_progress_hook(self._pump)
+                    self._shared_runtime_host.remove_progress_hook(self._pump_host_hook)
                     self._shared_runtime_host.remove_before_runtime_close(self._before_runtime_close_once)
                 if opening_orchestrator and opened_orchestrator is None:
                     raise RuntimeError('orchestrator initialization cleanup is unconfirmed')
@@ -2474,7 +2502,29 @@ class AgentApp:
             if not already_owned and self._lock._is_owned():
                 self._lock.release()
 
-    def _pump(self):
+    def _pump_state_stamp(self):
+        store = getattr(self, "store", None)
+        orch = getattr(self, "orchestrator", None)
+        runtime = getattr(self, "runtime", None)
+        kernel = getattr(runtime, "kernel", None)
+        with self._resources_lock:
+            local_count = len(self._local_resource_owners)
+        return (
+            getattr(store, "_write_seq", None),
+            None if orch is None else getattr(orch, "_orch_tx_seq", 0),
+            None if kernel is None else getattr(kernel, "_tx_seq", None),
+            getattr(self, "_invocation_seq", 0),
+            local_count,
+            len(self._active_triggers),
+            self._triggers_paused,
+        )
+
+    def _pump_host_hook(self):
+        if type(self)._pump is _BASE_APP_PUMP and "_pump" not in vars(self):
+            return self._pump(_coalesce=True)
+        return self._pump()
+
+    def _pump(self, *, _coalesce: bool = False):
         if self._is_closed_or_stopping():
             return False
         # Cleanup may hold the resource registry during durable I/O. Never
@@ -2483,10 +2533,42 @@ class AgentApp:
         with self._lock:
             if self._is_closed_or_stopping():
                 return False
+            can_coalesce = (
+                _coalesce
+                and not self._active_triggers
+                and type(self.store) is AgentStore
+                and type(self)._pump_with_retirement_admitted is _BASE_APP_PUMP_IMPL
+                and "_pump_with_retirement_admitted" not in vars(self)
+                and "get" not in vars(self.store)
+                and "_reconcile_one" not in vars(self)
+                and "_advance_run" not in vars(self)
+            )
+            if can_coalesce and self._last_idle_pump is not None:
+                last_stamp, last_mono, next_due = self._last_idle_pump
+                if (
+                    last_stamp[0] is not None
+                    and last_stamp[1] is not None
+                    and last_stamp[2] is not None
+                    and self._pump_state_stamp() == last_stamp
+                    and (time.monotonic() - last_mono) < 0.15
+                    and (next_due is None or time.time() < next_due)
+                ):
+                    return False
             if not self._resource_retirement_lock.acquire(blocking=False):
                 return False
             try:
-                return self._pump_with_retirement_admitted()
+                stamp_before = self._pump_state_stamp()
+                progressed = self._pump_with_retirement_admitted()
+                if (
+                    not progressed
+                    and not self._active_triggers
+                    and self._pump_state_stamp() == stamp_before
+                ):
+                    next_due = getattr(self, "_last_pump_next_deadline", None)
+                    self._last_idle_pump = (stamp_before, time.monotonic(), next_due)
+                else:
+                    self._last_idle_pump = None
+                return progressed
             finally:
                 self._resource_retirement_lock.release()
 
@@ -2514,6 +2596,7 @@ class AgentApp:
                 and type(self)._reconcile_one is _BASE_APP_RECONCILE_ONE
             )
             rows = self.store.pending()
+            self._last_pump_next_deadline = min((row["deadline"] for row in rows), default=None)
             for row in rows:
                 reusable = can_reuse_row and self.store._write_seq == seq_before
                 self._reconcile_one(row["invocation_id"], _row=row if reusable else None)
@@ -2641,7 +2724,7 @@ class AgentApp:
         for role, target in self._active_triggers.items():
             policy = target["config"]["trigger"]
             if policy["mode"] == "schedule":
-                with self.store.transaction() as db:
+                with self.store.transaction(_read_only=True) as db:
                     slot = self.triggers.due(db, role, target["epoch"])
                 if slot is not None:
                     payload = {"trigger": {"mode": "schedule", "scheduled_at": slot,
@@ -2650,7 +2733,16 @@ class AgentApp:
                 continue
             for event in policy["events"]:
                 source_role, state = event.rsplit(".", 1)
-                for source in self.store.terminal_roots(source_role):
+                if hasattr(self.store, "state_trigger_candidates"):
+                    sources = self.store.state_trigger_candidates(
+                        source_role,
+                        state,
+                        target_role=role,
+                        target_epoch=target["epoch"],
+                    )
+                else:
+                    sources = self.store.terminal_roots(source_role)
+                for source in sources:
                     origin = self._trigger_source(source, state)
                     if origin is None:
                         continue
@@ -3968,7 +4060,7 @@ class AgentApp:
             except _ObservationCleanupPendingError as exc:
                 raise TimeoutError("SDK runtime cleanup is incomplete; application still owns its resources") from exc
             if self._shared_hooks_installed and self._shared_runtime_host is not None:
-                self._shared_runtime_host.remove_progress_hook(self._pump)
+                self._shared_runtime_host.remove_progress_hook(self._pump_host_hook)
                 self._shared_runtime_host.remove_before_runtime_close(self._before_runtime_close_once)
                 self._shared_hooks_installed = False
         self._wait_for_late_close(close_deadline)
@@ -4044,6 +4136,8 @@ class AgentApp:
             raise exc.with_traceback(traceback) from evidence
 
 
+_BASE_APP_PUMP = AgentApp._pump
+_BASE_APP_PUMP_IMPL = AgentApp._pump_with_retirement_admitted
 _BASE_APP_RECONCILE_ONE = AgentApp._reconcile_one
 _BASE_APP_ADVANCE_RUN = AgentApp._advance_run
 _BASE_ORCH_CREATE_RUN = Orchestrator.create_run

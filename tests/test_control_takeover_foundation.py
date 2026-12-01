@@ -62,6 +62,7 @@ class TakeoverTests(unittest.TestCase):
         schema.upgrade_kernel_schema_v16_to_v17(self.db)
         schema.upgrade_kernel_schema_v17_to_v18(self.db)
         schema.upgrade_kernel_schema_v18_to_v19(self.db)
+        schema.upgrade_kernel_schema_v19_to_v20(self.db)
         self.db.execute("UPDATE kernel_store_identity SET store_id='kernel' WHERE singleton=1")
         self.db.execute("INSERT INTO kernel_run_controls VALUES('run',4,2,'paused',10,3,90.0)")
         self.db.execute("INSERT INTO kernel_run_authorities VALUES('run',2,4,'worker',80.0,NULL)")

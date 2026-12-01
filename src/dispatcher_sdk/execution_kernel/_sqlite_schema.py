@@ -11,7 +11,7 @@ from typing import Optional
 from .errors import StorageIsolationError
 
 
-KERNEL_STORAGE_SCHEMA_VERSION = 19
+KERNEL_STORAGE_SCHEMA_VERSION = 20
 
 
 KERNEL_TABLES = frozenset(
@@ -732,6 +732,45 @@ SCHEMA_SQL = (KERNEL_SCHEMA_V18
 """ + BUDGET_SAMPLE_RECEIPT_TRIGGER + ";\nCOMMIT;", 1))
 
 
+KERNEL_SCHEMA_V19 = SCHEMA_SQL
+KERNEL_V20_INDEXES = frozenset(
+    {
+        "kernel_budget_sample_receipts_execution",
+        "kernel_control_pause_receipts_run",
+        "kernel_revision_installs_run",
+        "kernel_resume_receipts_run",
+        "kernel_activation_receipts_run",
+        "kernel_budget_dependencies_run",
+        "kernel_projection_declarations_run",
+        "kernel_effect_events_execution",
+    }
+)
+KERNEL_INDEXES = KERNEL_INDEXES | KERNEL_V20_INDEXES
+KERNEL_V20_INDEX_SQL = """CREATE INDEX IF NOT EXISTS kernel_budget_sample_receipts_execution
+    ON kernel_budget_sample_receipts(execution_id);
+CREATE INDEX IF NOT EXISTS kernel_control_pause_receipts_run
+    ON kernel_control_pause_receipts(run_id);
+CREATE INDEX IF NOT EXISTS kernel_revision_installs_run
+    ON kernel_revision_installs(run_id);
+CREATE INDEX IF NOT EXISTS kernel_resume_receipts_run
+    ON kernel_resume_receipts(run_id);
+CREATE INDEX IF NOT EXISTS kernel_activation_receipts_run
+    ON kernel_activation_receipts(run_id);
+CREATE INDEX IF NOT EXISTS kernel_budget_dependencies_run
+    ON kernel_budget_dependencies(run_id);
+CREATE INDEX IF NOT EXISTS kernel_projection_declarations_run
+    ON kernel_projection_declarations(run_id, generation);
+CREATE INDEX IF NOT EXISTS kernel_effect_events_execution
+    ON kernel_effect_events(execution_id);
+"""
+SCHEMA_SQL = (
+    KERNEL_SCHEMA_V19
+    .replace("schema_version = 19", "schema_version = 20", 1)
+    .replace("VALUES ('execution_kernel', 19)", "VALUES ('execution_kernel', 20)", 1)
+    .replace("COMMIT;", KERNEL_V20_INDEX_SQL + "COMMIT;", 1)
+)
+
+
 def _schema_v2_from_v3() -> str:
     """Build the exact supported v2 layout from the unchanged v2 objects.
 
@@ -902,7 +941,7 @@ EXPECTED_COLUMNS = {
 SQL_REQUIREMENTS = {
     "kernel_schema_meta": (
         "check(component='execution_kernel')",
-        "typeof(schema_version)='integer'andschema_version=19",
+        "typeof(schema_version)='integer'andschema_version=20",
     ),
     "kernel_clock": (
         "check(singleton=1)",
@@ -995,6 +1034,14 @@ EXPECTED_INDEX_SQL = {
     "kernel_result_outbox_execution": "createuniqueindexkernel_result_outbox_executiononkernel_result_outbox(execution_id)",
     "kernel_result_outbox_claim": "createindexkernel_result_outbox_claimonkernel_result_outbox(state,next_attempt_at,created_at)",
     "kernel_effect_events_identity": "createuniqueindexkernel_effect_events_identityonkernel_effect_events(effect_id,revision)",
+    "kernel_budget_sample_receipts_execution": "createindexkernel_budget_sample_receipts_executiononkernel_budget_sample_receipts(execution_id)",
+    "kernel_control_pause_receipts_run": "createindexkernel_control_pause_receipts_runonkernel_control_pause_receipts(run_id)",
+    "kernel_revision_installs_run": "createindexkernel_revision_installs_runonkernel_revision_installs(run_id)",
+    "kernel_resume_receipts_run": "createindexkernel_resume_receipts_runonkernel_resume_receipts(run_id)",
+    "kernel_activation_receipts_run": "createindexkernel_activation_receipts_runonkernel_activation_receipts(run_id)",
+    "kernel_budget_dependencies_run": "createindexkernel_budget_dependencies_runonkernel_budget_dependencies(run_id)",
+    "kernel_projection_declarations_run": "createindexkernel_projection_declarations_runonkernel_projection_declarations(run_id,generation)",
+    "kernel_effect_events_execution": "createindexkernel_effect_events_executiononkernel_effect_events(execution_id)",
 }
 
 
@@ -1477,6 +1524,8 @@ def validate_schema(
     indexes = KERNEL_INDEXES if _version >= 8 else KERNEL_INDEXES - {"kernel_effects_execution_state", "kernel_pause_membership_order"}
     if _version < 11:
         indexes = indexes - {"kernel_lifecycle_producer_execution", "kernel_lifecycle_pending"}
+    if _version < 20:
+        indexes = indexes - KERNEL_V20_INDEXES
     if set(kernel_names) != set(tables):
         missing = sorted(tables - set(kernel_names))
         extra = sorted(set(kernel_names) - tables)
@@ -2090,11 +2139,47 @@ def upgrade_kernel_schema_v18_to_v19(connection):
         connection.execute("BEGIN IMMEDIATE")
         try:
             validate_kernel_schema_v18(connection)
-            connection.execute(_schema_statement_for("kernel_budget_sample_receipts"))
+            connection.execute(_schema_statement_for("kernel_budget_sample_receipts", KERNEL_SCHEMA_V19))
             connection.execute(BUDGET_SAMPLE_RECEIPT_TRIGGER)
             connection.execute("DROP TABLE kernel_schema_meta")
-            connection.execute(_schema_statement_for("kernel_schema_meta"))
+            connection.execute(_schema_statement_for("kernel_schema_meta", KERNEL_SCHEMA_V19))
             connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',19)")
+            validate_kernel_schema_v19(connection)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.row_factory = previous
+
+
+def validate_kernel_schema_v19(connection):
+    requirements = dict(SQL_REQUIREMENTS)
+    requirements["kernel_schema_meta"] = ("check(component='execution_kernel')", "typeof(schema_version)='integer'andschema_version=19")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        names = {name for name in existing_table_names(connection) if name.startswith("kernel_")}
+        validate_schema(connection, names, _schema_sql=KERNEL_SCHEMA_V19, _version=19, _requirements=requirements)
+    finally:
+        connection.row_factory = previous
+
+
+def upgrade_kernel_schema_v19_to_v20(connection):
+    """Explicit copy upgrade adding v20 execution/run foreign-key indexes."""
+    if connection.in_transaction:
+        raise RuntimeError("Kernel schema upgrade requires an idle connection")
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            validate_kernel_schema_v19(connection)
+            for index_name in sorted(KERNEL_V20_INDEXES):
+                connection.execute(_schema_statement_for(index_name))
+            connection.execute("DROP TABLE kernel_schema_meta")
+            connection.execute(_schema_statement_for("kernel_schema_meta"))
+            connection.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',20)")
             validate_schema(connection, KERNEL_TABLES)
             connection.commit()
         except BaseException:

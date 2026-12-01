@@ -46,6 +46,8 @@ from .execution_kernel._sqlite_schema import (
     validate_kernel_schema_v17,
     upgrade_kernel_schema_v18_to_v19,
     validate_kernel_schema_v18,
+    upgrade_kernel_schema_v19_to_v20,
+    validate_kernel_schema_v19,
     validate_kernel_schema_v10,
     validate_kernel_schema_v11,
     validate_kernel_schema_v12,
@@ -293,6 +295,8 @@ def _kernel_source_version(connection: sqlite3.Connection) -> int | None:
             validate_kernel_schema_v17(connection)
         elif version == 18:
             validate_kernel_schema_v18(connection)
+        elif version == 19:
+            validate_kernel_schema_v19(connection)
         elif version == KERNEL_STORAGE_SCHEMA_VERSION:
             validate_kernel_schema(connection, names)
         else:
@@ -631,6 +635,8 @@ def upgrade_storage(
                 upgrade_kernel_schema_v17_to_v18(target)
             if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}:
                 upgrade_kernel_schema_v18_to_v19(target)
+            if kernel_source_version in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}:
+                upgrade_kernel_schema_v19_to_v20(target)
             _hit(failpoint, "after_schema")
             if not kernel_only and source_version == 2:
                 converted = _convert_legacy_values(

@@ -119,6 +119,7 @@ class SupervisionControlTests(unittest.TestCase):
                 upgrade_kernel_schema_v16_to_v17,
                 upgrade_kernel_schema_v17_to_v18,
                 upgrade_kernel_schema_v18_to_v19,
+                upgrade_kernel_schema_v19_to_v20,
             )
             upgrade_kernel_schema_v12_to_v13(connection)
             upgrade_kernel_schema_v13_to_v14(connection)
@@ -127,6 +128,7 @@ class SupervisionControlTests(unittest.TestCase):
             upgrade_kernel_schema_v16_to_v17(connection)
             upgrade_kernel_schema_v17_to_v18(connection)
             upgrade_kernel_schema_v18_to_v19(connection)
+            upgrade_kernel_schema_v19_to_v20(connection)
             self.assertEqual(connection.execute(
                 "SELECT watermark FROM kernel_clock"
             ).fetchone()[0], 12)

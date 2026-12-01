@@ -11,7 +11,12 @@ import sqlite3
 import time
 from typing import Any, Literal
 
-from ..content import ContentIntegrityError, ContentReadBudget, ContentSizeLimitError, decode_value
+from ..content import (
+    ContentIntegrityError,
+    ContentReadBudget,
+    ContentSizeLimitError,
+    decode_value_with_size,
+)
 from ..execution_kernel import ExecutionCommandV2
 from ..storage import _read_only
 from .store import ORCHESTRATOR_SCHEMA_VERSION
@@ -206,7 +211,7 @@ def _decode_payload(
     if remaining <= 0:
         raise _PayloadLimit
     try:
-        value = decode_value(
+        value, size = decode_value_with_size(
             connection,
             encoded,
             max_logical_bytes=remaining,
@@ -219,7 +224,6 @@ def _decode_payload(
         raise _StoredPayload from exc
     except (TypeError, ValueError) as exc:
         raise _StoredPayload from exc
-    size = _canonical_bytes(value)
     if size > remaining:
         raise _PayloadLimit
     return value, size

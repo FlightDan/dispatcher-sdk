@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import SQLiteKernel
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V11, _schema_statement_for, upgrade_kernel_schema_v11_to_v12, upgrade_kernel_schema_v12_to_v13, upgrade_kernel_schema_v13_to_v14, upgrade_kernel_schema_v14_to_v15, upgrade_kernel_schema_v15_to_v16, upgrade_kernel_schema_v16_to_v17, upgrade_kernel_schema_v17_to_v18, upgrade_kernel_schema_v18_to_v19
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V11, KERNEL_V20_INDEXES, _schema_statement_for, upgrade_kernel_schema_v11_to_v12, upgrade_kernel_schema_v12_to_v13, upgrade_kernel_schema_v13_to_v14, upgrade_kernel_schema_v14_to_v15, upgrade_kernel_schema_v15_to_v16, upgrade_kernel_schema_v16_to_v17, upgrade_kernel_schema_v17_to_v18, upgrade_kernel_schema_v18_to_v19, upgrade_kernel_schema_v19_to_v20
 from test_execution_kernel_v2_sqlite import make_command
 from dispatcher_sdk.execution_kernel.settlement import (
     SettlementBindingError, SettlementBusyError, SettlementConflictError, SettlementJournal, _SCHEMA,
@@ -120,6 +120,8 @@ class LifecycleReceiptTests(unittest.TestCase):
             second = kernel.lifecycle_append('p', 'fresh-legacy-id', 'phase', {'v': 2})
             kernel.close()
             with contextlib.closing(sqlite3.connect(path)) as db, db:
+                for idx_name in sorted(KERNEL_V20_INDEXES):
+                    db.execute(f'DROP INDEX IF EXISTS {idx_name}')
                 db.execute('DROP TRIGGER kernel_events_no_replace')
                 db.execute('DROP TRIGGER kernel_completion_intents_no_replace')
                 db.execute('DROP TABLE kernel_budget_sample_receipts')
@@ -146,6 +148,7 @@ class LifecycleReceiptTests(unittest.TestCase):
                 upgrade_kernel_schema_v16_to_v17(db)
                 upgrade_kernel_schema_v17_to_v18(db)
                 upgrade_kernel_schema_v18_to_v19(db)
+                upgrade_kernel_schema_v19_to_v20(db)
                 self.assertEqual([], db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchall())
             with self.assertRaises(SettlementConflictError):
                 journal.lifecycle_note(identity, 'phase', {'v': 1}, store_id=store,

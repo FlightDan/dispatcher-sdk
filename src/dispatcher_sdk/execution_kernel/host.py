@@ -2423,8 +2423,11 @@ class RuntimeHost:
         with self._lock:
             if not self._idle_prune_dirty:
                 return
+            if self._futures:
+                return
             last_activity = self._last_activity_mono
-            has_active = bool(self._futures)
+        if min_age > 0 and (time.monotonic() - last_activity) < min_age:
+            return
         bridge_prune_status = getattr(self.bridge, "_idle_prune_status", None)
         bridge_prune = getattr(self.bridge, "idle_prune", None)
         try:
@@ -2445,7 +2448,7 @@ class RuntimeHost:
                 )
         except Exception:
             return
-        if all_clean and removed == 0 and not has_active and (time.monotonic() - last_activity) >= min_age:
+        if all_clean and removed == 0 and (time.monotonic() - last_activity) >= min_age:
             with self._lock:
                 if self._last_activity_mono == last_activity and not self._futures:
                     self._idle_prune_dirty = False

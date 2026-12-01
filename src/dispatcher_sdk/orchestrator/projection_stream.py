@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import codecs
 import json
-from contextlib import closing
+from json.encoder import encode_basestring
+import math
+from contextlib import closing, contextmanager
 
-from ..content import CONTENT_PREFIX
+from ..content import CONTENT_PREFIX, _object_digest
 from .contracts import OrchestrationError, canonical, identifier, integer
 
 STREAM_POINTER_PREFIX = "sdk-projection-stream-v1:"
@@ -159,6 +161,43 @@ def compare_projection_stream(orchestrator, run_id, *, expected_revision, storag
             "store_id": info["store_id"], "incarnation": info["incarnation"]}
 
 
+@contextmanager
+def _projection_readonly_connection(orchestrator):
+    readonly = getattr(orchestrator, "_readonly", None)
+    if callable(readonly):
+        with readonly() as connection:
+            yield connection
+        return
+    connection = orchestrator._connect()
+    try:
+        connection.execute("BEGIN")
+        yield connection
+    finally:
+        if connection.in_transaction:
+            connection.rollback()
+        connection.close()
+
+
+def _format_scalar(tag: str, value) -> str:
+    if tag == "bool":
+        if type(value) is not bool:
+            raise OrchestrationError("projection scalar is invalid")
+        return "true" if value else "false"
+    if tag == "int":
+        if type(value) is not int:
+            raise OrchestrationError("projection scalar is invalid")
+        return str(value)
+    if tag == "float":
+        if type(value) is not float or not math.isfinite(value):
+            raise OrchestrationError("projection scalar is invalid")
+        return repr(value)
+    if tag == "string":
+        if type(value) is not str:
+            raise OrchestrationError("projection scalar is invalid")
+        return encode_basestring(value)
+    raise OrchestrationError("projection scalar is invalid")
+
+
 def iter_application_projection(orchestrator, run_id, *, expected_revision, max_node_bytes=262144):
     """Yield direct JSON fragments from one stable SQLite read snapshot.
 
@@ -170,9 +209,7 @@ def iter_application_projection(orchestrator, run_id, *, expected_revision, max_
     integer(expected_revision, "expected_revision")
     if type(max_node_bytes) is not int or not 1024 <= max_node_bytes <= 1048576:
         raise OrchestrationError("invalid projection node budget")
-    connection = orchestrator._connect()
-    try:
-        connection.execute("BEGIN")
+    with _projection_readonly_connection(orchestrator) as connection:
         revision = connection.execute("SELECT revision FROM sdk_runs WHERE run_id=?", (run_id,)).fetchone()
         if revision is None or revision[0] != expected_revision:
             raise OrchestrationError("projection source revision changed")
@@ -219,7 +256,29 @@ def iter_application_projection(orchestrator, run_id, *, expected_revision, max_
             # Legacy inline JSON is already bounded by the root read.
             yield canonical(json.loads(encoded))
             return
-        active = set()
+        active: set[str] = set()
+        last_loaded: list = [None, None]  # Bounded O(1) 1-entry cache within snapshot
+
+        def load_ref(key: str):
+            if key in active:
+                raise OrchestrationError("projection reference cycle")
+            if last_loaded[0] == key:
+                return last_loaded[1]
+            row = connection.execute(
+                "SELECT encoded FROM sdk_content_objects WHERE digest=? "
+                "AND length(CAST(encoded AS BLOB))<=?",
+                (key, max_node_bytes),
+            ).fetchone()
+            if row is None or type(row[0]) is not str:
+                raise OrchestrationError("projection object is missing or exceeds the node budget")
+            raw_obj = row[0]
+            if _object_digest(raw_obj) != key:
+                raise OrchestrationError("projection object failed digest verification")
+            parsed = json.loads(raw_obj)
+            last_loaded[0] = key
+            last_loaded[1] = parsed
+            return parsed
+
         def walk(node, depth):
             if depth > 100 or type(node) is not list or not node or type(node[0]) is not str:
                 raise OrchestrationError("projection node is invalid or too deep")
@@ -227,21 +286,13 @@ def iter_application_projection(orchestrator, run_id, *, expected_revision, max_
             if tag == "null" and len(node) == 1:
                 yield "null"
             elif tag in ("bool", "int", "float", "string") and len(node) == 2:
-                types = {"bool": bool, "int": int, "float": float, "string": str}
-                if type(node[1]) is not types[tag]:
-                    raise OrchestrationError("projection scalar is invalid")
-                yield canonical(node[1])
+                yield _format_scalar(tag, node[1])
             elif tag == "ref" and len(node) == 3 and type(node[1]) is str:
                 key = node[1]
-                if key in active:
-                    raise OrchestrationError("projection reference cycle")
-                row = connection.execute("SELECT encoded FROM sdk_content_objects WHERE digest=? "
-                    "AND length(CAST(encoded AS BLOB))<=?", (key, max_node_bytes)).fetchone()
-                if row is None:
-                    raise OrchestrationError("projection object is missing or exceeds the node budget")
+                loaded = load_ref(key)
                 active.add(key)
                 try:
-                    yield from walk(json.loads(row[0]), depth + 1)
+                    yield from walk(loaded, depth + 1)
                 finally:
                     active.remove(key)
             elif tag == "list" and len(node) == 2 and type(node[1]) is list:
@@ -250,6 +301,43 @@ def iter_application_projection(orchestrator, run_id, *, expected_revision, max_
                     if index:
                         yield ","
                     yield from walk(child, depth + 1)
+                yield "]"
+            elif tag == "list_chunks" and len(node) == 2 and type(node[1]) is list and node[1]:
+                yield "["
+                emitted = False
+
+                def walk_list_chunk(chunk_node, chunk_depth):
+                    nonlocal emitted
+                    if (
+                        chunk_depth > 16
+                        or type(chunk_node) is not list
+                        or not chunk_node
+                        or type(chunk_node[0]) is not str
+                    ):
+                        raise OrchestrationError("projection list chunk is invalid")
+                    ctag = chunk_node[0]
+                    if ctag == "ref" and len(chunk_node) == 3 and type(chunk_node[1]) is str:
+                        key = chunk_node[1]
+                        loaded = load_ref(key)
+                        active.add(key)
+                        try:
+                            yield from walk_list_chunk(loaded, chunk_depth + 1)
+                        finally:
+                            active.remove(key)
+                    elif ctag == "list" and len(chunk_node) == 2 and type(chunk_node[1]) is list and chunk_node[1]:
+                        for child in chunk_node[1]:
+                            if emitted:
+                                yield ","
+                            emitted = True
+                            yield from walk(child, depth + 1)
+                    elif ctag == "list_chunks" and len(chunk_node) == 2 and type(chunk_node[1]) is list and chunk_node[1]:
+                        for sub in chunk_node[1]:
+                            yield from walk_list_chunk(sub, chunk_depth + 1)
+                    else:
+                        raise OrchestrationError("projection list chunk is invalid")
+
+                for chunk in node[1]:
+                    yield from walk_list_chunk(chunk, 1)
                 yield "]"
             elif tag == "dict" and len(node) == 2 and type(node[1]) is list:
                 yield "{"
@@ -261,13 +349,54 @@ def iter_application_projection(orchestrator, run_id, *, expected_revision, max_
                     previous = entry[0]
                     if index:
                         yield ","
-                    yield canonical(entry[0])
+                    yield encode_basestring(entry[0])
                     yield ":"
                     yield from walk(entry[1], depth + 1)
+                yield "}"
+            elif tag == "dict_chunks" and len(node) == 2 and type(node[1]) is list and node[1]:
+                yield "{"
+                emitted = False
+                previous = None
+
+                def walk_dict_chunk(chunk_node, chunk_depth):
+                    nonlocal emitted, previous
+                    if (
+                        chunk_depth > 16
+                        or type(chunk_node) is not list
+                        or not chunk_node
+                        or type(chunk_node[0]) is not str
+                    ):
+                        raise OrchestrationError("projection dict chunk is invalid")
+                    ctag = chunk_node[0]
+                    if ctag == "ref" and len(chunk_node) == 3 and type(chunk_node[1]) is str:
+                        key = chunk_node[1]
+                        loaded = load_ref(key)
+                        active.add(key)
+                        try:
+                            yield from walk_dict_chunk(loaded, chunk_depth + 1)
+                        finally:
+                            active.remove(key)
+                    elif ctag == "dict" and len(chunk_node) == 2 and type(chunk_node[1]) is list and chunk_node[1]:
+                        for entry in chunk_node[1]:
+                            if (type(entry) is not list or len(entry) != 2 or type(entry[0]) is not str or
+                                    (previous is not None and entry[0] <= previous)):
+                                raise OrchestrationError("projection mapping is invalid or unordered")
+                            previous = entry[0]
+                            if emitted:
+                                yield ","
+                            emitted = True
+                            yield encode_basestring(entry[0])
+                            yield ":"
+                            yield from walk(entry[1], depth + 1)
+                    elif ctag == "dict_chunks" and len(chunk_node) == 2 and type(chunk_node[1]) is list and chunk_node[1]:
+                        for sub in chunk_node[1]:
+                            yield from walk_dict_chunk(sub, chunk_depth + 1)
+                    else:
+                        raise OrchestrationError("projection dict chunk is invalid")
+
+                for chunk in node[1]:
+                    yield from walk_dict_chunk(chunk, 1)
                 yield "}"
             else:
                 raise OrchestrationError("projection node is invalid")
         yield from walk(json.loads(encoded[len(CONTENT_PREFIX):]), 0)
-    finally:
-        connection.rollback()
-        connection.close()

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import SQLiteKernel
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V14, KERNEL_STORAGE_SCHEMA_VERSION, validate_kernel_schema_v14
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V14, KERNEL_STORAGE_SCHEMA_VERSION, KERNEL_V20_INDEXES, validate_kernel_schema_v14
 from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, RetryPolicy
 from dispatcher_sdk.execution_kernel.errors import StaleFenceError, StorageIsolationError
 from dispatcher_sdk.storage import maintenance_lease
@@ -164,6 +164,8 @@ class CompletionAdmissionTests(unittest.TestCase):
     def test_real_v14_copy_keeps_intent_and_does_not_infer_marker(self):
         self.kernel.close()
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            for idx_name in sorted(KERNEL_V20_INDEXES):
+                db.execute(f'DROP INDEX IF EXISTS {idx_name}')
             db.execute('DROP TRIGGER kernel_events_no_replace')
             db.execute('DROP TRIGGER kernel_completion_intents_no_replace')
             db.execute('DROP TABLE kernel_budget_sample_receipts')
@@ -193,6 +195,8 @@ class CompletionAdmissionTests(unittest.TestCase):
         lease = self.kernel.claim_and_start('owner', execution_id='job', lease_seconds=120)
         self.kernel.close()
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            for idx_name in sorted(KERNEL_V20_INDEXES):
+                db.execute(f'DROP INDEX IF EXISTS {idx_name}')
             db.execute('DROP TRIGGER kernel_events_no_replace')
             db.execute('DROP TRIGGER kernel_completion_intents_no_replace')
             db.execute('DROP TABLE kernel_budget_sample_receipts')

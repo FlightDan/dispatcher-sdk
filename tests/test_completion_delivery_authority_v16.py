@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher_sdk.execution_kernel import SQLiteKernel
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V15, KERNEL_SCHEMA_V16, KERNEL_STORAGE_SCHEMA_VERSION, _schema_statement_for, validate_kernel_schema_v16
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V15, KERNEL_SCHEMA_V16, KERNEL_STORAGE_SCHEMA_VERSION, KERNEL_V20_INDEXES, _schema_statement_for, validate_kernel_schema_v16
 from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
 from dispatcher_sdk.execution_kernel._process_runtime import _invoke_handler
 from dispatcher_sdk.execution_kernel import _sqlite_completion as completion_module
@@ -613,6 +613,8 @@ class DeliveryAuthorityTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.path)) as original, original, contextlib.closing(sqlite3.connect(source)) as db, db:
             original.backup(db)
         with contextlib.closing(sqlite3.connect(source)) as db, db:
+            for idx_name in sorted(KERNEL_V20_INDEXES):
+                db.execute(f'DROP INDEX IF EXISTS {idx_name}')
             db.execute('DROP TABLE kernel_budget_sample_receipts')
             db.execute('DROP TABLE kernel_copied_legacy_witness')
             db.execute('DROP TABLE kernel_completion_return_witness')

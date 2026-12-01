@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -88,6 +89,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                 raise TypeError("retention_policy must be a RetentionPolicy or None")
         self.retention_policy = retention_policy
         self._retention_cursor_run_id: str | None = None
+        self._retention_sweep_start_seq: int | None = None
         if str(db_path) == ":memory:":
             raise OrchestrationError("orchestration requires a durable SQLite file")
         self.db_path = str(Path(db_path).resolve())
@@ -264,7 +266,10 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         inbox: Any = None,
     ) -> tuple[int, bool]:
         """Run Tier-1/Tier-2 idle pruning and return ``(deleted_count, all_clean)``."""
-        from ..retention import apply_retention_in_process, prune_internal_transport_ledgers_with_status
+        from ..retention import (
+            apply_retention_batch_in_process,
+            prune_internal_transport_ledgers_with_status,
+        )
 
         removed, all_clean = prune_internal_transport_ledgers_with_status(
             kernel=self.kernel,
@@ -281,35 +286,35 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     cursor = self._retention_cursor_run_id
-                    if cursor is not None:
-                        run_rows = conn.execute(
-                            "SELECT r.run_id FROM sdk_runs r "
-                            "WHERE r.run_id > ? AND NOT EXISTS "
-                            "(SELECT 1 FROM sdk_disposed_runs d WHERE d.run_id=r.run_id) "
-                            "ORDER BY r.run_id LIMIT 8",
-                            (cursor,),
-                        ).fetchall()
-                    else:
-                        run_rows = []
-                    if len(run_rows) < 8:
-                        more = conn.execute(
-                            "SELECT r.run_id FROM sdk_runs r "
-                            "WHERE (? IS NULL OR r.run_id <= ?) AND NOT EXISTS "
-                            "(SELECT 1 FROM sdk_disposed_runs d WHERE d.run_id=r.run_id) "
-                            "ORDER BY r.run_id LIMIT ?",
-                            (cursor, cursor, 8 - len(run_rows)),
-                        ).fetchall()
-                        run_rows = list(run_rows) + list(more)
-                    seen_last: str | None = None
+                    if cursor is None:
+                        self._retention_sweep_start_seq = getattr(self, "_orch_tx_seq", 0)
+                    run_rows = conn.execute(
+                        "SELECT r.run_id FROM sdk_runs r "
+                        "WHERE (? IS NULL OR r.run_id > ?) AND NOT EXISTS "
+                        "(SELECT 1 FROM sdk_disposed_runs d WHERE d.run_id=r.run_id) "
+                        "ORDER BY r.run_id LIMIT 9",
+                        (cursor, cursor),
+                    ).fetchall()
+                    has_more = len(run_rows) > 8
+                    batch_run_ids = [str(r[0]) for r in run_rows[:8]]
                     db_path = Path(self.db_path)
-                    retention_deleted = 0
-                    for r in run_rows:
-                        rid = str(r[0])
-                        seen_last = rid
-                        deleted = apply_retention_in_process(conn, db_path, rid, self.retention_policy)
-                        retention_deleted += sum(deleted.values())
+                    deleted = apply_retention_batch_in_process(
+                        conn, db_path, batch_run_ids, self.retention_policy
+                    )
+                    retention_deleted = sum(deleted.values())
                     total += retention_deleted
-                    self._retention_cursor_run_id = seen_last
+                    if has_more:
+                        self._retention_cursor_run_id = batch_run_ids[-1]
+                        all_clean = False
+                    else:
+                        self._retention_cursor_run_id = None
+                        sweep_start_seq = self._retention_sweep_start_seq
+                        self._retention_sweep_start_seq = None
+                        if cursor is not None and (
+                            sweep_start_seq is None
+                            or getattr(self, "_orch_tx_seq", 0) != sweep_start_seq
+                        ):
+                            all_clean = False
                     conn.commit()
                     if retention_deleted > 0:
                         all_clean = False
@@ -558,40 +563,80 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                    "has_application_state": application_state is not _UNSET}
         if expected_generation is not None:
             request["expected_generation"] = expected_generation
-        if application_state is not _UNSET:
-            request["application_state"] = clone(application_state)
         if managed is not None:
             request.update(kind="apply_managed_operations",
                            source_resume_operation_id=managed["source_resume_operation_id"],
                            expected_control_epoch=managed["expected_control_epoch"])
-        fingerprint = digest(request)
+        app_canonical: str | None = None
+        app_bytes: int | None = None
+        app_cloned: Any = _UNSET
+        if application_state is not _UNSET:
+            app_canonical = canonical(application_state)
+            app_bytes = len(app_canonical.encode("utf-8"))
+            app_cloned = json.loads(app_canonical)
+            parts = []
+            for key in sorted((*request.keys(), "application_state")):
+                if key == "application_state":
+                    parts.append('"application_state":' + app_canonical)
+                else:
+                    parts.append(canonical(key) + ":" + canonical(request[key]))
+            fingerprint = hashlib.sha256(("{" + ",".join(parts) + "}").encode()).hexdigest()
+        else:
+            fingerprint = digest(request)
+
+        use_lazy_load = (
+            getattr(type(self)._load, "__func__", None) is StoreMixin._load.__func__
+            and "_load" not in vars(self)
+        )
+        deferred = None
         with self._transaction() as connection:
             if managed is not None:
                 managed["check"](connection)
             replay = self._replay(connection, run_id, command_id, fingerprint)
             if replay is not None:
                 return replay
-            if application_state is not _UNSET and self._max_application_state_bytes is not None:
-                app_bytes = len(canonical(request["application_state"]).encode("utf-8"))
+            if app_bytes is not None and self._max_application_state_bytes is not None:
                 if app_bytes > self._max_application_state_bytes:
                     raise ApplicationStateTooLargeError(
                         app_bytes,
                         self._max_application_state_bytes,
-                        _top_state_keys(request["application_state"]),
+                        _top_state_keys(app_cloned),
                     )
-            state = self._load(connection, run_id)
-            if managed is None and connection.execute(
-                "SELECT 1 FROM sdk_managed_runs WHERE run_id=?", (run_id,)
-            ).fetchone() is not None:
-                raise OrchestrationError(
-                    "managed Run operations require the controlled managed interface"
+            if use_lazy_load:
+                revision = self._require_run(connection, run_id)
+                if managed is None and connection.execute(
+                    "SELECT 1 FROM sdk_managed_runs WHERE run_id=?", (run_id,)
+                ).fetchone() is not None:
+                    raise OrchestrationError(
+                        "managed Run operations require the controlled managed interface"
+                    )
+                active_recovery = self._active_recovery(connection, run_id)
+                if active_recovery is not None:
+                    raise OrchestrationError(
+                        f"Run recovery {active_recovery['recovery_id']} is still activating")
+                if revision != expected_revision:
+                    raise RevisionConflict("run revision changed")
+                state, deferred = self._load_for_apply(
+                    connection,
+                    run_id,
+                    revision,
+                    operations=values,
+                    replace_application_state=(application_state is not _UNSET),
                 )
-            active_recovery = self._active_recovery(connection, run_id)
-            if active_recovery is not None:
-                raise OrchestrationError(
-                    f"Run recovery {active_recovery['recovery_id']} is still activating")
-            if state["revision"] != expected_revision:
-                raise RevisionConflict("run revision changed")
+            else:
+                state = self._load(connection, run_id)
+                if managed is None and connection.execute(
+                    "SELECT 1 FROM sdk_managed_runs WHERE run_id=?", (run_id,)
+                ).fetchone() is not None:
+                    raise OrchestrationError(
+                        "managed Run operations require the controlled managed interface"
+                    )
+                active_recovery = self._active_recovery(connection, run_id)
+                if active_recovery is not None:
+                    raise OrchestrationError(
+                        f"Run recovery {active_recovery['recovery_id']} is still activating")
+                if state["revision"] != expected_revision:
+                    raise RevisionConflict("run revision changed")
             generation = int(state.get("generation", 0))
             if generation and expected_generation is None:
                 raise RevisionConflict("expected_generation is required after Run recovery")
@@ -633,7 +678,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                     elif "signal_id" in op:
                         changes.add(("signals", op["signal_id"]))
             if application_state is not _UNSET:
-                state["application_state"] = clone(application_state)
+                state["application_state"] = app_cloned
                 changes.add(("root", "application_state"))
             self._register_executions(connection, state, registrations)
             for ordinal, intent in enumerate(intents):
@@ -644,13 +689,12 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             state["revision"] += 1
             self._save(connection, state, changes=changes, _skip_unchanged_roots=True)
             event_payload = request
-            if "application_state" in request:
+            if application_state is not _UNSET:
                 app_row = connection.execute(
                     "SELECT value FROM sdk_run_items WHERE run_id=? AND section='root' AND item_key='application_state'",
                     (run_id,),
                 ).fetchone()
                 event_payload = dict(request)
-                del event_payload["application_state"]
                 event_payload["_sdk_application_state_ref"] = (
                     app_row[0] if app_row is not None else encode_value(connection, state["application_state"])
                 )
@@ -658,7 +702,9 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             self._write_receipt(connection, run_id, command_id, fingerprint, state)
             if managed is not None:
                 managed["check"](connection)
-            return state
+        if deferred is not None:
+            self._materialize_deferred(state, deferred)
+        return state
 
     def read_events(self, run_id: str, *, after: int = 0, limit: int = 100,
                     allow_expired: bool = False) -> list[RunEvent]:

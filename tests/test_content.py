@@ -318,12 +318,113 @@ class ContentCodecTests(unittest.TestCase):
             big = 10**641
             try:
                 sys.set_int_max_str_digits(640)
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as ref_cm:
                     ref_bytes(big)
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as fast_cm:
                     _canonical_bytes(big)
+                self.assertEqual(str(fast_cm.exception), str(ref_cm.exception))
+                self.assertIsInstance(fast_cm.exception.__cause__, ValueError)
+                self.assertIsInstance(ref_cm.exception.__cause__, ValueError)
             finally:
                 sys.set_int_max_str_digits(old_limit)
+
+    def test_differential_nested_values_and_chunked_containers(self):
+        import random
+        from dispatcher_sdk.content import (
+            _canonical_bytes,
+            _canonical_bytes_reference,
+            decode_value_with_size,
+        )
+
+        rng = random.Random(20261130)
+
+        def make_val(depth=0):
+            if depth >= 4:
+                choice = rng.randrange(5)
+            else:
+                choice = rng.randrange(7)
+            if choice == 0:
+                return None
+            if choice == 1:
+                return rng.choice([True, False])
+            if choice == 2:
+                return rng.randint(-10**9, 10**9)
+            if choice == 3:
+                return round(rng.uniform(-1e6, 1e6), 4)
+            if choice == 4:
+                chars = "abcXYZ0123\"\\\n\t雪🐆"
+                return "".join(rng.choice(chars) for _ in range(rng.randrange(0, 24)))
+            if choice == 5:
+                return [make_val(depth + 1) for _ in range(rng.randrange(0, 5))]
+            return {
+                f"k{rng.randrange(0, 20)}_{i}": make_val(depth + 1)
+                for i in range(rng.randrange(0, 5))
+            }
+
+        conn_fast = sqlite3.connect(":memory:")
+        conn_ref = sqlite3.connect(":memory:")
+        self.addCleanup(conn_fast.close)
+        self.addCleanup(conn_ref.close)
+        conn_fast.executescript(CONTENT_SCHEMA)
+        conn_ref.executescript(CONTENT_SCHEMA)
+
+        for idx in range(300):
+            val = make_val()
+            threshold = rng.choice([16, 64, 512, 4096])
+            enc_fast = encode_value(conn_fast, val, threshold=threshold)
+            # Compare against reference canonical byte sizing
+            expected_size = _canonical_bytes_reference(val)
+            decoded, measured_size = decode_value_with_size(conn_fast, enc_fast)
+            self.assertEqual(decoded, val, f"mismatch at seed index {idx}")
+            self.assertEqual(measured_size, expected_size, f"size mismatch at seed index {idx}")
+            # Re-encode into second DB and verify identical root + object rows + cross-decode
+            enc_ref = encode_value(conn_ref, val, threshold=threshold)
+            self.assertEqual(enc_fast, enc_ref)
+            self.assertEqual(decode_value(conn_ref, enc_fast), val)
+        rows_fast = conn_fast.execute(
+            "SELECT digest, encoded, logical_bytes FROM sdk_content_objects ORDER BY digest"
+        ).fetchall()
+        rows_ref = conn_ref.execute(
+            "SELECT digest, encoded, logical_bytes FROM sdk_content_objects ORDER BY digest"
+        ).fetchall()
+        self.assertEqual(rows_fast, rows_ref)
+
+        # Large chunked list & dict round-trip, exact logical size, and key-order tamper detection
+        big_list = list(range(3500))
+        enc_list = encode_value(self.connection, big_list)
+        dec_list, size_list = decode_value_with_size(self.connection, enc_list)
+        self.assertEqual(dec_list, big_list)
+        self.assertEqual(size_list, _canonical_bytes_reference(big_list))
+        # Verify chunked representation is actually used
+        root_digest = json.loads(enc_list[len(CONTENT_PREFIX):])[1]
+        root_obj = self.connection.execute(
+            "SELECT encoded FROM sdk_content_objects WHERE digest=?", (root_digest,)
+        ).fetchone()[0]
+        self.assertEqual(json.loads(root_obj)[0], "list_chunks")
+
+        big_dict = {f"key-{i:04d}": i for i in range(1500)}
+        enc_dict = encode_value(self.connection, big_dict)
+        dec_dict, size_dict = decode_value_with_size(self.connection, enc_dict)
+        self.assertEqual(dec_dict, big_dict)
+        self.assertEqual(size_dict, _canonical_bytes_reference(big_dict))
+        dict_digest = json.loads(enc_dict[len(CONTENT_PREFIX):])[1]
+        dict_obj = self.connection.execute(
+            "SELECT encoded FROM sdk_content_objects WHERE digest=?", (dict_digest,)
+        ).fetchone()[0]
+        self.assertEqual(json.loads(dict_obj)[0], "dict_chunks")
+
+        # Tamper a dict_chunks object with out-of-order chunks -> must fail closed!
+        parsed_chunks = json.loads(dict_obj)
+        swapped = ["dict_chunks", list(reversed(parsed_chunks[1]))]
+        swapped_enc = canonical(swapped)
+        swapped_dig = _object_digest(swapped_enc)
+        self.connection.execute(
+            "INSERT OR REPLACE INTO sdk_content_objects VALUES(?,?,?)",
+            (swapped_dig, swapped_enc, size_dict),
+        )
+        bad_root = CONTENT_PREFIX + canonical(["ref", swapped_dig, size_dict])
+        with self.assertRaisesRegex(ContentIntegrityError, "canonically ordered"):
+            decode_value(self.connection, bad_root)
 
 
 if __name__ == "__main__":

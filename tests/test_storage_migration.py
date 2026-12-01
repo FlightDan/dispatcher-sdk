@@ -10,8 +10,8 @@ from dispatcher_sdk.execution_kernel import (
     ExecutionCommandV2, RetryPolicy, SQLiteKernel, StorageIsolationError,
 )
 from dispatcher_sdk.execution_kernel._sqlite_schema import (
-    KERNEL_SCHEMA_V2, KERNEL_SCHEMA_V3, KERNEL_SCHEMA_V4, KERNEL_SCHEMA_V5, KERNEL_SCHEMA_V6, KERNEL_SCHEMA_V7, KERNEL_SCHEMA_V8, KERNEL_SCHEMA_V9, KERNEL_SCHEMA_V10, KERNEL_SCHEMA_V11, KERNEL_SCHEMA_V12, KERNEL_SCHEMA_V13, KERNEL_SCHEMA_V14, KERNEL_SCHEMA_V15, KERNEL_SCHEMA_V16, KERNEL_SCHEMA_V17, KERNEL_STORAGE_SCHEMA_VERSION, SCHEMA_SQL,
-    _schema_statement_for, validate_kernel_schema_v5,
+    KERNEL_SCHEMA_V2, KERNEL_SCHEMA_V3, KERNEL_SCHEMA_V4, KERNEL_SCHEMA_V5, KERNEL_SCHEMA_V6, KERNEL_SCHEMA_V7, KERNEL_SCHEMA_V8, KERNEL_SCHEMA_V9, KERNEL_SCHEMA_V10, KERNEL_SCHEMA_V11, KERNEL_SCHEMA_V12, KERNEL_SCHEMA_V13, KERNEL_SCHEMA_V14, KERNEL_SCHEMA_V15, KERNEL_SCHEMA_V16, KERNEL_SCHEMA_V17, KERNEL_SCHEMA_V18, KERNEL_SCHEMA_V19, KERNEL_STORAGE_SCHEMA_VERSION, SCHEMA_SQL,
+    _schema_statement_for, KERNEL_V20_INDEXES, validate_kernel_schema_v5,
 )
 from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError
 from dispatcher_sdk.maintenance import (
@@ -116,12 +116,12 @@ class KernelOnlyMigrationTests(unittest.TestCase):
         for version, schema in ((2, KERNEL_SCHEMA_V2), (4, KERNEL_SCHEMA_V4),
                                 (5, KERNEL_SCHEMA_V5), (6, KERNEL_SCHEMA_V6), (7, KERNEL_SCHEMA_V7),
                                 (8, KERNEL_SCHEMA_V8), (9, KERNEL_SCHEMA_V9), (10, KERNEL_SCHEMA_V10),
-                                (11, KERNEL_SCHEMA_V11), (12, KERNEL_SCHEMA_V12), (13, KERNEL_SCHEMA_V13), (14, KERNEL_SCHEMA_V14), (15, KERNEL_SCHEMA_V15), (16, KERNEL_SCHEMA_V16), (17, KERNEL_SCHEMA_V17), (KERNEL_STORAGE_SCHEMA_VERSION, SCHEMA_SQL)):
+                                (11, KERNEL_SCHEMA_V11), (12, KERNEL_SCHEMA_V12), (13, KERNEL_SCHEMA_V13), (14, KERNEL_SCHEMA_V14), (15, KERNEL_SCHEMA_V15), (16, KERNEL_SCHEMA_V16), (17, KERNEL_SCHEMA_V17), (18, KERNEL_SCHEMA_V18), (19, KERNEL_SCHEMA_V19), (KERNEL_STORAGE_SCHEMA_VERSION, SCHEMA_SQL)):
             with self.subTest(version=version):
                 self.source = self.root / f"kernel-v{version}.sqlite3"
                 self.destination = self.root / f"upgraded-v{version}.sqlite3"
                 self._seed(schema)
-                if version in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
+                if version in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
                     with closing(sqlite3.connect(self.source)) as connection:
                         connection.execute("INSERT INTO kernel_execution_limits(execution_id,envelope_json) VALUES('execution','{}')")
                         connection.execute("INSERT INTO kernel_supervision(execution_id,attempt,fence,progress_revision,episode_id) VALUES('execution',1,1,2,'episode')")
@@ -136,12 +136,12 @@ class KernelOnlyMigrationTests(unittest.TestCase):
                 self.assertEqual((report["source_version"], report["target_version"]), (version, KERNEL_STORAGE_SCHEMA_VERSION))
                 copied = self._historical_rows(self.destination)
                 self.assertEqual({table: copied[table] for table in original}, original)
-                if version in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
+                if version in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
                     with closing(sqlite3.connect(self.source)) as source, closing(sqlite3.connect(self.destination)) as target:
                         for table in ("kernel_execution_limits", "kernel_supervision", "kernel_progress_keys"):
                             self.assertEqual(target.execute(f"SELECT * FROM {table}").fetchall(),
                                              source.execute(f"SELECT * FROM {table}").fetchall())
-                if version in (11, 12, 13, 14, 15, 16, 17, 18):
+                if version in (11, 12, 13, 14, 15, 16, 17, 18, 19):
                     with closing(sqlite3.connect(self.source)) as source, closing(sqlite3.connect(self.destination)) as target:
                         for table in ("kernel_lifecycle_producers", "kernel_lifecycle_outbox"):
                             self.assertEqual(target.execute(f"SELECT * FROM {table}").fetchall(),
@@ -257,6 +257,8 @@ class KernelOnlyMigrationTests(unittest.TestCase):
             connection.execute("DROP TABLE kernel_initial_admission_bindings")
             connection.execute("DROP TABLE kernel_budget_dependencies")
             connection.execute("DROP TABLE kernel_budget_policies")
+            for idx_name in sorted(KERNEL_V20_INDEXES):
+                connection.execute(f"DROP INDEX IF EXISTS {idx_name}")
             connection.execute("DROP INDEX kernel_effects_execution_state")
             connection.execute("DROP INDEX kernel_pause_membership_order")
             connection.execute("DROP TABLE kernel_control_pause_receipts")

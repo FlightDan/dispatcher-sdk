@@ -8,7 +8,7 @@ from pathlib import Path
 from dispatcher_sdk.execution_kernel import SQLiteKernel
 from dispatcher_sdk.execution_kernel._sqlite_schema import (
     KERNEL_SCHEMA_V2, KERNEL_SCHEMA_V12, KERNEL_STORAGE_SCHEMA_VERSION, install_authorizer,
-    upgrade_kernel_schema_v12_to_v13, upgrade_kernel_schema_v13_to_v14, upgrade_kernel_schema_v14_to_v15, upgrade_kernel_schema_v15_to_v16, upgrade_kernel_schema_v16_to_v17, upgrade_kernel_schema_v17_to_v18, upgrade_kernel_schema_v18_to_v19,
+    upgrade_kernel_schema_v12_to_v13, upgrade_kernel_schema_v13_to_v14, upgrade_kernel_schema_v14_to_v15, upgrade_kernel_schema_v15_to_v16, upgrade_kernel_schema_v16_to_v17, upgrade_kernel_schema_v17_to_v18, upgrade_kernel_schema_v18_to_v19, upgrade_kernel_schema_v19_to_v20,
     validate_kernel_schema_v12, validate_kernel_schema_v13, validate_kernel_schema_v2,
 )
 from dispatcher_sdk.execution_kernel.errors import StorageIsolationError
@@ -39,6 +39,7 @@ class CompletionAuthoritySchemaTests(unittest.TestCase):
             upgrade_kernel_schema_v16_to_v17(db)
             upgrade_kernel_schema_v17_to_v18(db)
             upgrade_kernel_schema_v18_to_v19(db)
+            upgrade_kernel_schema_v19_to_v20(db)
             self.assertEqual([], db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchall())
             self.assertEqual([], db.execute('SELECT * FROM kernel_budget_sample_receipts').fetchall())
         kernel = SQLiteKernel(self.path)

@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V2, KERNEL_SCHEMA_V18
+from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_SCHEMA_V2, KERNEL_SCHEMA_V18, KERNEL_SCHEMA_V19, KERNEL_STORAGE_SCHEMA_VERSION
 from dispatcher_sdk.execution_kernel.sqlite import SQLiteKernel
 from dispatcher_sdk.maintenance import maintenance_lease
 from dispatcher_sdk.storage_migration import upgrade_storage
@@ -19,7 +19,7 @@ class BudgetSampleReceiptSchemaTests(unittest.TestCase):
             with SQLiteKernel(path):
                 pass
             report = inspect_storage(path, check='schema')
-            self.assertEqual(report['kernel_schema'], 19, report)
+            self.assertEqual(report['kernel_schema'], KERNEL_STORAGE_SCHEMA_VERSION, report)
             self.assertEqual(report['issues'], [], report)
             self.assertTrue(report['complete'], report)
             self.assertEqual(report['checks']['schema'], 'checked', report)
@@ -36,13 +36,13 @@ class BudgetSampleReceiptSchemaTests(unittest.TestCase):
     def test_explicit_copy_upgrade_preserves_legacy_without_receipts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for version, schema in ((2, KERNEL_SCHEMA_V2), (18, KERNEL_SCHEMA_V18)):
+            for version, schema in ((2, KERNEL_SCHEMA_V2), (18, KERNEL_SCHEMA_V18), (19, KERNEL_SCHEMA_V19)):
                 with self.subTest(version=version):
                     source, target = root / f'v{version}.db', root / f'new{version}.db'
                     self._seed(source, schema)
                     with maintenance_lease(source, 'tests', 'budget-receipt-upgrade') as lease:
                         report = upgrade_storage(source, target, lease=lease)
-                    self.assertEqual((report['source_version'], report['target_version']), (version, 19))
+                    self.assertEqual((report['source_version'], report['target_version']), (version, KERNEL_STORAGE_SCHEMA_VERSION))
                     with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(target)) as new:
                         self.assertEqual(old.execute('SELECT schema_version FROM kernel_schema_meta').fetchone(), (version,))
                         self.assertEqual(new.execute('SELECT execution_id FROM kernel_executions').fetchall(), [('execution',)])

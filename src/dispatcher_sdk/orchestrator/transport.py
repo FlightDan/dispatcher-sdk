@@ -201,7 +201,14 @@ class TransportMixin:
                 "WHERE sequence=? AND delivered=0", (canonical(detail), self.clock(), row["sequence"]),
             ).rowcount
             if changed:
-                state = self._load(connection, row["run_id"])
+                from .store import StoreMixin
+                if (
+                    getattr(type(self)._load, "__func__", None) is StoreMixin._load.__func__
+                    and "_load" not in vars(self)
+                ):
+                    state = self._load_header(connection, row["run_id"])
+                else:
+                    state = self._load(connection, row["run_id"])
                 state["revision"] += 1
                 self._save(connection, state, changes=set(), _skip_unchanged_roots=True)
                 self._event(connection, state, "delivery.failed", {
@@ -493,8 +500,18 @@ class TransportMixin:
                 current.update(state=snapshot.state, kernel_revision=snapshot.revision,
                                result=snapshot.result.to_dict() if snapshot.result else None,
                                kernel_snapshot=snapshot.to_dict())
-                state = self._load(connection, row["run_id"])
-                state["tasks"][row["task_id"]]["attempts"][row["attempt"]] = current
+                from .store import StoreMixin
+                if (
+                    getattr(type(self)._load, "__func__", None) is StoreMixin._load.__func__
+                    and "_load" not in vars(self)
+                ):
+                    state = self._load_header(connection, row["run_id"])
+                    attempts_list = [None] * (row["attempt"] + 1)
+                    attempts_list[row["attempt"]] = current
+                    state["tasks"][row["task_id"]] = {"attempts": attempts_list}
+                else:
+                    state = self._load(connection, row["run_id"])
+                    state["tasks"][row["task_id"]]["attempts"][row["attempt"]] = current
                 state["revision"] += 1
                 self._save(connection, state, changes={("attempt", item_key)}, _skip_unchanged_roots=True)
                 self._event(connection, state, "execution.observed", {

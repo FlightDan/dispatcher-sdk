@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 from uuid import uuid4
@@ -21,6 +22,138 @@ from ..durability import configure_sqlite_connection
 from ..storage_connection import SQLiteWALPool
 
 _STDLIB_CONNECT = sqlite3.connect
+
+AGENT_SCHEMA_VERSION = 2
+
+_AGENT_CORE_TABLES = frozenset({
+    "agent_schema",
+    "agent_configs",
+    "agent_requests",
+    "agent_nodes",
+    "agent_node_meta",
+    "agent_plans",
+    "agent_controllers",
+    "agent_node_bindings",
+    "agent_artifacts",
+    "agent_artifact_versions",
+    "agent_groups",
+    "agent_group_members",
+    "agent_group_lineage",
+    "agent_diagnostics",
+})
+
+_AGENT_V2_INDEXES: tuple[tuple[str, str], ...] = (
+    (
+        "agent_requests_state",
+        "CREATE INDEX IF NOT EXISTS agent_requests_state ON agent_requests(state)",
+    ),
+    (
+        "agent_requests_agent_created",
+        "CREATE INDEX IF NOT EXISTS agent_requests_agent_created ON agent_requests(agent, created, invocation_id)",
+    ),
+    (
+        "agent_requests_created",
+        "CREATE INDEX IF NOT EXISTS agent_requests_created ON agent_requests(created, invocation_id)",
+    ),
+    (
+        "agent_nodes_run",
+        "CREATE INDEX IF NOT EXISTS agent_nodes_run ON agent_nodes(run_id, created, invocation_id)",
+    ),
+    (
+        "agent_nodes_state",
+        "CREATE INDEX IF NOT EXISTS agent_nodes_state ON agent_nodes(state)",
+    ),
+    (
+        "agent_nodes_agent_created",
+        "CREATE INDEX IF NOT EXISTS agent_nodes_agent_created ON agent_nodes(agent, created, invocation_id)",
+    ),
+    (
+        "agent_nodes_created",
+        "CREATE INDEX IF NOT EXISTS agent_nodes_created ON agent_nodes(created, invocation_id)",
+    ),
+    (
+        "agent_node_meta_parent",
+        "CREATE INDEX IF NOT EXISTS agent_node_meta_parent ON agent_node_meta(parent_invocation_id)",
+    ),
+    (
+        "agent_plans_closed",
+        "CREATE INDEX IF NOT EXISTS agent_plans_closed ON agent_plans(closed)",
+    ),
+    (
+        "agent_groups_run",
+        "CREATE INDEX IF NOT EXISTS agent_groups_run ON agent_groups(run_id)",
+    ),
+    (
+        "agent_diagnostics_invocation_created",
+        "CREATE INDEX IF NOT EXISTS agent_diagnostics_invocation_created ON agent_diagnostics(invocation_id, created)",
+    ),
+)
+_AGENT_V2_INDEX_NAMES = frozenset(name for name, _ in _AGENT_V2_INDEXES)
+
+
+def upgrade_agent_store(state_dir, *, from_version: int = 1) -> dict[str, int]:
+    """Explicitly upgrade an Agent control store from schema v1 to v2 (adding core indexes).
+
+    Accepts either a stopped host state directory (containing ``control.sqlite3``,
+    acquired under the exclusive host lock) or a direct ``control.sqlite3`` file path.
+    """
+    if type(from_version) is not int or from_version != 1:
+        raise ValueError("from_version must be 1")
+    target = Path(state_dir).absolute()
+    info = target.lstat()
+    lock_fd = None
+    if stat.S_ISDIR(info.st_mode):
+        if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise PermissionError("upgrade requires an existing private host state directory")
+        path = target / "control.sqlite3"
+        file_info = path.lstat()
+        if not stat.S_ISREG(file_info.st_mode) or (os.name != "nt" and file_info.st_uid != os.getuid()):
+            raise PermissionError("upgrade requires the original host-owned control store")
+        from ._host_lock import acquire_host_lock
+        lock_fd = acquire_host_lock(target)
+    elif stat.S_ISREG(info.st_mode):
+        if os.name != "nt" and info.st_uid != os.getuid():
+            raise PermissionError("upgrade requires the original host-owned control store")
+        path = target
+    else:
+        raise PermissionError("upgrade requires an existing private host state directory or control store")
+    try:
+        db = sqlite3.connect(path, timeout=5)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            existing_tables = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%'"
+                )
+            }
+            missing_tables = _AGENT_CORE_TABLES - existing_tables
+            if missing_tables:
+                raise ValueError(
+                    f"incomplete agent control schema; missing tables: {sorted(missing_tables)!r}"
+                )
+            versions = db.execute("SELECT version FROM agent_schema").fetchall()
+            if len(versions) != 1 or versions[0][0] != 1:
+                raise ValueError("upgrade_agent_store requires an Agent control store at schema version 1")
+            for _, ddl in _AGENT_V2_INDEXES:
+                db.execute(ddl)
+            db.execute("UPDATE agent_schema SET version=?", (AGENT_SCHEMA_VERSION,))
+            db.commit()
+            return {
+                "from_version": 1,
+                "version": AGENT_SCHEMA_VERSION,
+                "indexes_created": len(_AGENT_V2_INDEXES),
+            }
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
+        finally:
+            db.close()
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 _CALLER_STORE_DEADLINES = ContextVar("agent_store_caller_deadlines", default=())
 
@@ -171,10 +304,14 @@ class AgentStore:
                 raise ValueError("fresh Agent initialization requires an empty control store")
             db.execute("CREATE TABLE IF NOT EXISTS agent_schema(version INTEGER NOT NULL)")
             versions = db.execute("SELECT version FROM agent_schema").fetchall()
-            if not versions:
-                db.execute("INSERT INTO agent_schema VALUES(1)")
-            elif len(versions) != 1 or versions[0][0] != 1:
-                raise ValueError("unsupported agent control schema; explicit upgrade required")
+            is_fresh = not versions
+            if is_fresh:
+                db.execute("INSERT INTO agent_schema VALUES(?)", (AGENT_SCHEMA_VERSION,))
+            elif len(versions) != 1 or versions[0][0] != AGENT_SCHEMA_VERSION:
+                raise ValueError(
+                    "unsupported agent control schema; explicit upgrade required "
+                    "(call upgrade_agent_store)"
+                )
             db.execute("""CREATE TABLE IF NOT EXISTS agent_configs(
                     version TEXT PRIMARY KEY, document TEXT NOT NULL UNIQUE, created REAL NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS agent_requests(
@@ -230,6 +367,22 @@ class AgentStore:
                     review_invocation_id TEXT NOT NULL, logical_reviewer_id TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS agent_diagnostics(
                     invocation_id TEXT NOT NULL, detail TEXT NOT NULL, created REAL NOT NULL)""")
+            if is_fresh:
+                for _, ddl in _AGENT_V2_INDEXES:
+                    db.execute(ddl)
+            else:
+                existing_indexes = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'agent_%'"
+                    )
+                }
+                missing_indexes = _AGENT_V2_INDEX_NAMES - existing_indexes
+                if missing_indexes:
+                    raise ValueError(
+                        "incomplete agent control schema v2 indexes; explicit upgrade required "
+                        f"(missing: {sorted(missing_indexes)!r})"
+                    )
             from .permissions import initialize_permissions
             initialize_permissions(db)
             # A fresh host may create its additional control schema in the
@@ -326,18 +479,47 @@ class AgentStore:
         if (
             batch_read_local is None
             or pool is None
+            or getattr(pool, "_closed", False)
             or sqlite3.connect is not _STDLIB_CONNECT
-            or _CALLER_STORE_DEADLINES.get()
             or getattr(batch_read_local, "state", None) is not None
         ):
             yield
             return
-        with pool.reader(busy_timeout_ms=5000) as db:
+        deadlines = [d for s, d in _CALLER_STORE_DEADLINES.get() if s is self]
+        deadline = min(deadlines) if deadlines else None
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _CallerStoreDeadlineExpired("Agent store caller deadline elapsed")
+        busy_ms = 0 if deadline is not None else 5000
+        with pool.reader(busy_timeout_ms=busy_ms) as db:
             if db.in_transaction:
                 yield
                 return
             state = [db, getattr(self, "_write_seq", 0), False]
-            db.execute("BEGIN")
+            if deadline is None:
+                db.execute("BEGIN")
+            else:
+                delay = .001
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise _CallerStoreDeadlineExpired("Agent store caller deadline elapsed")
+                    try:
+                        db.execute("BEGIN")
+                        db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                        if time.monotonic() >= deadline:
+                            if db.in_transaction:
+                                db.rollback()
+                            raise _CallerStoreDeadlineExpired("Agent store caller deadline elapsed")
+                        break
+                    except sqlite3.OperationalError as error:
+                        if db.in_transaction:
+                            db.rollback()
+                        if not is_sqlite_contention(error):
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise _CallerStoreDeadlineExpired("Agent store lock admission timed out") from error
+                        time.sleep(min(delay, remaining))
+                        delay = min(.005, delay * 2)
             batch_read_local.state = state
             batch_read_local.cache = None
             try:
@@ -438,7 +620,7 @@ class AgentStore:
         patched_connect = sqlite3.connect is not _STDLIB_CONNECT
         pool = getattr(self, "_pool", None)
         if _read_only:
-            if patched_connect or pool is None:
+            if patched_connect or pool is None or getattr(pool, "_closed", False):
                 db = sqlite3.connect(
                     str(self.path),
                     timeout=max(0.0, busy_ms / 1000.0),
@@ -448,6 +630,7 @@ class AgentStore:
                 try:
                     db.row_factory = sqlite3.Row
                     db.execute("PRAGMA query_only = ON")
+                    db.execute("PRAGMA trusted_schema = OFF")
                     db.execute(f"PRAGMA busy_timeout = {busy_ms}")
                     begin(db)
                     yield db
@@ -465,7 +648,9 @@ class AgentStore:
                     if seq != cur_seq:
                         if batch_db.in_transaction:
                             batch_db.rollback()
-                        batch_db.execute("BEGIN")
+                        if _caller_deadline is not None:
+                            batch_db.execute("PRAGMA busy_timeout = 0")
+                        begin(batch_db)
                         batch_read_state[1] = cur_seq
                     try:
                         yield batch_db
@@ -880,6 +1065,35 @@ class AgentStore:
                    AND state IN ('succeeded','failed','cancelled')
                    ORDER BY created,invocation_id""", (agent,))]
 
+    def state_trigger_candidates(self, source_agent, state, *, target_role, target_epoch):
+        """SQL-filtered terminal root candidates excluding already-recorded occurrences/exclusions."""
+        with self.transaction(_read_only=True) as db:
+            rows = db.execute(
+                """SELECT r.agent, r.run_id, r.invocation_id
+                   FROM agent_requests r
+                   WHERE r.agent=? AND r.state=?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM agent_trigger_occurrences o
+                         WHERE o.role=? AND o.epoch=?
+                           AND json_valid(o.source_id)
+                           AND json_extract(o.source_id, '$.invocation_id') = r.invocation_id
+                           AND json_extract(o.source_id, '$.state') = r.state
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM agent_trigger_exclusions e
+                         WHERE e.role=? AND e.epoch=?
+                           AND json_valid(e.source_id)
+                           AND json_extract(e.source_id, '$.invocation_id') = r.invocation_id
+                           AND json_extract(e.source_id, '$.state') = r.state
+                     )
+                   ORDER BY r.created, r.invocation_id""",
+                (source_agent, state, target_role, target_epoch, target_role, target_epoch),
+            ).fetchall()
+            return [
+                {"agent": row["agent"], "run_id": row["run_id"], "invocation_id": row["invocation_id"]}
+                for row in rows
+            ]
+
     def get(self, invocation_id):
         with self.transaction(_read_only=True) as db:
             table = self._table(db, invocation_id)
@@ -1041,6 +1255,17 @@ class AgentStore:
             for table in ("agent_requests", "agent_nodes"):
                 rows.extend(self._request(row, db) for row in db.execute(f"SELECT * FROM {table} WHERE run_id=?", (run_id,)))
             return sorted(rows, key=lambda row: (row["created"], row["invocation_id"]))
+
+    def _run_wait_rows(self, run_id):
+        with self.transaction(_read_only=True) as db:
+            rows = db.execute(
+                "SELECT invocation_id, state, deadline, created FROM agent_requests WHERE run_id=? "
+                "UNION ALL "
+                "SELECT invocation_id, state, deadline, created FROM agent_nodes WHERE run_id=? "
+                "ORDER BY created, invocation_id",
+                (run_id, run_id),
+            ).fetchall()
+            return [{"invocation_id": r[0], "state": r[1], "deadline": r[2]} for r in rows]
 
     def _run_row_states(self, run_id, root_invocation_id):
         with self.transaction(_read_only=True) as db:

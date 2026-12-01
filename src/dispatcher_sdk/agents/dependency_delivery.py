@@ -93,9 +93,12 @@ def initialize_dependency_store(db):
 
 
 def _legacy_structure(db):
-    """Compare the entire schema-1 Agent core to a fresh schema-1 baseline."""
-    if [tuple(row) for row in db.execute('SELECT version FROM agent_schema')] != [(1,)]:
-        raise DependencyDeliveryError('expected complete Agent schema 1')
+    """Compare the Agent core schema (v1 or v2) to a fresh baseline."""
+    versions = [tuple(row) for row in db.execute('SELECT version FROM agent_schema')]
+    if versions not in ([(1,)], [(2,)]):
+        raise DependencyDeliveryError('expected complete Agent schema 1 or 2')
+    from .store import _AGENT_V2_INDEX_NAMES
+    is_v1 = versions == [(1,)]
     # AgentStore defines the authoritative core and creates it without SDK data.
     with tempfile.TemporaryDirectory() as temp:
         baseline = AgentStore(Path(temp) / 'control.sqlite3')
@@ -115,15 +118,17 @@ def _legacy_structure(db):
                     raise DependencyDeliveryError('unknown legacy Agent table trigger')
                 if [tuple(row) for row in db.execute(f'PRAGMA table_info({quoted})')] != list(reference.execute(f'PRAGMA table_info({quoted})')):
                     raise DependencyDeliveryError('incomplete legacy Agent schema')
-                def indexes(conn):
+                def indexes(conn, *, drop_v2=False):
                     result = []
                     for row in conn.execute(f'PRAGMA index_list({quoted})'):
+                        if drop_v2 and row[1] in _AGENT_V2_INDEX_NAMES:
+                            continue
                         name = '"' + row[1].replace('"', '""') + '"'
                         columns = tuple(tuple(item[1:]) for item in conn.execute(f'PRAGMA index_info({name})'))
                         sql = conn.execute('SELECT sql FROM sqlite_master WHERE name=?', (row[1],)).fetchone()
                         result.append((row[2], row[3], row[4], columns, sql[0] if sql else None))
                     return sorted(result, key=repr)
-                if indexes(db) != indexes(reference):
+                if indexes(db) != indexes(reference, drop_v2=is_v1):
                     raise DependencyDeliveryError('incomplete legacy Agent indexes')
         finally:
             try:

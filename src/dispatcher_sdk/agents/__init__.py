@@ -14,13 +14,15 @@ from .knowledge import KnowledgeStore, KnowledgeConflictError, KnowledgePermissi
 from .supervision import SUPPORTED_ACTIONS, SUPPORTED_METRICS
 from .validation import ValidationResult, ValidationContext, ValidatorRegistry, ValidatorExecutionError
 from .services import ServiceError, upgrade_service_store
+from .store import upgrade_agent_store
 from .capabilities import RuntimeCapabilities, IsolationRequirement, IsolationGrant, CapabilityError, negotiate_isolation
 
 __all__ = ["AgentSpec", "ApplicationSpec", "AgentConfigurationError", "AgentRef", "ArtifactRef",
            "PermissionRevokedError", "AgentApp", "AgentHandle", "Invocation", "AgentRun", "MountedAgents",
            "SUPPORTED_METRICS", "SUPPORTED_ACTIONS",
            "RuntimeAdapter", "RuntimeRequest", "RuntimeResult",
-           "KnowledgeStore", "KnowledgeConflictError", "KnowledgePermissionError", "ServiceError", "upgrade_service_store",
+           "KnowledgeStore", "KnowledgeConflictError", "KnowledgePermissionError",
+           "ServiceError", "upgrade_service_store", "upgrade_agent_store",
            "AgentServer", "AgentClient", "HostError",
            "ValidationResult", "ValidationContext", "ValidatorRegistry", "ValidatorExecutionError",
            "RuntimeCapabilities", "IsolationRequirement", "IsolationGrant", "CapabilityError", "negotiate_isolation"]

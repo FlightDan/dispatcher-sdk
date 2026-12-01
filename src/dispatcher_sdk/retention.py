@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from .content import (CONTENT_PREFIX, ContentIntegrityError, decode_value,
                       MAX_DEPTH, MAX_LOGICAL_BYTES, _Decoder, _object_digest)
@@ -389,6 +389,10 @@ def _node_depth(node: Any, child_refs: list[tuple[str, int]]) -> int:
         if not node[1]:
             return 1
         h = 1 + max(_node_depth(pair[1], child_refs) for pair in node[1])
+    elif tag in {"list_chunks", "dict_chunks"}:
+        if len(node) != 2 or not isinstance(node[1], list) or not node[1]:
+            raise ContentIntegrityError("invalid chunked content AST")
+        h = max(_node_depth(c, child_refs) for c in node[1])
     else:
         raise ContentIntegrityError(f"unsupported content node tag {tag!r}")
     if h > MAX_DEPTH:
@@ -424,7 +428,7 @@ def _extract_event_ast_app_refs(
                         if ref_string_digests is not None:
                             ref_string_digests.add(v[1])
                 stack.append(v)
-        elif tag == "list":
+        elif tag in ("list", "list_chunks", "dict_chunks"):
             stack.extend(cur[1])
 
 
@@ -484,6 +488,207 @@ def _check_text_columns(connection: sqlite3.Connection) -> bool:
     return True
 
 
+def _scan_content_reachability(
+    connection: sqlite3.Connection,
+    scanner: _Scanner,
+    candidate_history_keys: set[tuple[str, str, str, int]],
+    candidate_event_sequences: set[int],
+) -> tuple[dict[str, tuple[int, int]], set[str]]:
+    """Validate sdk_content_objects DAG and compute reachable digests excluding candidate deletions."""
+    meta: dict[str, tuple[int, int]] = {}
+    edges: dict[str, tuple[tuple[str, int], ...]] = {}
+    local_heights: dict[str, int] = {}
+    app_state_ref_digests: set[str] = set()
+    app_ref_object_digests: set[str] = set()
+    prefix_string_digests: set[str] = set()
+    validator = _Decoder(connection, MAX_LOGICAL_BYTES, MAX_DEPTH)
+
+    for row in connection.execute(
+        "SELECT digest,encoded,logical_bytes FROM sdk_content_objects ORDER BY digest"
+    ):
+        digest_val, encoded, logical_bytes = row[0], row[1], row[2]
+        if type(digest_val) is not str or type(encoded) is not str or type(logical_bytes) is not int:
+            raise ContentIntegrityError("content object has invalid stored types")
+        encoded_bytes = len(encoded.encode("utf-8"))
+        if scanner.limit is not None and scanner.used >= scanner.limit:
+            raise _BudgetExceeded("sdk_content_objects")
+        row_cost = len(digest_val.encode("utf-8")) + encoded_bytes + 8
+        if scanner.byte_limit is not None and row_cost > scanner.byte_limit - scanner.bytes_used:
+            raise _BudgetExceeded(f"sdk_content_objects ({scanner.byte_limit} stored-payload byte budget)")
+        scanner.used += 1
+        scanner.bytes_used += row_cost
+        node = validator.parse(encoded, f"content object {digest_val}")
+        if _object_digest(encoded) != digest_val:
+            raise ContentIntegrityError("content object digest mismatch")
+        measured = validator.measure(node)
+        if measured != logical_bytes or not 0 <= logical_bytes <= MAX_LOGICAL_BYTES:
+            raise ContentIntegrityError("content object logical length mismatch")
+        child_refs: list[tuple[str, int]] = []
+        h = _node_depth(node, child_refs)
+        meta[digest_val] = (encoded_bytes, logical_bytes)
+        edges[digest_val] = tuple(child_refs)
+        local_heights[digest_val] = h
+        if isinstance(node, list) and node:
+            if (
+                node[0] == "string"
+                and len(node) == 2
+                and isinstance(node[1], str)
+                and node[1].startswith(CONTENT_PREFIX)
+            ):
+                prefix_string_digests.add(digest_val)
+            elif "_sdk_application_state_ref" in encoded:
+                app_ref_object_digests.add(digest_val)
+
+    # Validate full DAG invariants cleanly without caching encoded strings in memory
+    heights: dict[str, tuple[int, int]] = {}
+    for root_digest in meta:
+        if root_digest in heights:
+            continue
+        stack: list[tuple[str, int]] = [(root_digest, 0)]
+        active: set[str] = set()
+        while stack:
+            cid, stage = stack.pop()
+            if stage == 0:
+                if cid in heights:
+                    continue
+                if cid in active or len(active) >= MAX_DEPTH:
+                    raise ContentIntegrityError("content object cycle or excessive reference depth")
+                active.add(cid)
+                stack.append((cid, 1))
+                for child_id, expected_len in edges[cid]:
+                    if child_id not in meta or meta[child_id][1] != expected_len:
+                        raise ContentIntegrityError("content reference is missing or has an invalid length")
+                    if child_id in active:
+                        raise ContentIntegrityError("content object cycle or excessive reference depth")
+                    if child_id not in heights:
+                        stack.append((child_id, 0))
+            else:
+                active.discard(cid)
+                child_hs = [heights[child_id] for child_id, _ in edges[cid]]
+                max_logical_h = max(local_heights[cid], max((item[0] for item in child_hs), default=0))
+                ref_h = 1 + max((item[1] for item in child_hs), default=0)
+                if max_logical_h > MAX_DEPTH or ref_h > MAX_DEPTH:
+                    raise ContentIntegrityError("content exceeds maximum logical or reference depth")
+                heights[cid] = (max_logical_h, ref_h)
+
+    root_refs: list[tuple[str, int]] = []
+    event_root_refs: list[tuple[str, int]] = []
+    for row in connection.execute(
+        "SELECT value FROM sdk_run_items WHERE instr(value, ?) > 0", (CONTENT_PREFIX,)
+    ):
+        root_refs.extend(_extract_root_refs(connection, str(row[0]), validator))
+    for row in connection.execute(
+        "SELECT run_id,section,item_key,revision,value FROM sdk_run_history WHERE instr(value, ?) > 0",
+        (CONTENT_PREFIX,),
+    ):
+        if (str(row[0]), str(row[1]), str(row[2]), int(row[3])) in candidate_history_keys:
+            continue
+        root_refs.extend(_extract_root_refs(connection, str(row[4]), validator))
+    for row in connection.execute(
+        "SELECT sequence,payload FROM sdk_events WHERE instr(payload, ?) > 0 OR instr(payload, '_sdk_application_state_ref') > 0",
+        (CONTENT_PREFIX,),
+    ):
+        if int(row[0]) in candidate_event_sequences:
+            continue
+        evt_refs = _extract_root_refs(
+            connection,
+            str(row[1]),
+            validator,
+            is_event_payload=True,
+            ref_string_digests=app_state_ref_digests,
+        )
+        root_refs.extend(evt_refs)
+        event_root_refs.extend(evt_refs)
+    for row in connection.execute(
+        "SELECT decision,manifest,application_state FROM sdk_recoveries"
+    ):
+        for field_val in (row[0], row[1], row[2]):
+            if field_val is not None and CONTENT_PREFIX in str(field_val):
+                root_refs.extend(_extract_root_refs(connection, str(field_val), validator))
+
+    reachable: set[str] = set()
+    dfs: list[str] = []
+    for ref_digest, expected_len in root_refs:
+        if ref_digest not in meta or meta[ref_digest][1] != expected_len:
+            raise ContentIntegrityError("content reference is missing or has an invalid length")
+        if ref_digest not in reachable:
+            reachable.add(ref_digest)
+            dfs.append(ref_digest)
+
+    event_reachable: set[str] = set()
+    event_dfs: list[str] = []
+    resolved_app_state_refs: set[str] = set()
+    for ref_digest, _ in event_root_refs:
+        if ref_digest not in event_reachable:
+            event_reachable.add(ref_digest)
+            event_dfs.append(ref_digest)
+
+    while event_dfs:
+        cur = event_dfs.pop()
+        if cur in app_ref_object_digests:
+            enc_row = connection.execute(
+                "SELECT encoded FROM sdk_content_objects WHERE digest=?", (cur,)
+            ).fetchone()
+            if enc_row is not None:
+                obj_node = validator.parse(str(enc_row[0]), f"content object {cur}")
+                extra_refs: list[tuple[str, int]] = []
+                new_ref_digests: set[str] = set()
+                _extract_event_ast_app_refs(obj_node, validator, extra_refs, new_ref_digests)
+                for target_digest in new_ref_digests:
+                    app_state_ref_digests.add(target_digest)
+                    if (
+                        target_digest in event_reachable
+                        and target_digest in prefix_string_digests
+                        and target_digest not in resolved_app_state_refs
+                    ):
+                        event_dfs.append(target_digest)
+                for sub_id, sub_len in extra_refs:
+                    if sub_id not in meta or meta[sub_id][1] != sub_len:
+                        raise ContentIntegrityError("content reference is missing or has an invalid length")
+                    if sub_id not in reachable:
+                        reachable.add(sub_id)
+                        dfs.append(sub_id)
+        if (
+            cur in app_state_ref_digests
+            and cur in prefix_string_digests
+            and cur not in resolved_app_state_refs
+        ):
+            resolved_app_state_refs.add(cur)
+            enc_row = connection.execute(
+                "SELECT encoded FROM sdk_content_objects WHERE digest=?", (cur,)
+            ).fetchone()
+            if enc_row is not None:
+                str_node = validator.parse(str(enc_row[0]), f"content object {cur}")
+                if (
+                    isinstance(str_node, list)
+                    and len(str_node) == 2
+                    and str_node[0] == "string"
+                    and isinstance(str_node[1], str)
+                ):
+                    for sub_id, sub_len in _extract_root_refs(connection, str_node[1], validator):
+                        if sub_id not in meta or meta[sub_id][1] != sub_len:
+                            raise ContentIntegrityError("content reference is missing or has an invalid length")
+                        if sub_id not in reachable:
+                            reachable.add(sub_id)
+                            dfs.append(sub_id)
+        for child_id, _ in edges[cur]:
+            if child_id not in reachable:
+                reachable.add(child_id)
+                dfs.append(child_id)
+            if child_id not in event_reachable:
+                event_reachable.add(child_id)
+                event_dfs.append(child_id)
+
+    while dfs:
+        cur = dfs.pop()
+        for child_id, _ in edges[cur]:
+            if child_id not in reachable:
+                reachable.add(child_id)
+                dfs.append(child_id)
+
+    return meta, reachable
+
+
 def _build_plan(
     connection: sqlite3.Connection,
     path: Path,
@@ -491,6 +696,8 @@ def _build_plan(
     policy: RetentionPolicy,
     scan_limit: int | None,
     byte_limit: int | None = None,
+    *,
+    _skip_content_objects: bool = False,
 ) -> dict[str, Any]:
     _validate_schema(connection)
     token = _token(connection)
@@ -746,205 +953,25 @@ def _build_plan(
 
     del items_count
     meta: dict[str, tuple[int, int]] = {}
-    edges: dict[str, tuple[tuple[str, int], ...]] = {}
-    local_heights: dict[str, int] = {}
-    app_state_ref_digests: set[str] = set()
-    app_ref_object_digests: set[str] = set()
-    prefix_string_digests: set[str] = set()
-    validator = _Decoder(connection, MAX_LOGICAL_BYTES, MAX_DEPTH)
-    try:
-        for row in connection.execute(
-            "SELECT digest,encoded,logical_bytes FROM sdk_content_objects ORDER BY digest"
-        ):
-            digest_val, encoded, logical_bytes = row[0], row[1], row[2]
-            if type(digest_val) is not str or type(encoded) is not str or type(logical_bytes) is not int:
-                raise ContentIntegrityError("content object has invalid stored types")
-            encoded_bytes = len(encoded.encode("utf-8"))
-            if scanner.limit is not None and scanner.used >= scanner.limit:
-                raise _BudgetExceeded("sdk_content_objects")
-            row_cost = len(digest_val.encode("utf-8")) + encoded_bytes + 8
-            if scanner.byte_limit is not None and row_cost > scanner.byte_limit - scanner.bytes_used:
-                raise _BudgetExceeded(f"sdk_content_objects ({scanner.byte_limit} stored-payload byte budget)")
-            scanner.used += 1
-            scanner.bytes_used += row_cost
-            node = validator.parse(encoded, f"content object {digest_val}")
-            if _object_digest(encoded) != digest_val:
-                raise ContentIntegrityError("content object digest mismatch")
-            measured = validator.measure(node)
-            if measured != logical_bytes or not 0 <= logical_bytes <= MAX_LOGICAL_BYTES:
-                raise ContentIntegrityError("content object logical length mismatch")
-            child_refs: list[tuple[str, int]] = []
-            h = _node_depth(node, child_refs)
-            meta[digest_val] = (encoded_bytes, logical_bytes)
-            edges[digest_val] = tuple(child_refs)
-            local_heights[digest_val] = h
-            if isinstance(node, list) and node:
-                if (
-                    node[0] == "string"
-                    and len(node) == 2
-                    and isinstance(node[1], str)
-                    and node[1].startswith(CONTENT_PREFIX)
-                ):
-                    prefix_string_digests.add(digest_val)
-                elif "_sdk_application_state_ref" in encoded:
-                    app_ref_object_digests.add(digest_val)
-
-        # Validate full DAG invariants cleanly without caching encoded strings in memory
-        heights: dict[str, tuple[int, int]] = {}
-        for root_digest in meta:
-            if root_digest in heights:
-                continue
-            stack: list[tuple[str, int]] = [(root_digest, 0)]
-            active: set[str] = set()
-            while stack:
-                cid, stage = stack.pop()
-                if stage == 0:
-                    if cid in heights:
-                        continue
-                    if cid in active or len(active) >= MAX_DEPTH:
-                        raise ContentIntegrityError("content object cycle or excessive reference depth")
-                    active.add(cid)
-                    stack.append((cid, 1))
-                    for child_id, expected_len in edges[cid]:
-                        if child_id not in meta or meta[child_id][1] != expected_len:
-                            raise ContentIntegrityError("content reference is missing or has an invalid length")
-                        if child_id in active:
-                            raise ContentIntegrityError("content object cycle or excessive reference depth")
-                        if child_id not in heights:
-                            stack.append((child_id, 0))
-                else:
-                    active.discard(cid)
-                    child_hs = [heights[child_id] for child_id, _ in edges[cid]]
-                    max_logical_h = max(local_heights[cid], max((item[0] for item in child_hs), default=0))
-                    ref_h = 1 + max((item[1] for item in child_hs), default=0)
-                    if max_logical_h > MAX_DEPTH or ref_h > MAX_DEPTH:
-                        raise ContentIntegrityError("content exceeds maximum logical or reference depth")
-                    heights[cid] = (max_logical_h, ref_h)
-
-        root_refs: list[tuple[str, int]] = []
-        event_root_refs: list[tuple[str, int]] = []
-        for row in connection.execute(
-            "SELECT value FROM sdk_run_items WHERE instr(value, ?) > 0", (CONTENT_PREFIX,)
-        ):
-            root_refs.extend(_extract_root_refs(connection, str(row[0]), validator))
-        for row in connection.execute(
-            "SELECT run_id,section,item_key,revision,value FROM sdk_run_history WHERE instr(value, ?) > 0",
-            (CONTENT_PREFIX,),
-        ):
-            if (str(row[0]), str(row[1]), str(row[2]), int(row[3])) in candidate_history_keys:
-                continue
-            root_refs.extend(_extract_root_refs(connection, str(row[4]), validator))
-        for row in connection.execute(
-            "SELECT sequence,payload FROM sdk_events WHERE instr(payload, ?) > 0 OR instr(payload, '_sdk_application_state_ref') > 0",
-            (CONTENT_PREFIX,),
-        ):
-            if int(row[0]) in candidate_event_sequences:
-                continue
-            evt_refs = _extract_root_refs(
+    reachable: set[str] = set()
+    if not _skip_content_objects:
+        try:
+            meta, reachable = _scan_content_reachability(
                 connection,
-                str(row[1]),
-                validator,
-                is_event_payload=True,
-                ref_string_digests=app_state_ref_digests,
+                scanner,
+                candidate_history_keys,
+                candidate_event_sequences,
             )
-            root_refs.extend(evt_refs)
-            event_root_refs.extend(evt_refs)
-        for row in connection.execute(
-            "SELECT decision,manifest,application_state FROM sdk_recoveries"
-        ):
-            for field_val in (row[0], row[1], row[2]):
-                if field_val is not None and CONTENT_PREFIX in str(field_val):
-                    root_refs.extend(_extract_root_refs(connection, str(field_val), validator))
-
-        reachable: set[str] = set()
-        dfs: list[str] = []
-        for ref_digest, expected_len in root_refs:
-            if ref_digest not in meta or meta[ref_digest][1] != expected_len:
-                raise ContentIntegrityError("content reference is missing or has an invalid length")
-            if ref_digest not in reachable:
-                reachable.add(ref_digest)
-                dfs.append(ref_digest)
-
-        event_reachable: set[str] = set()
-        event_dfs: list[str] = []
-        resolved_app_state_refs: set[str] = set()
-        for ref_digest, _ in event_root_refs:
-            if ref_digest not in event_reachable:
-                event_reachable.add(ref_digest)
-                event_dfs.append(ref_digest)
-
-        while event_dfs:
-            cur = event_dfs.pop()
-            if cur in app_ref_object_digests:
-                enc_row = connection.execute(
-                    "SELECT encoded FROM sdk_content_objects WHERE digest=?", (cur,)
-                ).fetchone()
-                if enc_row is not None:
-                    obj_node = validator.parse(str(enc_row[0]), f"content object {cur}")
-                    extra_refs: list[tuple[str, int]] = []
-                    new_ref_digests: set[str] = set()
-                    _extract_event_ast_app_refs(obj_node, validator, extra_refs, new_ref_digests)
-                    for target_digest in new_ref_digests:
-                        app_state_ref_digests.add(target_digest)
-                        if (
-                            target_digest in event_reachable
-                            and target_digest in prefix_string_digests
-                            and target_digest not in resolved_app_state_refs
-                        ):
-                            event_dfs.append(target_digest)
-                    for sub_id, sub_len in extra_refs:
-                        if sub_id not in meta or meta[sub_id][1] != sub_len:
-                            raise ContentIntegrityError("content reference is missing or has an invalid length")
-                        if sub_id not in reachable:
-                            reachable.add(sub_id)
-                            dfs.append(sub_id)
-            if (
-                cur in app_state_ref_digests
-                and cur in prefix_string_digests
-                and cur not in resolved_app_state_refs
-            ):
-                resolved_app_state_refs.add(cur)
-                enc_row = connection.execute(
-                    "SELECT encoded FROM sdk_content_objects WHERE digest=?", (cur,)
-                ).fetchone()
-                if enc_row is not None:
-                    str_node = validator.parse(str(enc_row[0]), f"content object {cur}")
-                    if (
-                        isinstance(str_node, list)
-                        and len(str_node) == 2
-                        and str_node[0] == "string"
-                        and isinstance(str_node[1], str)
-                    ):
-                        for sub_id, sub_len in _extract_root_refs(connection, str_node[1], validator):
-                            if sub_id not in meta or meta[sub_id][1] != sub_len:
-                                raise ContentIntegrityError("content reference is missing or has an invalid length")
-                            if sub_id not in reachable:
-                                reachable.add(sub_id)
-                                dfs.append(sub_id)
-            for child_id, _ in edges[cur]:
-                if child_id not in reachable:
-                    reachable.add(child_id)
-                    dfs.append(child_id)
-                if child_id not in event_reachable:
-                    event_reachable.add(child_id)
-                    event_dfs.append(child_id)
-
-        while dfs:
-            cur = dfs.pop()
-            for child_id, _ in edges[cur]:
-                if child_id not in reachable:
-                    reachable.add(child_id)
-                    dfs.append(child_id)
-    except _BudgetExceeded as error:
-        return _blocked_plan(
-            path, run_id, policy, scan_limit, token, scanner.used,
-            f"scan limit reached while reading {error.table}; no deletion set is authorized",
-        )
-    except (ContentIntegrityError, TypeError, ValueError, RecursionError) as error:
-        return _blocked_plan(
-            path, run_id, policy, scan_limit, token, scanner.used,
-            f"content validation failed: {error}",
-        )
+        except _BudgetExceeded as error:
+            return _blocked_plan(
+                path, run_id, policy, scan_limit, token, scanner.used,
+                f"scan limit reached while reading {error.table}; no deletion set is authorized",
+            )
+        except (ContentIntegrityError, TypeError, ValueError, RecursionError) as error:
+            return _blocked_plan(
+                path, run_id, policy, scan_limit, token, scanner.used,
+                f"content validation failed: {error}",
+            )
 
     gc_enabled = (
         policy.history_revisions is not None
@@ -1294,6 +1321,93 @@ def apply_retention_in_process(
     return _execute_retention_deletions(
         connection, candidates, now=time.time() if now is None else float(now)
     )
+
+
+def apply_retention_batch_in_process(
+    connection: sqlite3.Connection,
+    path: Path,
+    run_ids: Sequence[str],
+    policy: RetentionPolicy,
+    *,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Apply sliding-window retention to a batch of runs with at most one global content scan."""
+    totals = {"history": 0, "revisions": 0, "events": 0, "commands": 0, "content_objects": 0}
+    if not run_ids:
+        return totals
+    applicable_plans: list[dict[str, Any]] = []
+    candidate_history_keys: set[tuple[str, str, str, int]] = set()
+    candidate_event_sequences: set[int] = set()
+    for run_id in run_ids:
+        if connection.execute(
+            "SELECT 1 FROM sdk_disposed_runs WHERE run_id=?", (run_id,)
+        ).fetchone() is not None:
+            continue
+        plan = _build_plan(
+            connection,
+            path,
+            run_id,
+            policy,
+            None,
+            byte_limit=None,
+            _skip_content_objects=True,
+        )
+        if not plan.get("applicable"):
+            continue
+        applicable_plans.append(plan)
+        cands = plan["candidates"]
+        for rec in cands.get("history", ()):
+            candidate_history_keys.add(
+                (str(rec["run_id"]), str(rec["section"]), str(rec["item_key"]), int(rec["revision"]))
+            )
+        for rec in cands.get("events", ()):
+            candidate_event_sequences.add(int(rec["sequence"]))
+    if not applicable_plans:
+        return totals
+
+    gc_enabled = (
+        policy.history_revisions is not None
+        or policy.decision_events is not None
+        or policy.observation_events is not None
+        or policy.command_receipts is not None
+    )
+    object_candidates: list[dict[str, Any]] = []
+    if (
+        gc_enabled
+        and connection.execute("SELECT 1 FROM sdk_content_objects LIMIT 1").fetchone() is not None
+    ):
+        scanner = _Scanner(connection, None, byte_limit=None)
+        try:
+            meta, reachable = _scan_content_reachability(
+                connection,
+                scanner,
+                candidate_history_keys,
+                candidate_event_sequences,
+            )
+        except (ContentIntegrityError, TypeError, ValueError, RecursionError):
+            return totals
+        for digest_val in sorted(set(meta) - reachable):
+            stored_bytes, logical_bytes = meta[digest_val]
+            object_candidates.append({
+                "digest": digest_val,
+                "stored_bytes": stored_bytes,
+                "logical_bytes": logical_bytes,
+            })
+
+    now_val = time.time() if now is None else float(now)
+    for plan in applicable_plans:
+        cands = plan["candidates"]
+        if not any(cands.get(k) for k in ("history", "revisions", "events", "commands")):
+            continue
+        deleted = _execute_retention_deletions(connection, cands, now=now_val)
+        for key in totals:
+            totals[key] += deleted[key]
+    if object_candidates:
+        deleted = _execute_retention_deletions(
+            connection, {"content_objects": object_candidates}, now=now_val
+        )
+        totals["content_objects"] += deleted["content_objects"]
+    return totals
 
 
 def prune_internal_transport_ledgers(

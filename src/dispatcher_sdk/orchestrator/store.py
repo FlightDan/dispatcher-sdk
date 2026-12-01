@@ -14,7 +14,14 @@ from ..durability import configure_sqlite_connection
 from .._sqlite_admission import begin_immediate
 from .._sqlite_errors import is_sqlite_contention
 from ..storage_connection import connect as storage_connect
-from ..content import CONTENT_SCHEMA, decode_value, encode_value
+from ..content import (
+    CONTENT_PREFIX,
+    CONTENT_SCHEMA,
+    _decode_plain_json,
+    _verify_stored_content_refs,
+    decode_value,
+    encode_value,
+)
 from .contracts import (
     CommandConflict,
     CommandReceiptExpired,
@@ -645,6 +652,208 @@ class StoreMixin:
         rows = connection.execute(
             "SELECT section,item_key,value FROM sdk_run_items WHERE run_id=?", (run_id,)).fetchall()
         return cls._inflate(connection, run_id, revision, rows)
+
+    @classmethod
+    def _load_header(cls, connection, run_id):
+        revision = cls._require_run(connection, run_id)
+        rows = connection.execute(
+            "SELECT item_key,value FROM sdk_run_items WHERE run_id=? AND section='root' "
+            "AND item_key NOT IN ('application_state','input','definition')",
+            (run_id,),
+        ).fetchall()
+        state = {"run_id": run_id, "revision": revision, "generation": 0,
+                 "tasks": {}, "waits": {}, "signals": {}}
+        for row in rows:
+            state[row[0]] = decode_value(connection, row[1])
+        return state
+
+    @classmethod
+    def _load_for_apply(
+        cls,
+        connection,
+        run_id,
+        revision,
+        *,
+        operations,
+        replace_application_state: bool,
+    ):
+        """Load only items needed for reducer validation inside BEGIN IMMEDIATE.
+
+        Unchanged ``input``, ``definition``, ``application_state``, untouched
+        waits/signals/tasks, and historical attempts are deferred and materialized
+        after commit to minimize write-lock duration and redundant decoding.
+        """
+        rows = connection.execute(
+            "SELECT section,item_key,value FROM sdk_run_items WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+        op_kinds = {op["kind"] for op in operations}
+        load_waits = bool(op_kinds & {"wait", "release_wait", "finish"})
+        load_signals = "signal" in op_kinds
+        load_tasks = bool(
+            op_kinds
+            & {
+                "add_task",
+                "set_dependencies",
+                "dispatch",
+                "new_attempt",
+                "cancel",
+                "finish",
+                "watch_task",
+            }
+        )
+        state = {
+            "run_id": run_id,
+            "revision": revision,
+            "generation": 0,
+            "tasks": {},
+            "waits": {},
+            "signals": {},
+        }
+        deferred = {
+            "root": {},
+            "waits": {},
+            "signals": {},
+            "task": {},
+            "attempt": [],
+        }
+        raw_tasks: dict[str, str] = {}
+        raw_attempts_by_task: dict[str, list[tuple[int, str]]] = {}
+
+        for row in rows:
+            section, key, raw = row[0], row[1], row[2]
+            if (
+                section == "root"
+                and key == "application_state"
+                and isinstance(raw, str)
+                and raw.startswith("sdk-projection-stream-v1:")
+            ):
+                raise OrchestrationError(
+                    "streamed application state requires iter_installed_application_projection"
+                )
+            if section == "root":
+                if key == "application_state" and replace_application_state:
+                    if isinstance(raw, str) and raw.startswith(CONTENT_PREFIX):
+                        _verify_stored_content_refs(connection, raw)
+                elif key in {"application_state", "input", "definition"}:
+                    if isinstance(raw, str) and raw.startswith(CONTENT_PREFIX):
+                        _verify_stored_content_refs(connection, raw)
+                    deferred["root"][key] = raw
+                else:
+                    state[key] = decode_value(connection, raw)
+            elif section == "task":
+                raw_tasks[key] = raw
+            elif section == "attempt":
+                task_id, index = json.loads(key)
+                raw_attempts_by_task.setdefault(task_id, []).append((index, raw))
+            elif section == "waits":
+                if load_waits:
+                    state["waits"][key] = decode_value(connection, raw)
+                else:
+                    deferred["waits"][key] = raw
+            elif section == "signals":
+                if load_signals:
+                    state["signals"][key] = decode_value(connection, raw)
+                else:
+                    deferred["signals"][key] = raw
+            else:
+                raise OrchestrationError("unknown stored Run item")
+
+        # Validate attempt continuity before any mutation.
+        sorted_attempts: dict[str, list[tuple[int, str]]] = {}
+        for task_id, items in raw_attempts_by_task.items():
+            if task_id not in raw_tasks:
+                raise OrchestrationError("stored attempt history is incomplete")
+            items.sort(key=lambda item: item[0])
+            for expected_idx, (actual_idx, _) in enumerate(items):
+                if actual_idx != expected_idx:
+                    raise OrchestrationError("stored attempt history is incomplete")
+            sorted_attempts[task_id] = items
+
+        if not load_tasks:
+            for tid, raw in raw_tasks.items():
+                deferred["task"][tid] = (raw, len(sorted_attempts.get(tid, ())))
+            for tid, items in sorted_attempts.items():
+                for idx, raw in items:
+                    deferred["attempt"].append((tid, idx, raw))
+            return state, deferred
+
+        for tid, raw in raw_tasks.items():
+            task_meta = decode_value(connection, raw)
+            count = len(sorted_attempts.get(tid, ()))
+            state["tasks"][tid] = {**task_meta, "attempts": [None] * count}
+
+        if "finish" in op_kinds:
+            needed_latest: set[str] = set(state["tasks"])
+        else:
+            needed_latest = set()
+            for op in operations:
+                kind = op["kind"]
+                if kind in {"set_dependencies", "new_attempt", "dispatch", "cancel", "watch_task"}:
+                    tid = op["task_id"]
+                    needed_latest.add(tid)
+                    if kind == "dispatch" and tid in state["tasks"]:
+                        needed_latest.update(state["tasks"][tid]["dependencies"])
+                if kind in {"add_task", "set_dependencies"} and isinstance(op.get("dependencies"), list):
+                    for dep in op["dependencies"]:
+                        if type(dep) is str:
+                            needed_latest.add(dep)
+
+        for tid, items in sorted_attempts.items():
+            last_idx = len(items) - 1
+            for idx, raw in items:
+                if idx == last_idx and tid in needed_latest:
+                    val = decode_value(connection, raw)
+                    val.setdefault("generation", 0)
+                    state["tasks"][tid]["attempts"][idx] = val
+                else:
+                    deferred["attempt"].append((tid, idx, raw))
+        return state, deferred
+
+    def _materialize_deferred(self, state, deferred) -> None:
+        """Populate deferred unchanged items into ``state`` after write commit."""
+        has_codec = any(
+            isinstance(raw, str) and raw.startswith(CONTENT_PREFIX)
+            for raw in deferred["root"].values()
+        )
+        if not has_codec:
+            for bucket in (deferred["waits"].values(), deferred["signals"].values()):
+                if any(isinstance(raw, str) and raw.startswith(CONTENT_PREFIX) for raw in bucket):
+                    has_codec = True
+                    break
+        if not has_codec:
+            if any(isinstance(raw, str) and raw.startswith(CONTENT_PREFIX) for raw, _ in deferred["task"].values()):
+                has_codec = True
+        if not has_codec:
+            if any(isinstance(raw, str) and raw.startswith(CONTENT_PREFIX) for _, _, raw in deferred["attempt"]):
+                has_codec = True
+
+        def decode_item(conn, raw):
+            if conn is None or not (isinstance(raw, str) and raw.startswith(CONTENT_PREFIX)):
+                return _decode_plain_json(raw)
+            return decode_value(conn, raw)
+
+        def fill(conn):
+            for key, raw in deferred["root"].items():
+                if key not in state:
+                    state[key] = decode_item(conn, raw)
+            for key, raw in deferred["waits"].items():
+                state["waits"][key] = decode_item(conn, raw)
+            for key, raw in deferred["signals"].items():
+                state["signals"][key] = decode_item(conn, raw)
+            for tid, (raw, count) in deferred["task"].items():
+                task_meta = decode_item(conn, raw)
+                state["tasks"][tid] = {**task_meta, "attempts": [None] * count}
+            for tid, idx, raw in deferred["attempt"]:
+                val = decode_item(conn, raw)
+                val.setdefault("generation", 0)
+                state["tasks"][tid]["attempts"][idx] = val
+
+        if has_codec:
+            with self._readonly() as connection:
+                fill(connection)
+        else:
+            fill(None)
 
     @classmethod
     def _load_at(cls, connection, run_id, revision):
