@@ -1,10 +1,11 @@
 """Comprehensive regression tests for Wave 1 post-0.8.1 audit fixes."""
 from __future__ import annotations
 
+from contextlib import closing
 import errno
 import json
 import os
-from pathlib import Path, PosixPath
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from dispatcher_sdk.agents import (
     RuntimeResult,
 )
 from dispatcher_sdk.agents.application import AgentExecutionError
+from dispatcher_sdk.agents.files import FileTools
 from dispatcher_sdk.agents.knowledge import KnowledgeStore
 from dispatcher_sdk.agents.opencode import (
     OpenCodePrelaunchError,
@@ -119,14 +121,19 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                 self.assertEqual((outcome.get("failure") or {}).get("code"), "runtime_startup_failed")
 
     def test_opencode_windows_cmd_shim_wrapping(self):
-        with (
-            patch("dispatcher_sdk.agents.opencode.os.name", "nt"),
-            patch("dispatcher_sdk.agents.opencode.Path", PosixPath),
-            patch.dict(os.environ, {"COMSPEC": "/bin/sh"}),
-        ):
-            args = _opencode_server_arguments("/tmp/opencode.cmd")
+        native_path = type(Path())
+        expected_comspec = str(Path(sys.executable).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd_path = str(Path(tmp) / "opencode.cmd")
+            with (
+                patch("dispatcher_sdk.agents.opencode.os.name", "nt"),
+                patch("dispatcher_sdk.agents.opencode.Path", native_path),
+                patch.dict(os.environ, {"COMSPEC": sys.executable}),
+            ):
+                args = _opencode_server_arguments(cmd_path)
+            self.assertEqual(args[0], expected_comspec)
             self.assertEqual(args[1:4], ["/d", "/s", "/c"])
-            self.assertEqual(args[4], "/tmp/opencode.cmd")
+            self.assertEqual(args[4], cmd_path)
             self.assertEqual(args[5], "serve")
 
     def test_opencode_posix_emfile_finishes_socket_acquisition(self):
@@ -209,22 +216,22 @@ class Wave1AuditRegressionTests(unittest.TestCase):
 
     def test_runtime_host_atexit_stops_unstopped_host_without_hanging(self):
         script = (
-            "import tempfile\n"
+            "import sys\n"
             "from pathlib import Path\n"
             "from dispatcher_sdk.orchestrator import Orchestrator, OrchestratorHost\n"
-            "tmp = tempfile.mkdtemp()\n"
-            "orch = Orchestrator.open_sqlite(Path(tmp) / 'k.db', {'h': lambda p, c: p}, isolation_mode='thread')\n"
+            "orch = Orchestrator.open_sqlite(Path(sys.argv[1]) / 'k.db', {'h': lambda p, c: p}, isolation_mode='thread')\n"
             "h = OrchestratorHost(orch, worker_count=1)\n"
             "h.start()\n"
             "# Intentionally exit without calling h.stop()\n"
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, tmp],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_mounted_agents_reopen_no_deployment_mismatch_and_missing_user_still_fails(self):
         spec = ApplicationSpec(
@@ -440,13 +447,13 @@ class Wave1AuditRegressionTests(unittest.TestCase):
             journal_path = root / "settlement.db"
             kernel_path = root / "kernel.db"
             journal = SettlementJournal(journal_path, source_id="s1", kernel_path=kernel_path, timeout_seconds=2)
-            conn = sqlite3.connect(journal_path)
-            conn.execute("PRAGMA journal_mode=DELETE")
-            conn.close()
+            with closing(sqlite3.connect(journal_path)) as conn:
+                conn.execute("PRAGMA journal_mode=DELETE")
             self.assertEqual(journal.inspect("missing-exec", timeout_seconds=2), [])
             ro = SettlementJournal.open_readonly(journal_path, source_id="s1", kernel_path=kernel_path, timeout_seconds=2)
             self.assertEqual(ro.inspect("missing-exec", timeout_seconds=2), [])
 
+    @unittest.skipUnless(FileTools._supported(), "Linux openat2 required")
     def test_workspace_ownership_hardening_and_locally_reserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -458,7 +465,7 @@ class Wave1AuditRegressionTests(unittest.TestCase):
             reg.mkdir(mode=0o700)
             ws = WorkspaceOwnership(workspace_roots=[work], registry=reg, state_dir=state_dir)
             try:
-                with sqlite3.connect(reg / "workspace.sqlite3") as db:
+                with closing(sqlite3.connect(reg / "workspace.sqlite3")) as db:
                     jm = db.execute("PRAGMA journal_mode").fetchone()[0]
                     self.assertEqual(str(jm).lower(), "wal")
             finally:
@@ -471,7 +478,7 @@ class Wave1AuditRegressionTests(unittest.TestCase):
             ks = KnowledgeStore(kpath)
             ks.commit("ns", {"k": "v"}, None)
             self.assertEqual(ks.read("ns")["value"], {"k": "v"})
-            with sqlite3.connect(kpath) as db:
+            with closing(sqlite3.connect(kpath)) as db:
                 self.assertEqual(str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
             with self.assertRaisesRegex(ValueError, "byte limit"):
                 ks.commit("big", {"blob": "x" * (300 * 1024)}, None)

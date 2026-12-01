@@ -1044,6 +1044,8 @@ def _inside_git_repo(directory: Path) -> bool:
 def _ensure_gitignore_entry(parent_dir: Path, entry: str) -> None:
     """Append ``entry`` to ``parent_dir/.gitignore`` when inside a git repo or .gitignore exists."""
     gitignore = parent_dir / ".gitignore"
+    if gitignore.is_symlink():
+        return
     if not gitignore.is_file() and not _inside_git_repo(parent_dir):
         return
     try:

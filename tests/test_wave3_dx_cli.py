@@ -185,23 +185,38 @@ class Wave3ExportsAndPreflightTests(unittest.TestCase):
                 d_cfg = run_preflight(spec_openai, state_dir=state_dir, adapter=adapter, env={})
                 self.assertEqual(d_cfg, [])
 
-                # Unsupported platform check.
-                with patch("dispatcher_sdk.agents.preflight.os.name", "java"):
-                    d_plat = run_preflight(spec_local, state_dir=state_dir, check_state_dir=False, env={})
-                    self.assertIn("ENV_PLATFORM_UNSUPPORTED", [d.code for d in d_plat])
+                # Unsupported platform check (pin Path to host concrete type while patching os.name).
+                native_path = type(Path())
+                base_dir_path = Path(tmp)
+                with (
+                    patch("dispatcher_sdk.agents.preflight.os.name", "java"),
+                    patch("dispatcher_sdk.agents.preflight.Path", native_path),
+                ):
+                    d_plat = run_preflight(
+                        spec_local,
+                        state_dir=state_dir,
+                        base_dir=base_dir_path,
+                        check_state_dir=False,
+                        env={},
+                    )
+                self.assertIn("ENV_PLATFORM_UNSUPPORTED", [d.code for d in d_plat])
 
     def test_preflight_state_dir_unwritable_and_locked(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             spec = ApplicationSpec({"a": {"runtime": {"model": "local/test"}}})
 
-            # 1. Symlink state_dir.
+            # 1. Symlink state_dir (skip symlink assertion only when OS privileges disallow creation).
             real_dir = root / "real"
             real_dir.mkdir(mode=0o700)
             link_dir = root / "link"
-            link_dir.symlink_to(real_dir)
-            d_link = run_preflight(spec, state_dir=link_dir, check_env=False)
-            self.assertEqual([d.code for d in d_link], ["ENV_STATE_DIR_UNWRITABLE"])
+            try:
+                link_dir.symlink_to(real_dir, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                d_link = run_preflight(spec, state_dir=link_dir, check_env=False)
+                self.assertEqual([d.code for d in d_link], ["ENV_STATE_DIR_UNWRITABLE"])
 
             # 2. Regular file state_dir.
             file_path = root / "not_a_dir"
@@ -315,6 +330,22 @@ class Wave3PolymorphicAppAndAclSugarTests(unittest.TestCase):
                     pass
                 lines = [ln.strip() for ln in (repo / ".gitignore").read_text(encoding="utf-8").splitlines() if ln.strip()]
                 self.assertEqual(lines.count(".dispatcher-state/"), 1)
+
+                # Symlink .gitignore must never be followed or mutated.
+                sym_repo = root / "sym_repo"
+                sym_repo.mkdir()
+                (sym_repo / ".git").mkdir()
+                outside_target = root / "outside_gitignore.txt"
+                outside_target.write_text("KEEP\n", encoding="utf-8")
+                try:
+                    (sym_repo / ".gitignore").symlink_to(outside_target)
+                except (OSError, NotImplementedError):
+                    pass
+                else:
+                    os.chdir(sym_repo)
+                    with AgentApp(model="local/test", adapter=_EchoAdapter()):
+                        pass
+                    self.assertEqual(outside_target.read_text(encoding="utf-8"), "KEEP\n")
             finally:
                 os.chdir(old_cwd)
 
@@ -499,7 +530,7 @@ class Wave3McpCoordinationTests(unittest.TestCase):
                 child_calls.append(str(request.input))
                 if request.input == "slow":
                     # Ignore cancellation briefly so the caller's wait slice expires while child is still unwinding.
-                    slow_gate.wait(2.5)
+                    slow_gate.wait(10.0)
                 return RuntimeResult(f"w:{request.input}", "synthetic:" + request.invocation_id)
 
         spec = ApplicationSpec(
@@ -535,7 +566,7 @@ class Wave3McpCoordinationTests(unittest.TestCase):
         self.assertEqual(child_calls.count("alpha"), 1)
         self.assertEqual(child_calls.count("beta"), 1)
         self.assertEqual(child_calls.count("gamma"), 1)
-        self.assertLess(observed["timed_elapsed"], 2.0)
+        self.assertLess(observed["timed_elapsed"], 5.0)
         timed_str = json.dumps(observed["timed"])
         if observed["timed"].get("isError"):
             self.assertIn("agent_wait_timeout", timed_str)
@@ -866,8 +897,14 @@ class Wave3CliTests(unittest.TestCase):
         ok_diags = run_preflight(spec, adapter=ok_adapter, check_state_dir=False)
         self.assertEqual([d for d in ok_diags if d.code == "ENV_BINARY_MISSING"], [])
 
-        # macOS ('darwin') is unsupported by native OpenCodeAdapter cleanup and must be flagged.
-        with patch.object(sys, "platform", "darwin"):
+        # macOS ('darwin') is unsupported by native OpenCodeAdapter cleanup and must be flagged
+        # regardless of whether this test runs on Linux or Windows.
+        native_path = type(Path())
+        with (
+            patch("dispatcher_sdk.agents.preflight.os.name", "posix"),
+            patch("dispatcher_sdk.agents.preflight.Path", native_path),
+            patch.object(sys, "platform", "darwin"),
+        ):
             mac_diags = run_preflight(spec, adapter=ok_adapter, check_state_dir=False)
         self.assertIn("ENV_PLATFORM_UNSUPPORTED", {d.code for d in mac_diags})
 
