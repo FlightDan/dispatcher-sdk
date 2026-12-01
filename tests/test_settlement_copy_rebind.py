@@ -70,9 +70,9 @@ class SettlementCopyRebindTests(unittest.TestCase):
                                      (3, str(self.new_kernel.resolve())))
                     if version == 3:
                         self.assertEqual(copied.execute('SELECT last_rowid FROM settlement_recovery_cursor').fetchone(), (42,))
-                SettlementJournal.open_existing(self.dest, source_id='origin', kernel_path=self.new_kernel)
+                SettlementJournal.open_existing(self.dest, source_id='origin', kernel_path=self.new_kernel, timeout_seconds=2)
                 with self.assertRaises(SettlementBindingError):
-                    SettlementJournal.open_existing(self.dest, source_id='origin', kernel_path=self.old_kernel)
+                    SettlementJournal.open_existing(self.dest, source_id='origin', kernel_path=self.old_kernel, timeout_seconds=2)
                 self.assertEqual(self.claims[-2][1], self.claims[-1][1])
                 with self.assertRaises(FileExistsError):
                     self.copy()
@@ -102,13 +102,13 @@ class SettlementCopyRebindTests(unittest.TestCase):
         kernel.close()
         with contextlib.closing(sqlite3.connect(self.old_kernel)) as source_kernel, source_kernel, contextlib.closing(sqlite3.connect(self.new_kernel)) as destination_kernel, destination_kernel:
             source_kernel.backup(destination_kernel)
-        journal = SettlementJournal(self.source, source_id='origin', kernel_path=self.old_kernel)
+        journal = SettlementJournal(self.source, source_id='origin', kernel_path=self.old_kernel, timeout_seconds=2)
         identity = {'execution_id': 'exec', 'attempt': 0, 'fence': 0}
         original = journal.lifecycle_note(identity, 'phase', {'fact': 1}, store_id=store_id,
             outbox_sequence=sequence, timeout_seconds=2)
         result = self.copy()
         self.assertEqual((result['source_version'], result['target_version']), (4, 4))
-        copied = SettlementJournal.open_existing(self.dest, source_id='origin', kernel_path=self.new_kernel)
+        copied = SettlementJournal.open_existing(self.dest, source_id='origin', kernel_path=self.new_kernel, timeout_seconds=2)
         self.assertEqual(copied.lifecycle_note(identity, 'phase', {'fact': 1}, store_id=store_id,
             outbox_sequence=sequence, timeout_seconds=2), original)
         self.assertEqual(len(copied.inspect_notes('exec', timeout_seconds=2)['notes']), 1)
@@ -181,7 +181,7 @@ class SettlementCopyRebindTests(unittest.TestCase):
                 runtime = Kernel.open_sqlite(new_kernel, {'handler': recovery_fixture._handler}, isolation_mode='process',
                                              settlement_journal_path=str(destination))
                 try:
-                    self.assertEqual(runtime._settlement_journal.pending()[0]['result'], original['result'])
+                    self.assertEqual(runtime._settlement_journal.pending(timeout_seconds=2)[0]['result'], original['result'])
                     # A bounded operation may leave the exact receipt pending on
                     # a busy host; recovery is designed to be retried.
                     deadline = time.monotonic() + 10
@@ -196,7 +196,7 @@ class SettlementCopyRebindTests(unittest.TestCase):
                     self.assertTrue(any(item['state'] == 'recorded' for item in reports), reports)
                     self.assertEqual(runtime.kernel.get('execution').result.to_dict(), original['result'])
                     self.assertEqual(runtime.kernel.inspect_supervisor_obligations('execution')['obligations'][0]['state'], 'resolved')
-                    self.assertEqual(runtime._settlement_journal.inspect('execution')[0]['identity'], original['identity'])
+                    self.assertEqual(runtime._settlement_journal.inspect('execution', timeout_seconds=2)[0]['identity'], original['identity'])
                 finally:
                     runtime.close()
                 with contextlib.closing(sqlite3.connect(source)) as db, db:

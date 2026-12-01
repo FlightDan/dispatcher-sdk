@@ -1978,6 +1978,8 @@ class InProcessRuntime:
                                     and bool(self._received_budget_checkpoints(record['evidence']))))):
                         try:
                             original_result = ExecutionResultV2.from_dict(committed_candidate)
+                            if max_record_bytes <= 256 * 1024:
+                                operation_deadline = min(deadline, time.monotonic() + .1)
                             accepted = self.kernel._is_committed_supervisor_result(
                                 lease, original_result, timeout_seconds=operation_timeout(),
                                 max_record_bytes=max_record_bytes)

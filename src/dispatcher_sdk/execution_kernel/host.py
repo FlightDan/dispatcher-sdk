@@ -907,6 +907,7 @@ class RuntimeHost:
             self._queue_likely_empty = False
             self._empty_poll_streak = 0
             self._next_worker_poll = 0.0
+            self._probe_futures.clear()
             self._idle_prune_dirty = True
             self._last_activity_mono = time.monotonic()
             self._wake_event.set()
@@ -2514,6 +2515,7 @@ class RuntimeHost:
                 self._queue_likely_empty = False
                 self._empty_poll_streak = 0
                 self._next_worker_poll = 0.0
+                self._probe_futures.clear()
                 self._idle_prune_dirty = True
                 self._last_activity_mono = now
                 self._wake_event.set()
@@ -2530,6 +2532,7 @@ class RuntimeHost:
                 self._queue_likely_empty = False
                 self._empty_poll_streak = 0
                 self._next_worker_poll = 0.0
+                self._probe_futures.clear()
                 self._idle_prune_dirty = True
                 self._last_activity_mono = now
                 self._wake_event.set()
@@ -2581,6 +2584,7 @@ class RuntimeHost:
                     self._queue_likely_empty = False
                     self._empty_poll_streak = 0
                     self._next_worker_poll = 0.0
+                    self._probe_futures.clear()
                 elif any_empty and not self._wake_pending and empty_max_gen >= self._wake_count:
                     self._queue_likely_empty = True
                     self._empty_poll_streak += 1
@@ -2619,12 +2623,27 @@ class RuntimeHost:
             return
         probe_mode = False
         if not force and not wake_pending and (active == 0 or queue_likely_empty):
-            # Avoid stampeding all idle worker slots on an empty queue: allow
-            # at most 1 probe slot alongside any active long-running workers.
-            if active_probes >= 1:
-                return
-            slots = 1
-            probe_mode = True
+            kernel = getattr(self.runtime, "kernel", None)
+            hint = getattr(kernel, "_ready_queue_hint", None)
+            has_ready_work = False
+            if queue_likely_empty and callable(hint):
+                try:
+                    has_ready_work = hint(1) > 0
+                except Exception:
+                    has_ready_work = False
+            if has_ready_work:
+                with self._lock:
+                    self._queue_likely_empty = False
+                    self._empty_poll_streak = 0
+                if slots > 1 and callable(hint):
+                    slots = min(slots, max(1, hint(slots)))
+            else:
+                # Avoid stampeding all idle worker slots on an empty queue: allow
+                # at most 1 probe slot alongside any active long-running workers.
+                if active_probes >= 1:
+                    return
+                slots = 1
+                probe_mode = True
         elif slots > 1:
             kernel = getattr(self.runtime, "kernel", None)
             hint = getattr(kernel, "_ready_queue_hint", None)
@@ -2648,7 +2667,7 @@ class RuntimeHost:
             with self._lock:
                 self._futures.add(future)
                 self._future_wake_gen[future] = submit_wake_gen
-                if probe_mode or active >= 1:
+                if probe_mode:
                     self._probe_futures.add(future)
             add_cb = getattr(future, "add_done_callback", None)
             if callable(add_cb):

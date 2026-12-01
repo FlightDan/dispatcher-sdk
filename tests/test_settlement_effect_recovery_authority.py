@@ -2,9 +2,11 @@
 import contextlib
 
 import concurrent.futures
+import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -24,6 +26,16 @@ handler.__execution_kernel_revision__ = 'legacy-effect-recovery-v1'
 
 
 class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
+    def recover_settled(self, runtime):
+        deadline = time.monotonic() + (5.0 if os.name == 'nt' else 2.0)
+        reports = ()
+        while (remaining := deadline - time.monotonic()) > 0:
+            reports = runtime.recover_completions(timeout_seconds=min(2.0, remaining))
+            if not any(report.get('state') == 'pending' for report in reports):
+                return reports
+            time.sleep(.02)
+        return reports
+
     def test_committed_park_replays_only_its_original_pending_receipt_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'kernel.sqlite'
@@ -39,7 +51,7 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                         completed = runtime._settle_outcome(runtime.kernel.get('job'), lease,
                             {'kind': 'recovery_required', 'effect_id': 'effect'}, admission)
                         self.assertEqual('recovery_required', completed.state)
-                        original, = journal.inspect('job')
+                        original, = journal.inspect('job', timeout_seconds=2)
                         self.assertEqual('pending', original['state'])
                         self.assertIn('original journal contention', runtime._settlement_error)
                 finally:
@@ -58,8 +70,8 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                         altered, 'effect', binding, timeout_seconds=1))
                 with patch.object(runtime.kernel, '_require_effect_recovery',
                                   side_effect=AssertionError('parked execution was mutated again')):
-                    reports = runtime.recover_completions(timeout_seconds=2)
-                receipt, = runtime._settlement_journal.inspect('job')
+                    reports = self.recover_settled(runtime)
+                receipt, = runtime._settlement_journal.inspect('job', timeout_seconds=2)
                 self.assertEqual('recovery_required', receipt['state'], reports)
                 self.assertEqual(original['deferred'], receipt['deferred'])
                 self.assertEqual(original['identity'], receipt['identity'])
@@ -84,14 +96,14 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
 
                 with patch.object(journal, 'settle', side_effect=lose_ack):
                     runtime.recover_completions(timeout_seconds=2)
-                pending, = journal.inspect('job')
+                pending, = journal.inspect('job', timeout_seconds=2)
                 self.assertEqual('pending', pending['state'])
                 self.assertIsNotNone(runtime._effect_recovery_receipt_binding(pending))
                 self.assertEqual('recovery_required', runtime.kernel.get('job').state)
 
             with Kernel.open_sqlite(path, {'work': handler}, isolation_mode='thread') as runtime:
-                runtime.recover_completions(timeout_seconds=2)
-                receipt, = runtime._settlement_journal.inspect('job')
+                self.recover_settled(runtime)
+                receipt, = runtime._settlement_journal.inspect('job', timeout_seconds=2)
                 self.assertEqual('recovery_required', receipt['state'])
 
     def test_foreground_recovery_revocation_before_commit_rolls_back(self):
@@ -139,7 +151,7 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                             journal_incarnation_id='incarnation', timeout_seconds=2)
                     runtime._settlement_journal.record(lease, {
                         'kind': 'recovery_required', 'outcome': {'effect_id': 'effect'}}, timeout_seconds=2)
-                    reports = runtime.recover_completions(timeout_seconds=2)
+                    reports = self.recover_settled(runtime)
                     current = runtime.kernel.get('job')
                     if mode == 'legacy':
                         self.assertEqual('recovery_required', current.state, reports)
@@ -226,7 +238,7 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                     runtime.kernel.require_effect_recovery(lease, 'actual')
                     runtime._settlement_journal.record(lease, {'kind': 'recovery_required',
                         'outcome': {'effect_id': 'different-nonexistent'}}, timeout_seconds=2)
-                    reports = runtime.recover_completions(timeout_seconds=2)
+                    reports = self.recover_settled(runtime)
                     self.assertTrue(any(report.get('state') == 'unknown' for report in reports), reports)
                     receipt = runtime._settlement_journal.inspect('job', timeout_seconds=2)
                     self.assertEqual('pending', receipt[0]['state'])
