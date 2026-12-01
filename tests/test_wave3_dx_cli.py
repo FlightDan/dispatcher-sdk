@@ -520,6 +520,11 @@ class Wave3McpCoordinationTests(unittest.TestCase):
                 try:
                     out = app.run_once("planner", "go", timeout=30)
                     self.assertEqual(out, "DONE")
+                    self.assertFalse(observed["send1"].get("isError"), observed["send1"])
+                    gamma_id = json.loads(observed["send1"]["content"][0]["text"])["invocation_id"]
+                    # Release slow child first so worker's problem-session slot is free for async gamma.
+                    slow_gate.set()
+                    self.assertEqual(app.invocation(gamma_id).wait(timeout=15), "w:gamma")
                 finally:
                     slow_gate.set()
 
