@@ -440,6 +440,22 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                         self.assertEqual(c2.execute("SELECT 1").fetchone()[0], 1)
             finally:
                 k.close()
+            class _NtOsProxy:
+                name = "nt"
+
+                def __getattr__(self, item):
+                    return getattr(os, item)
+
+            k_nt = SQLiteKernel(Path(tmp) / "k_nt.db")
+            try:
+                with patch("dispatcher_sdk.execution_kernel._sqlite_base.os", _NtOsProxy()):
+                    with k_nt._readonly_connection() as n1:
+                        with k_nt._readonly_connection() as n2:
+                            self.assertIs(n1, n2)
+                            self.assertEqual(n2.execute("SELECT 1").fetchone()[0], 1)
+                    self.assertEqual(k_nt._readonly_connections, {})
+            finally:
+                k_nt.close()
 
     def test_settlement_hot_journal_recovery_and_readonly_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:

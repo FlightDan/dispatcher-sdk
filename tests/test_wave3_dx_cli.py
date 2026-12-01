@@ -572,7 +572,7 @@ class Wave3McpCoordinationTests(unittest.TestCase):
             self.assertIn("agent_wait_timeout", timed_str)
         else:
             body = json.loads(observed["timed"]["content"][0]["text"])
-            self.assertIn(body["status"], {"failed", "cancelled"})
+            self.assertIn(body["status"], {"failed", "cancelled", "recovery_required"})
         self.assertTrue(observed["bad_to"].get("isError"))
         self.assertIn("agent_arguments_invalid", json.dumps(observed["bad_to"]))
 

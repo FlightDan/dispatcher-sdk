@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from dispatcher_sdk.execution_kernel import _process_runtime as runtime
 from dispatcher_sdk.execution_kernel.budget import BudgetClockUnknownError, BudgetEnvelope, DeadlineConstraint, sample_clock
 from dispatcher_sdk.execution_kernel.budget_capture import _KernelBudgetCapture
+from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
 from dispatcher_sdk.execution_kernel.contracts import ExecutionCommandV2, RetryPolicy
+from dispatcher_sdk.execution_kernel.errors import HandlerExecutionError
 from dispatcher_sdk.execution_kernel.sqlite import SQLiteKernel
 
 
@@ -167,6 +169,52 @@ class GuardedBudgetLocalProjectionTests(unittest.TestCase):
                 tracker.bound(time.monotonic() + 1)
         self.assertIs(raised.exception, error)
         self.assertEqual(raised.exception.budget_sample_token, 'pending-token')
+
+    def test_confirm_entry_cutoff_honors_elapsed_clock_when_timer_projection_lags_tick(self):
+        with TemporaryDirectory() as directory:
+            kernel = SQLiteKernel(Path(directory) / 'kernel')
+            try:
+                command = ExecutionCommandV2('x', 'x', 'run', 'corr', None, 'work', 1,
+                                             RetryPolicy(), 0.01, {})
+                kernel.submit(command)
+                lease = kernel.claim_and_start('owner')
+                envelope = kernel.prepare_execution_budget(lease).enter_handler(
+                    0.01, origin_id='execution:x')
+                anchor = envelope.checkpoint
+                expired_sample = anchor.__class__(
+                    anchor.wall_at, anchor.elapsed_at + 0.02,
+                    anchor.domain_id, anchor.domain_scope, anchor.unknown_reason)
+                effects = HandlerEffects(kernel, lease, lambda: True)
+                context = HandlerContext(command, lease, effects, budget_envelope=envelope)
+                now_mono = time.monotonic()
+                # Simulate Windows GetTickCount64 vs QPC tick phase skew: initial
+                # native_deadline was projected ~10ms ahead of cutoff.observed_monotonic,
+                # while the authoritative elapsed clock already reached remaining == 0.
+                error = BudgetClockUnknownError('budget_clock_capture_deadline_elapsed')
+                error.budget_native_cutoff = runtime._NativeBudgetCutoff(
+                    now_mono + 0.005, now_mono + 0.005, False, envelope)
+                with patch.object(context, '_sample', return_value=anchor), \
+                        patch.object(BudgetEnvelope, 'deadline_monotonic', return_value=now_mono + 0.015), \
+                        patch.object(context, '_capture_budget', side_effect=error), \
+                        patch.object(runtime, '_elapsed_budget_sample', return_value=expired_sample):
+                    with self.assertRaises(HandlerExecutionError) as raised:
+                        runtime._confirm_handler_entry(context)
+                self.assertEqual(raised.exception.code, 'execution_deadline_exhausted')
+
+                # When the authoritative elapsed clock still has remaining work time and
+                # observed_monotonic < native_deadline, cutoff must stay unknown.
+                premature = BudgetClockUnknownError('budget_clock_capture_deadline_elapsed')
+                premature.budget_native_cutoff = runtime._NativeBudgetCutoff(
+                    now_mono + 0.005, now_mono + 0.005, False, envelope)
+                with patch.object(context, '_sample', return_value=anchor), \
+                        patch.object(BudgetEnvelope, 'deadline_monotonic', return_value=now_mono + 0.015), \
+                        patch.object(context, '_capture_budget', side_effect=premature), \
+                        patch.object(runtime, '_elapsed_budget_sample', return_value=anchor):
+                    with self.assertRaises(HandlerExecutionError) as raised_unknown:
+                        runtime._confirm_handler_entry(context)
+                self.assertEqual(raised_unknown.exception.code, 'budget_clock_unknown')
+            finally:
+                kernel.close()
 
 
 if __name__ == '__main__':

@@ -25,7 +25,7 @@ from dispatcher_sdk.agents.token_budget import UsageFact
 from dispatcher_sdk.execution_kernel import ExecutionCommandV2, RetryPolicy, SQLiteKernel
 from dispatcher_sdk.execution_kernel.children import _Store as _ChildStore
 from dispatcher_sdk.execution_kernel.settlement import SettlementJournal
-from dispatcher_sdk.observability import ActivityRecorder, ObservationIdentity, ObservationJournal
+from dispatcher_sdk.observability import ActivityRecorder, ObservationIdentity, ObservationJournal, ObservationOptions
 from dispatcher_sdk.orchestrator import Orchestrator
 from dispatcher_sdk.orchestrator.adoption_inspection import inspect_legacy_execution_page
 
@@ -79,23 +79,26 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
                 kernel_path=kernel_path,
                 source_id="source-1",
             )
-            child_store = _ChildStore(journal)
-            window = _RetryWindow(base_env, SimpleNamespace(_wall_time=time.time))
-            row = {
-                "wait_id": "wait-1",
-                "child_execution_id": "child-exec-1",
-                "budget_json": json.dumps(base_env.to_dict()),
-                "parent_lease_json": None,
-            }
-            child_store.attach(row, window)
-            self.assertGreaterEqual(window.envelope.checkpoint.elapsed_at, later_env.checkpoint.elapsed_at)
-            settlement.note(
-                {"execution_id": "child-exec-1", "attempt": 1, "fence": 1},
-                "diagnostic_probe",
-                {"idx": 50},
-            )
-            with self.assertRaises(BudgetClockUnknownError):
+            try:
+                child_store = _ChildStore(journal)
+                window = _RetryWindow(base_env, SimpleNamespace(_wall_time=time.time))
+                row = {
+                    "wait_id": "wait-1",
+                    "child_execution_id": "child-exec-1",
+                    "budget_json": json.dumps(base_env.to_dict()),
+                    "parent_lease_json": None,
+                }
                 child_store.attach(row, window)
+                self.assertGreaterEqual(window.envelope.checkpoint.elapsed_at, later_env.checkpoint.elapsed_at)
+                settlement.note(
+                    {"execution_id": "child-exec-1", "attempt": 1, "fence": 1},
+                    "diagnostic_probe",
+                    {"idx": 50},
+                )
+                with self.assertRaises(BudgetClockUnknownError):
+                    child_store.attach(row, window)
+            finally:
+                journal.close_read_pool()
 
     def test_readonly_cancelled_check_avoids_budget_sample_receipt_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,32 +188,38 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             journal = ObservationJournal(
-                root / "obs.sqlite3", kernel_path=root / "kernel.sqlite3", source_id="src-1"
+                root / "obs.sqlite3",
+                kernel_path=root / "kernel.sqlite3",
+                source_id="src-1",
+                options=ObservationOptions(write_timeout=2.0),
             )
-            identity = ObservationIdentity("exec-1", 1, 1)
-            journal.bind_current(identity)
-            recorder = ActivityRecorder(journal, identity, source_scope="handler")
-            for _ in range(100):
-                recorder.model("text")
-            recorder.model("first_byte")
-            recorder._native_activity({"cycle": 1, "source": "opencode", "phase": "tool_running"})
-            recorder._native_activity({"cycle": 1, "source": "opencode", "phase": "tool_completed"})
-            self.assertEqual(recorder.flush()["state"], "persisted")
+            try:
+                identity = ObservationIdentity("exec-1", 1, 1)
+                journal.bind_current(identity)
+                recorder = ActivityRecorder(journal, identity, source_scope="handler")
+                for _ in range(100):
+                    recorder.model("text")
+                recorder.model("first_byte")
+                recorder._native_activity({"cycle": 1, "source": "opencode", "phase": "tool_running"})
+                recorder._native_activity({"cycle": 1, "source": "opencode", "phase": "tool_completed"})
+                self.assertEqual(recorder.flush()["state"], "persisted")
 
-            journal.register_process(identity, "proc-1", role="agent", pid=99999)
-            for ts in (100.0, 101.0, 102.0):
-                journal.observe_process(identity, "proc-1", "alive", observed_at=ts, evidence={"ok": True})
-            journal.observe_process(identity, "proc-1", "exited", observed_at=103.0, evidence={"returncode": 0})
+                journal.register_process(identity, "proc-1", role="agent", pid=99999)
+                for ts in (100.0, 101.0, 102.0):
+                    journal.observe_process(identity, "proc-1", "alive", observed_at=ts, evidence={"ok": True})
+                journal.observe_process(identity, "proc-1", "exited", observed_at=103.0, evidence={"returncode": 0})
 
-            report = journal.inspect("exec-1")
-            self.assertEqual(report["metrics"]["model_text"]["count"], 100)
-            self.assertEqual(report["metrics"]["tool_requests"]["count"], 1)
-            self.assertEqual(report["metrics"]["tool_responses"]["count"], 1)
-            events = journal.events("exec-1", limit=50)["events"]
-            model_events = [e for e in events if e["kind"] == "model"]
-            proc_events = [e for e in events if e["kind"] == "process"]
-            self.assertEqual(len(model_events), 1)
-            self.assertEqual(len(proc_events), 2)
+                report = journal.inspect("exec-1")
+                self.assertEqual(report["metrics"]["model_text"]["count"], 100)
+                self.assertEqual(report["metrics"]["tool_requests"]["count"], 1)
+                self.assertEqual(report["metrics"]["tool_responses"]["count"], 1)
+                events = journal.events("exec-1", limit=50)["events"]
+                model_events = [e for e in events if e["kind"] == "model"]
+                proc_events = [e for e in events if e["kind"] == "process"]
+                self.assertEqual(len(model_events), 1)
+                self.assertEqual(len(proc_events), 2)
+            finally:
+                journal.close_read_pool()
 
     def test_unwrap_adapter_and_cross_store_adoption_and_sidecar_prune(self):
         class Wrapper:

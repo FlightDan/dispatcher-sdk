@@ -335,6 +335,10 @@ class SQLiteBase:
             if not acquired:
                 raise TimeoutError("Kernel readonly connection drain timed out")
             try:
+                with self._readonly_pool_lock:
+                    still_registered = self._readonly_connections.get(ident) == (conn, reader_lock)
+                if not still_registered:
+                    continue
                 if conn.in_transaction:
                     try:
                         conn.rollback()
@@ -387,23 +391,7 @@ class SQLiteBase:
         self._assert_connection_usable()
         if self._connection_closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
-        if os.name == "nt":
-            conn = _connect_readonly(path, timeout=0, check_same_thread=False)
-            try:
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA query_only=ON")
-                conn.execute("PRAGMA trusted_schema=OFF")
-                expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
-                check_deadline = time.monotonic() + 30.0 if deadline is None else deadline
-                retry_sqlite_admission(lambda: conn.execute("BEGIN"), deadline=check_deadline, expired=expired)
-                try:
-                    yield conn
-                finally:
-                    if conn.in_transaction:
-                        conn.rollback()
-            finally:
-                conn.close()
-            return
+        close_on_exit = os.name == "nt"
         ident = threading.get_ident()
         with self._readonly_pool_lock:
             if self._connection_closed:
@@ -463,18 +451,48 @@ class SQLiteBase:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             depth = self._readonly_depths.get(ident, 0)
             if depth == 0:
-                self._assert_connection_usable()
-                expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
-                check_deadline = time.monotonic() + 30.0 if deadline is None else deadline
-                retry_sqlite_admission(lambda: conn.execute("BEGIN"), deadline=check_deadline, expired=expired)
+                try:
+                    self._assert_connection_usable()
+                    expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
+                    check_deadline = time.monotonic() + 30.0 if deadline is None else deadline
+                    retry_sqlite_admission(lambda: conn.execute("BEGIN"), deadline=check_deadline, expired=expired)
+                except BaseException:
+                    if close_on_exit:
+                        with self._readonly_pool_lock:
+                            was_registered = self._readonly_connections.get(ident) == (conn, reader_lock)
+                            if was_registered:
+                                self._readonly_connections.pop(ident, None)
+                                self._readonly_depths.pop(ident, None)
+                                self._readonly_threads.pop(ident, None)
+                        if was_registered:
+                            try:
+                                if conn.in_transaction:
+                                    conn.rollback()
+                            finally:
+                                conn.close()
+                    raise
             self._readonly_depths[ident] = depth + 1
             try:
                 yield conn
             finally:
                 new_depth = self._readonly_depths.get(ident, 1) - 1
                 self._readonly_depths[ident] = new_depth
-                if new_depth == 0 and conn.in_transaction:
-                    conn.rollback()
+                if new_depth == 0:
+                    if close_on_exit:
+                        with self._readonly_pool_lock:
+                            was_registered = self._readonly_connections.get(ident) == (conn, reader_lock)
+                            if was_registered:
+                                self._readonly_connections.pop(ident, None)
+                                self._readonly_depths.pop(ident, None)
+                                self._readonly_threads.pop(ident, None)
+                        if was_registered:
+                            try:
+                                if conn.in_transaction:
+                                    conn.rollback()
+                            finally:
+                                conn.close()
+                    elif conn.in_transaction:
+                        conn.rollback()
         finally:
             reader_lock.release()
 

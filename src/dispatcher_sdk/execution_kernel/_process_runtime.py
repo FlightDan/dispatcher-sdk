@@ -1048,6 +1048,7 @@ def _confirm_handler_entry(context: HandlerContext) -> None:
                 if pre_capture_expiry and last_error is not None:
                     details["storage_error"] = _control_error_details(last_error)
                 projected = cutoff.envelope.view(sample=_elapsed_budget_sample(cutoff.envelope))
+                captured_projected = captured.view(sample=_elapsed_budget_sample(captured))
                 if (isinstance(exc, BudgetClockUnknownError)
                         and (pre_capture_expiry or isinstance(cause, TimeoutError) or is_sqlite_contention(cause))
                         and not cutoff.hard and native_deadline is not None
@@ -1056,7 +1057,9 @@ def _confirm_handler_entry(context: HandlerContext) -> None:
                         and projected.clock_status == "trusted"
                         and projected.remaining_work_seconds == 0
                         and cutoff.observed_monotonic >= cutoff.deadline_monotonic
-                        and cutoff.observed_monotonic >= native_deadline):
+                        and (cutoff.observed_monotonic >= native_deadline
+                             or (captured_projected.clock_status == "trusted"
+                                 and captured_projected.remaining_work_seconds == 0))):
                     raise HandlerExecutionError("execution_deadline_exhausted",
                         "execution work deadline elapsed before durable entry confirmation",
                         details=details) from exc

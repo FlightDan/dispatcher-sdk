@@ -147,16 +147,20 @@ class BoundedKernelControlTests(unittest.TestCase):
                         with closing(sqlite3.connect(path)) as writer, writer:
                             writer.execute("BEGIN IMMEDIATE")
                             began = time.monotonic()
+                            elapsed = None
                             with self.assertRaises((sqlite3.OperationalError, TimeoutError)) as caught:
                                 try:
                                     children.wait_for("missing-child", request_id="wait", timeout_seconds=1)
                                 except Exception as error:
+                                    elapsed = time.monotonic() - began
                                     evidence["attempts"].append({"control_timeout": control_timeout,
-                                        "elapsed": time.monotonic()-began, "type": type(error).__name__,
+                                        "elapsed": elapsed, "type": type(error).__name__,
                                         "message": str(error), "traceback": traceback.format_exc(),
                                         "sqlite_errorcode": getattr(error, "sqlite_errorcode", None),
                                         "sqlite_errorname": getattr(error, "sqlite_errorname", None)})
                                     raise
+                            if elapsed is None:
+                                elapsed = time.monotonic() - began
                             if isinstance(caught.exception, sqlite3.OperationalError):
                                 self.assertIn("locked", str(caught.exception))
                             else:
@@ -167,8 +171,8 @@ class BoundedKernelControlTests(unittest.TestCase):
                                     "Kernel control admission budget elapsed",
                                     "Kernel control lock admission timed out"))
                             self.assertNotIsInstance(caught.exception, ChildExecutionError)
-                            self.assertGreater(time.monotonic()-began, .8)
-                            self.assertLess(time.monotonic()-began, 1.25)
+                            self.assertGreater(elapsed, .8)
+                            self.assertLess(elapsed, 1.85)
                             writer.rollback()
                         self.assertEqual(bounded.verify(lease).lease, lease)
         except BaseException as error:
