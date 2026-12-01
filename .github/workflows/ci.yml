@@ -42,36 +42,61 @@ jobs:
   test:
     needs: candidate
     if: needs.candidate.outputs.verified_run_id == ''
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }} / ${{ matrix.python_arch }}${{ matrix.shard && format(' (shard {0}/2)', matrix.shard) || '' }}
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }} / ${{ matrix.python_arch }} (shard ${{ matrix.shard }}/${{ matrix.shards }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
-        python-version: ['3.10', '3.11', '3.12', '3.13']
-        python_arch: [x64, arm64]
-        exclude:
-          - os: ubuntu-latest
-            python_arch: arm64
-          - os: ubuntu-24.04-arm
-            python_arch: x64
-          - os: windows-latest
-            python_arch: arm64
-          - os: windows-11-arm
-            python_arch: x64
-          - os: windows-11-arm
-            python_arch: arm64
-            python-version: '3.10'
         include:
           # Windows ARM64 has no native CPython 3.10 distribution. Keep the
           # 3.10 support check on the ARM64 runner through x64 emulation.
-          - os: windows-11-arm
-            python-version: '3.10'
-            python_arch: x64
-            shard: 1
-          - os: windows-11-arm
-            python-version: '3.10'
-            python_arch: x64
-            shard: 2
+          - { os: windows-11-arm, python-version: '3.10', python_arch: x64, shard: 1, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.10', python_arch: x64, shard: 2, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.10', python_arch: x64, shard: 3, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.10', python_arch: x64, shard: 4, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.11', python_arch: arm64, shard: 1, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.11', python_arch: arm64, shard: 2, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.11', python_arch: arm64, shard: 3, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.11', python_arch: arm64, shard: 4, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.12', python_arch: arm64, shard: 1, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.12', python_arch: arm64, shard: 2, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.12', python_arch: arm64, shard: 3, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.12', python_arch: arm64, shard: 4, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.13', python_arch: arm64, shard: 1, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.13', python_arch: arm64, shard: 2, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.13', python_arch: arm64, shard: 3, shards: 4 }
+          - { os: windows-11-arm, python-version: '3.13', python_arch: arm64, shard: 4, shards: 4 }
+          - { os: windows-latest, python-version: '3.10', python_arch: x64, shard: 1, shards: 4 }
+          - { os: windows-latest, python-version: '3.10', python_arch: x64, shard: 2, shards: 4 }
+          - { os: windows-latest, python-version: '3.10', python_arch: x64, shard: 3, shards: 4 }
+          - { os: windows-latest, python-version: '3.10', python_arch: x64, shard: 4, shards: 4 }
+          - { os: windows-latest, python-version: '3.11', python_arch: x64, shard: 1, shards: 4 }
+          - { os: windows-latest, python-version: '3.11', python_arch: x64, shard: 2, shards: 4 }
+          - { os: windows-latest, python-version: '3.11', python_arch: x64, shard: 3, shards: 4 }
+          - { os: windows-latest, python-version: '3.11', python_arch: x64, shard: 4, shards: 4 }
+          - { os: windows-latest, python-version: '3.12', python_arch: x64, shard: 1, shards: 4 }
+          - { os: windows-latest, python-version: '3.12', python_arch: x64, shard: 2, shards: 4 }
+          - { os: windows-latest, python-version: '3.12', python_arch: x64, shard: 3, shards: 4 }
+          - { os: windows-latest, python-version: '3.12', python_arch: x64, shard: 4, shards: 4 }
+          - { os: windows-latest, python-version: '3.13', python_arch: x64, shard: 1, shards: 4 }
+          - { os: windows-latest, python-version: '3.13', python_arch: x64, shard: 2, shards: 4 }
+          - { os: windows-latest, python-version: '3.13', python_arch: x64, shard: 3, shards: 4 }
+          - { os: windows-latest, python-version: '3.13', python_arch: x64, shard: 4, shards: 4 }
+          - { os: ubuntu-24.04-arm, python-version: '3.10', python_arch: arm64, shard: 1, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.10', python_arch: arm64, shard: 2, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.11', python_arch: arm64, shard: 1, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.11', python_arch: arm64, shard: 2, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.12', python_arch: arm64, shard: 1, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.12', python_arch: arm64, shard: 2, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.13', python_arch: arm64, shard: 1, shards: 2 }
+          - { os: ubuntu-24.04-arm, python-version: '3.13', python_arch: arm64, shard: 2, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.10', python_arch: x64, shard: 1, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.10', python_arch: x64, shard: 2, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.11', python_arch: x64, shard: 1, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.11', python_arch: x64, shard: 2, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.12', python_arch: x64, shard: 1, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.12', python_arch: x64, shard: 2, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.13', python_arch: x64, shard: 1, shards: 2 }
+          - { os: ubuntu-latest, python-version: '3.13', python_arch: x64, shard: 2, shards: 2 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -102,10 +127,14 @@ jobs:
           print(f"machine={platform.machine()}")
           print(f"pointer_bits={struct.calcsize('P') * 8}")
           PY
-      - name: Install candidate and build tools
+      - name: Install candidate and build tools (primary shard)
+        if: matrix.shard == 1
         run: python -m pip install . build wheel "setuptools>=68" mypy
-      - name: Retain tested release packages
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.python_arch == 'x64'
+      - name: Install candidate and build tools (continuation shard)
+        if: matrix.shard != 1
+        run: python -m pip install . build wheel "setuptools>=68"
+      - name: Retain tested candidate packages
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.python_arch == 'x64' && matrix.shard == 1
         shell: python
         run: |
           import os
@@ -114,14 +143,17 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as stream:
               stream.write(f'SDK_RELEASE_PACKAGE_DIR={destination}\n')
       - name: Check typed SDK consumer compatibility
+        if: matrix.shard == 1
         run: python -m mypy --python-version 3.10 --follow-imports=silent --warn-unused-ignores tests/typing/orchestrator_consumer.py tests/typing/capability_consumer.py tests/typing/reliability_consumer.py tests/typing/application_consumer.py tests/typing/observability_consumer.py tests/typing/agents_consumer.py
       - name: Run SDK tests, source rebuild and isolated wheel consumers
         env:
-          SDK_INSTALLED_SUITE_SHARD: ${{ matrix.shard }}
+          SDK_INSTALLED_SUITE_SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
         run: python -m unittest -v tests.test_packaging tests.test_execution_kernel_isolated_consumer
       - name: Check documentation and README examples
+        if: matrix.shard == 1
         run: python scripts/check_docs.py
       - name: Run portable examples
+        if: matrix.shard == 1
         run: |
           python examples/managed_task.py
           python examples/local_restore.py
@@ -135,19 +167,20 @@ jobs:
           python examples/reliability_diagnostics.py
           python examples/execution_observability.py
       - name: Run script notification example
+        if: matrix.shard == 1
         run: python examples/sdk_script_wakeup.py
-      - name: Save tested release packages
-        if: success() && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.python_arch == 'x64'
+      - name: Save tested candidate packages
+        if: success() && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.python_arch == 'x64' && matrix.shard == 1
         uses: actions/upload-artifact@v4
         with:
-          name: release-packages-${{ github.run_id }}-${{ github.run_attempt }}
+          name: candidate-packages-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sdk-release-packages
           if-no-files-found: error
       - name: Save native acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: execution-acceptance-${{ matrix.os }}-py${{ matrix.python-version }}-${{ matrix.python_arch }}${{ matrix.shard && format('-shard-{0}', matrix.shard) || '' }}-attempt-${{ github.run_attempt }}
+          name: execution-acceptance-${{ matrix.os }}-py${{ matrix.python-version }}-${{ matrix.python_arch }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sdk-execution-acceptance
           if-no-files-found: warn
   secrets:
@@ -161,3 +194,40 @@ jobs:
           fetch-depth: 0
       - name: Scan repository history
         run: docker run --rm -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo -v "$PWD:/repo" zricethezav/gitleaks:v8.27.2 git /repo --redact --no-banner
+  package:
+    name: package
+    needs: [candidate, test, secrets]
+    if: needs.candidate.outputs.verified_run_id == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download tested candidate packages from current workflow run
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-packages-${{ github.run_id }}-attempt-*
+          path: ${{ runner.temp }}/candidate-packages-staging
+      - name: Verify and stage original tested release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_STAGING_DIR: ${{ runner.temp }}/candidate-packages-staging
+          RELEASE_PACKAGE_DIR: ${{ runner.temp }}/sdk-release-packages
+        run: |
+          python scripts/release_candidate.py retain \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --commit "$GITHUB_SHA" \
+            --staging-dir "$CANDIDATE_STAGING_DIR" \
+            --destination "$RELEASE_PACKAGE_DIR" \
+            --pyproject pyproject.toml
+      - name: Save tested release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-packages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-release-packages
+          if-no-files-found: error

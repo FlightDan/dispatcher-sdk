@@ -78,6 +78,32 @@ class PackagingTests(unittest.TestCase):
                     self.assertNotIn("orchestrator", module.split("."),
                                      f"Kernel imports orchestrator: {source}:{node.lineno}")
 
+    def test_ci_workflow_jobs_match_release_candidate_expected_jobs(self):
+        import importlib.util
+        import re
+
+        spec = importlib.util.spec_from_file_location(
+            "release_candidate_check", ROOT / "scripts" / "release_candidate.py"
+        )
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        entries = re.findall(
+            r"-\s*\{\s*os:\s*([A-Za-z0-9._-]+)\s*,\s*python-version:\s*'([^']+)'\s*,"
+            r"\s*python_arch:\s*([A-Za-z0-9._-]+)\s*,\s*shard:\s*(\d+)\s*,\s*shards:\s*(\d+)\s*\}",
+            workflow,
+        )
+        self.assertEqual(len(entries), 48)
+        expanded = [
+            f"{runner} / Python {version} / {arch} (shard {shard}/{shards})"
+            for runner, version, arch, shard, shards in entries
+        ]
+        self.assertEqual(len(expanded), len(set(expanded)))
+        self.assertRegex(workflow, r"(?m)^  secrets:\s*$")
+        self.assertRegex(workflow, r"(?m)^  package:\s*$")
+        self.assertEqual(frozenset(expanded) | {"secrets", "package"}, release.EXPECTED_JOBS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,15 +16,27 @@ import zipfile
 
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
-EXPECTED_JOBS = frozenset(
-    f"{runner} / Python {version} / {architecture}"
-    for runner, architecture in (
-        ("ubuntu-latest", "x64"), ("ubuntu-24.04-arm", "arm64"),
-        ("windows-latest", "x64"), ("windows-11-arm", "arm64"),
+EXPECTED_JOBS = (
+    frozenset(
+        f"{runner} / Python {version} / {architecture} (shard {shard}/2)"
+        for runner, architecture in (
+            ("ubuntu-latest", "x64"),
+            ("ubuntu-24.04-arm", "arm64"),
+        )
+        for version in ("3.10", "3.11", "3.12", "3.13")
+        for shard in (1, 2)
     )
-    for version in ("3.10", "3.11", "3.12", "3.13")
-    if not (runner == "windows-11-arm" and version == "3.10")
-) | {f"windows-11-arm / Python 3.10 / x64 (shard {shard}/2)" for shard in (1, 2)} | {"secrets"}
+    | frozenset(
+        f"{runner} / Python {version} / {architecture} (shard {shard}/4)"
+        for runner, version, architecture in (
+            *(("windows-latest", version, "x64") for version in ("3.10", "3.11", "3.12", "3.13")),
+            ("windows-11-arm", "3.10", "x64"),
+            *(("windows-11-arm", version, "arm64") for version in ("3.11", "3.12", "3.13")),
+        )
+        for shard in (1, 2, 3, 4)
+    )
+    | {"secrets", "package"}
+)
 
 
 class CandidateError(Exception):
@@ -239,6 +251,14 @@ def check_wheel(data, version):
                 raise CandidateError(f"wheel: missing or empty {document}")
 
 
+def read_pyproject_version(text, context):
+    project = re.search(r"(?ms)^\[project\]\s*\n(.*?)(?=^\[|\Z)", text)
+    versions = re.findall(r'^version\s*=\s*[\"\']([^\"\']+)[\"\']\s*$', project[1], re.MULTILINE) if project else []
+    if len(versions) != 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", versions[0]):
+        raise CandidateError(f"{context}: invalid or missing pyproject version")
+    return versions[0]
+
+
 def check_sdist(data, version):
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         members = archive.getmembers()
@@ -261,9 +281,7 @@ def check_sdist(data, version):
         check_metadata(read("PKG-INFO"), version, "sdist")
         check_source_version(read("src/dispatcher_sdk/_version.py"), version, "sdist")
         text = read("pyproject.toml").decode("utf-8")
-        project = re.search(r"(?ms)^\[project\]\s*\n(.*?)(?=^\[|\Z)", text)
-        versions = re.findall(r'^version\s*=\s*[\"\']([^\"\']+)[\"\']\s*$', project[1], re.MULTILINE) if project else []
-        if versions != [version]:
+        if read_pyproject_version(text, "sdist") != version:
             raise CandidateError("sdist: pyproject version mismatch")
         for document in ("LICENSE", "NOTICE"):
             if not read(document).strip():
@@ -296,6 +314,123 @@ def download_packages(api, artifact_id, destination, version):
     return {"packages": [str(destination / name) for name in sorted(packages)]}
 
 
+def retain_packages(api, *, run_id, run_attempt, commit, destination, version, staging_dir=None):
+    positive_id(run_id, "run id")
+    positive_id(run_attempt, "run attempt")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise CandidateError("commit must be a complete Git commit ID")
+    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
+        raise CandidateError("invalid package version")
+    destination = Path(destination)
+    if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+        raise CandidateError("package destination must be absent or empty")
+    wheel_name = f"dispatcher_sdk-{version}-py3-none-any.whl"
+    sdist_name = f"dispatcher_sdk-{version}.tar.gz"
+    expected = {wheel_name, sdist_name}
+    pattern = re.compile(rf"^candidate-packages-{run_id}-attempt-([1-9][0-9]*)$")
+
+    packages = None
+    chosen_attempt = None
+    source = None
+    if staging_dir is not None:
+        staging_root = Path(staging_dir)
+        if staging_root.is_dir():
+            staged = {}
+            for entry in staging_root.iterdir():
+                match = pattern.fullmatch(entry.name)
+                if match is None:
+                    continue
+                if entry.is_symlink() or not entry.is_dir():
+                    raise CandidateError(f"Unsafe staged candidate directory: {entry.name!r}")
+                attempt_num = int(match.group(1))
+                if attempt_num > run_attempt:
+                    raise CandidateError(
+                        f"Staged candidate attempt {attempt_num} exceeds run attempt {run_attempt}"
+                    )
+                if attempt_num in staged:
+                    raise CandidateError(f"Duplicate staged candidate for attempt {attempt_num}")
+                staged[attempt_num] = entry
+            if staged:
+                chosen_attempt = max(staged)
+                chosen_dir = staged[chosen_attempt]
+                children = list(chosen_dir.iterdir())
+                for child in children:
+                    if child.is_symlink() or not child.is_file():
+                        raise CandidateError(f"Unsafe staged package file: {child.name!r}")
+                names = [child.name for child in children]
+                if len(names) != 2 or set(names) != expected:
+                    raise CandidateError(
+                        "candidate package directory must contain exactly the expected wheel and sdist"
+                    )
+                packages = {child.name: child.read_bytes() for child in children}
+                source = "staging"
+
+    if packages is None:
+        artifacts = api.items(f"actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
+        by_attempt = {}
+        reasons = []
+        for artifact in artifacts:
+            name = text_field(artifact, "name", f"run {run_id} artifact")
+            match = pattern.fullmatch(name)
+            if match is None:
+                continue
+            attempt_num = int(match.group(1))
+            if attempt_num > run_attempt:
+                raise CandidateError(
+                    f"Candidate artifact {name!r} exceeds run attempt {run_attempt}"
+                )
+            artifact_id = positive_id(artifact.get("id"), f"run {run_id} artifact id")
+            if type(artifact.get("expired")) is not bool:
+                raise CandidateError(f"artifact {artifact_id}: missing expired flag")
+            if artifact["expired"]:
+                reasons.append(f"{name}: expired")
+                continue
+            provenance = require_mapping(artifact.get("workflow_run"), f"artifact {artifact_id} workflow run")
+            if (provenance.get("id") != run_id
+                    or text_field(provenance, "head_sha", f"artifact {artifact_id}").lower() != commit.lower()):
+                raise CandidateError(f"artifact {artifact_id}: workflow run provenance mismatch")
+            by_attempt.setdefault(attempt_num, []).append(artifact_id)
+        if not by_attempt:
+            raise CandidateError(
+                f"No eligible candidate-packages artifact for run {run_id}"
+                + (": " + "; ".join(reasons) if reasons else "")
+            )
+        chosen_attempt = max(by_attempt)
+        if len(by_attempt[chosen_attempt]) != 1:
+            raise CandidateError(
+                f"Duplicate candidate-packages artifacts for run {run_id} attempt {chosen_attempt}"
+            )
+        artifact_id = by_attempt[chosen_attempt][0]
+        try:
+            with zipfile.ZipFile(io.BytesIO(api.archive(artifact_id))) as archive:
+                names = archive.namelist()
+                for name in names:
+                    safe_member(name)
+                if len(names) != 2 or set(names) != expected:
+                    raise CandidateError(
+                        "candidate artifact must contain exactly the expected wheel and sdist"
+                    )
+                packages = {name: archive.read(name) for name in names}
+        except (zipfile.BadZipFile, tarfile.TarError, KeyError, UnicodeError, ValueError, EOFError) as exc:
+            raise CandidateError(f"Invalid candidate package archive: {exc}") from exc
+        source = "api"
+
+    try:
+        check_wheel(packages[wheel_name], version)
+        check_sdist(packages[sdist_name], version)
+    except (zipfile.BadZipFile, tarfile.TarError, KeyError, UnicodeError, ValueError, EOFError) as exc:
+        raise CandidateError(f"Invalid candidate package archive: {exc}") from exc
+
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, data in packages.items():
+        (destination / name).write_bytes(data)
+    return {
+        "attempt_source": chosen_attempt,
+        "packages": [str(destination / name) for name in sorted(packages)],
+        "source": source,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -309,13 +444,37 @@ def main(argv=None):
     download.add_argument("--artifact-id", required=True, type=int)
     download.add_argument("--destination", required=True)
     download.add_argument("--version", required=True)
+    retain = commands.add_parser("retain")
+    retain.add_argument("--repository", required=True)
+    retain.add_argument("--run-id", required=True, type=int)
+    retain.add_argument("--run-attempt", required=True, type=int)
+    retain.add_argument("--commit", required=True)
+    retain.add_argument("--destination", required=True)
+    retain.add_argument("--pyproject", default="pyproject.toml")
+    retain.add_argument("--staging-dir")
     args = parser.parse_args(argv)
     try:
         api = GitHub(args.repository)
         if args.command == "find":
             result = find_candidate(api, args.commit, exclude_run=args.exclude_run, required=args.require)
-        else:
+        elif args.command == "download":
             result = download_packages(api, args.artifact_id, args.destination, args.version)
+        else:
+            pyproject = Path(args.pyproject)
+            try:
+                pyproject_text = pyproject.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise CandidateError(f"cannot read {pyproject}: {exc}") from exc
+            version = read_pyproject_version(pyproject_text, str(pyproject))
+            result = retain_packages(
+                api,
+                run_id=args.run_id,
+                run_attempt=args.run_attempt,
+                commit=args.commit,
+                destination=args.destination,
+                version=version,
+                staging_dir=args.staging_dir,
+            )
     except CandidateError as exc:
         print(str(exc), file=sys.stderr)
         return 1

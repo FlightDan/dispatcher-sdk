@@ -8,20 +8,26 @@ The workflow uses the repository's temporary GitHub token.
    `0.7.2` must agree with its wheel metadata and source distribution.
 2. Fix known defects, complete independent review and necessary local validation,
    then push the final candidate. Keep all sixteen platform/Python environments.
-   Each executes the complete installed suite once, plus packaging, public/native
-   acceptance, typing, docs, examples and six independent restart consumers.
+   Across its duration-balanced shards (two shards per Linux environment and
+   four shards per Windows environment), each environment executes the complete
+   installed suite once, plus packaging, public/native acceptance, typing, docs,
+   examples and six independent restart consumers.
 3. Review the entire matrix's original logs, applicable skips and retained
-   evidence. The Ubuntu x64 Python 3.12 packaging harness exports its actual
-   sdist and rebuilt, installed wheel only after its assertions succeed. CI
-   retains them as `release-packages-RUN_ID-RUN_ATTEMPT`; do not rebuild them for
-   publication. The source archive follows `MANIFEST.in` and contains public
-   SDK source, docs, tests, examples and historical provenance metadata.
+   evidence. The Ubuntu x64 Python 3.12 primary shard exports its actual sdist
+   and rebuilt, installed wheel as `candidate-packages-RUN_ID-attempt-RUN_ATTEMPT`
+   only after its assertions succeed, and the `package` job retains those exact
+   files as `release-packages-RUN_ID-RUN_ATTEMPT` once every matrix shard and
+   the history scan succeed (including across partial failed-job reruns); do not
+   rebuild them for publication. The source archive follows `MANIFEST.in` and
+   contains public SDK source, docs, tests, examples and historical provenance
+   metadata.
 4. Integrate the validated commit into `main`, preferably by a fast
    forward. Preserve existing branches/tags and use no force push. CI admission
-   reuses a previous same-commit run only when its latest attempt has all sixteen
-   matrix jobs and the history scan successful, and its original package artifact
-   is available. Skipped or partial attempts cannot qualify. An API error fails
-   visibly. Internal PRs use their existing push CI; forks validate their merge.
+   reuses a previous same-commit run only when its latest attempt has all sharded
+   matrix jobs, the history scan and package retention successful, and its
+   original package artifact is available. Skipped or partial attempts cannot
+   qualify. An API error fails visibly. Internal PRs use their existing push CI;
+   forks validate their merge.
 5. Push the version tag (for example, `v0.7.2`) at that validated commit. The
    release workflow requires the
    matching formal version, the complete original CI and its immutable artifact

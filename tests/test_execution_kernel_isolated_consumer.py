@@ -129,6 +129,13 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
         return completed
 
     def test_kernel_only_wheel_restarts_with_just_path_and_handler(self) -> None:
+        from tests._suite_shards import parse_shard_spec
+
+        raw_shard = os.environ.get("SDK_INSTALLED_SUITE_SHARD")
+        parsed_shard = parse_shard_spec(raw_shard)
+        is_primary_shard = parsed_shard is None or parsed_shard[0] == 1
+        if os.environ.get("SDK_RELEASE_PACKAGE_DIR") and not is_primary_shard:
+            raise RuntimeError("SDK_RELEASE_PACKAGE_DIR requires an unsharded or primary-shard run")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             distribution = root / "distribution"
@@ -216,24 +223,25 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
             if evidence_parent:
                 Path(evidence_parent).mkdir(parents=True, exist_ok=True)
             evidence = Path(tempfile.mkdtemp(prefix="sdk-observability-consumer-", dir=evidence_parent))
-            public_consumer = root / "public-consumer"
-            public_consumer.mkdir()
-            script = public_consumer / "sdk_observability_acceptance.py"
-            shutil.copy2(ROOT / "examples" / script.name, script)
-            print("sdk_observability_consumer_artifact=" + str(evidence), flush=True)
-            self._run([str(interpreter), str(script), "--evidence-dir", str(evidence)],
-                      cwd=public_consumer, timeout=180)
-            summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
-            environment_record = json.loads((evidence / "environment.json").read_text(encoding="utf-8"))
-            self.assertTrue(summary["passed"])
-            self.assertEqual(summary["scenarios"], ["success", "failure", "budget", "silence", "cleanup"])
-            self.assertTrue(Path(environment_record["sdk_import"]).is_relative_to(virtualenv))
-            if sys.platform == "linux" or os.name == "nt":
-                supervisor_example = public_consumer / "managed_stall_supervisor.py"
-                shutil.copy2(ROOT / "examples" / supervisor_example.name, supervisor_example)
-                self._run([str(interpreter), str(supervisor_example), "--evidence-dir",
-                           str(evidence / "managed-stall-example" / "workspace")], cwd=public_consumer,
-                          timeout=75, evidence_directory=evidence / "managed-stall-example")
+            if is_primary_shard:
+                public_consumer = root / "public-consumer"
+                public_consumer.mkdir()
+                script = public_consumer / "sdk_observability_acceptance.py"
+                shutil.copy2(ROOT / "examples" / script.name, script)
+                print("sdk_observability_consumer_artifact=" + str(evidence), flush=True)
+                self._run([str(interpreter), str(script), "--evidence-dir", str(evidence)],
+                          cwd=public_consumer, timeout=180)
+                summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
+                environment_record = json.loads((evidence / "environment.json").read_text(encoding="utf-8"))
+                self.assertTrue(summary["passed"])
+                self.assertEqual(summary["scenarios"], ["success", "failure", "budget", "silence", "cleanup"])
+                self.assertTrue(Path(environment_record["sdk_import"]).is_relative_to(virtualenv))
+                if sys.platform == "linux" or os.name == "nt":
+                    supervisor_example = public_consumer / "managed_stall_supervisor.py"
+                    shutil.copy2(ROOT / "examples" / supervisor_example.name, supervisor_example)
+                    self._run([str(interpreter), str(supervisor_example), "--evidence-dir",
+                               str(evidence / "managed-stall-example" / "workspace")], cwd=public_consumer,
+                              timeout=75, evidence_directory=evidence / "managed-stall-example")
 
             installed_suite = root / "installed-suite"
             shutil.copytree(ROOT / "tests", installed_suite / "tests",
@@ -318,11 +326,8 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                     discovered = suite.countTestCases()
                     shard = os.environ.get("SDK_INSTALLED_SUITE_SHARD")
                     if shard:
-                        if shard not in {"1", "2"}:
-                            raise ValueError("invalid installed-suite shard: " + shard)
-                        # Discovery returns module suites in sorted path order.
-                        # Keep each module's fixtures together on one runner.
-                        suite = unittest.TestSuite(list(suite)[int(shard) - 1::2])
+                        from tests._suite_shards import partition_suite
+                        suite = partition_suite(suite, shard, os_name=os.name)
                     if suite.countTestCases() == 0:
                         raise RuntimeError("installed test discovery returned no tests")
                     progress("suite_started", pid=os.getpid(),
@@ -347,6 +352,9 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                       # FULL durability fixtures; it needs its own suite budget.
                       cwd=installed_suite, timeout=2700,
                       evidence_directory=evidence / "installed-suite", observe_pipes=True)
+
+            if not is_primary_shard:
+                return
 
             consumer = root / "consumer.py"
             consumer.write_text(
