@@ -111,11 +111,11 @@ class KnowledgeStore:
             self._bootstrap_schema()
             self._initialized = True
 
-    def _validate_path_security(self, *, create: bool = False) -> None:
+    def _validate_path_security(self, *, create: bool = False, write: bool = True) -> None:
         if os.path.islink(self.path):
             raise PermissionError("knowledge store path cannot be a symlink")
         if os.name == "posix":
-            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            flags = (os.O_RDWR if write else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             if create:
                 flags |= os.O_CREAT
             try:
@@ -182,7 +182,7 @@ class KnowledgeStore:
     @contextmanager
     def _readonly(self):
         self._ensure_initialized()
-        self._validate_path_security(create=False)
+        self._validate_path_security(create=False, write=False)
         db = sqlite3.connect(self.path, timeout=5)
         try:
             db.execute("PRAGMA trusted_schema = OFF")

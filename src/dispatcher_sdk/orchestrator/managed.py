@@ -725,9 +725,9 @@ class ManagedRunMixin:
                 return existing
         source_projection = clone(state["application_state"])
         target_projection = clone(migrate(clone(source_projection), clone(frozen_revision)))
-        limit = getattr(self, "_max_application_state_bytes", 65536)
-        if limit is not None and len(canonical(target_projection).encode("utf-8")) > limit:
+        if len(canonical(target_projection).encode("utf-8")) > 65536:
             raise OrchestrationError("target revision projection exceeds the bounded limit")
+        check_application_state_size(target_projection, getattr(self, "_max_application_state_bytes", None))
         if len(canonical({"declaration": json.loads(declaration), "source": source_projection,
                           "target": target_projection}).encode("utf-8")) > 384 * 1024:
             raise OrchestrationError("revision decision exceeds the bounded limit")

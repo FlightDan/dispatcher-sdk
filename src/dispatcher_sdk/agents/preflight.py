@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 from typing import Any, Literal
 
 from .spec import AgentConfigurationError, ApplicationSpec
@@ -185,7 +186,7 @@ def _probe_lock_held(lock_path: Path) -> bool:
         # OPEN_EXISTING (3): never creates a file during preflight.
         handle = create(str(lock_path), 0xC0000000, 0x1 | 0x2, None, 3, 0x80 | 0x00200000, None)
         if handle == ctypes.c_void_p(-1).value:
-            return False
+            return bool(getattr(ctypes, "get_last_error")() == 32)
         try:
             ov = _Overlapped()
             if not lock_ex(handle, 0x1 | 0x2, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(ov)):
@@ -198,12 +199,10 @@ def _probe_lock_held(lock_path: Path) -> bool:
 
 
 def _resolve_binary(binary: str) -> str | None:
-    if os.path.sep in binary or (os.path.altsep and os.path.altsep in binary):
-        candidate = Path(binary)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate.resolve())
-        return None
-    return shutil.which(binary)
+    resolved = shutil.which(binary)
+    if resolved is not None:
+        return str(Path(resolved).resolve())
+    return None
 
 
 def run_preflight(
@@ -358,19 +357,20 @@ def run_preflight(
 
     # 2. Environment checks for native OpenCode runtime.
     if check_env and _is_native_opencode_adapter(adapter):
-        if os.name not in ("posix", "nt"):
+        if not ((os.name == "posix" and sys.platform.startswith("linux")) or os.name == "nt"):
             diagnostics.append(
                 DiagnosticItem(
                     code="ENV_PLATFORM_UNSUPPORTED",
                     severity="error",
-                    message=f"native agent execution is not supported on platform {os.name!r}",
+                    message=f"native agent execution with durable cleanup requires Linux or Windows (got {sys.platform!r})",
                     path="runtime.platform",
-                    help="Run on Linux, macOS, or Windows, or supply a custom RuntimeAdapter.",
+                    help="Run on Linux or Windows, or supply a custom RuntimeAdapter.",
                 )
             )
 
         binary = (
             opencode_binary
+            or (getattr(adapter, "executable", None) if adapter is not None else None)
             or (getattr(adapter, "binary", None) if adapter is not None else None)
             or "opencode"
         )

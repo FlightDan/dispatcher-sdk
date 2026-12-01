@@ -786,7 +786,8 @@ class ObservationJournal:
                                 raise
                             entry["conn"] = conn
                             entry["stamp"] = stamp
-                        broken = False
+                        if depth == 0:
+                            entry["broken"] = False
                         entry["depth"] = depth + 1
                         try:
                             if depth == 0:
@@ -819,12 +820,14 @@ class ObservationJournal:
                             budget.check()
                             yield conn, budget
                         except BaseException:
-                            broken = True
+                            entry["broken"] = True
                             raise
                         finally:
                             new_depth = int(entry.get("depth", 1)) - 1
                             entry["depth"] = new_depth
                             if new_depth == 0:
+                                broken = bool(entry.get("broken"))
+                                entry["broken"] = False
                                 try:
                                     InspectionBudget.clear(conn)
                                 except Exception:

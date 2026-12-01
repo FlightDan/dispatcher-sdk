@@ -1940,11 +1940,13 @@ class RuntimeHost:
                 accepts_deadline = False
                 try:
                     sig = inspect.signature(close_hook)
+                    deadline_param = sig.parameters.get("deadline")
                     accepts_deadline = (
-                        "deadline" in sig.parameters
-                        or any(
-                            param.kind is inspect.Parameter.VAR_KEYWORD
-                            for param in sig.parameters.values()
+                        deadline_param is not None
+                        and deadline_param.kind
+                        in (
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            inspect.Parameter.KEYWORD_ONLY,
                         )
                     )
                 except (ValueError, TypeError):

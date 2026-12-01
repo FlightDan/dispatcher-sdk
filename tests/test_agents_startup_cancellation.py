@@ -125,7 +125,7 @@ class StartupCancellationTests(unittest.TestCase):
             )
             self.assertLess(time.monotonic() - start, .5)
             writer.rollback()
-            self.store._pool.close()
+            self.store._pool.close_idle()
             writer.execute('PRAGMA locking_mode=EXCLUSIVE')
             writer.execute('BEGIN IMMEDIATE')
             writer.execute('UPDATE agent_requests SET cancel_requested=1 WHERE invocation_id=?', (identity,))

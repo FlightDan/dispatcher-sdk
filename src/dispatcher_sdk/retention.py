@@ -1892,6 +1892,7 @@ def prune_storage_lifecycle(
             if protected_agent_execution_ids:
                 eligible = [eid for eid in eligible if eid not in protected_agent_execution_ids]
             settled_ids = [eid for eid in eligible if eid != anchor_exec]
+            blocked_all: set[str] = set()
             if eligible:
                 if "kernel_budget_sample_receipts" in tables:
                     for start in range(0, len(eligible), 256):
@@ -1950,6 +1951,7 @@ def prune_storage_lifecycle(
                                     ).fetchall()
                                 }
                                 if blocked:
+                                    blocked_all.update(blocked)
                                     exec_delete = [eid for eid in exec_delete if eid not in blocked]
                             if exec_delete:
                                 ep = ",".join("?" for _ in exec_delete)
@@ -2003,6 +2005,8 @@ def prune_storage_lifecycle(
                                     exec_delete,
                                 )
                                 removed["kernel_executions"] += max(0, cur_e.rowcount)
+            if blocked_all:
+                settled_ids = [eid for eid in settled_ids if eid not in blocked_all]
             if prune_terminal_executions:
                 if "kernel_initial_admission_bindings" in tables and "kernel_run_controls" in tables:
                     connection.execute(

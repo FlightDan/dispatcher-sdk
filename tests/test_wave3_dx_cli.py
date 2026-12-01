@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -798,6 +799,39 @@ class Wave3CliTests(unittest.TestCase):
             self.assertEqual(upg["from_version"], 1)
             self.assertEqual(upg["version"], 2)
             self.assertGreaterEqual(upg["indexes_created"], 11)
+
+    def test_preflight_darwin_platform_opencode_executable_and_cli_json_config_error(self):
+        spec = ApplicationSpec({"agent": {}}, defaults={"runtime": {"model": "local/test"}})
+
+        # OpenCodeAdapter(executable=...) must be checked rather than falling back to 'opencode'.
+        custom_adapter = OpenCodeAdapter(executable="/definitely/missing/opencode-custom")
+        diags = run_preflight(spec, adapter=custom_adapter, check_state_dir=False)
+        missing = [d for d in diags if d.code == "ENV_BINARY_MISSING"]
+        self.assertEqual(len(missing), 1)
+        self.assertIn("/definitely/missing/opencode-custom", missing[0].message)
+
+        # Using an existing executable (sys.executable) passes binary check.
+        ok_adapter = OpenCodeAdapter(executable=sys.executable)
+        ok_diags = run_preflight(spec, adapter=ok_adapter, check_state_dir=False)
+        self.assertEqual([d for d in ok_diags if d.code == "ENV_BINARY_MISSING"], [])
+
+        # macOS ('darwin') is unsupported by native OpenCodeAdapter cleanup and must be flagged.
+        with patch.object(sys, "platform", "darwin"):
+            mac_diags = run_preflight(spec, adapter=ok_adapter, check_state_dir=False)
+        self.assertIn("ENV_PLATFORM_UNSUPPORTED", {d.code for d in mac_diags})
+
+        # Invalid YAML with --json emits machine-readable JSON on stdout with exit code 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.yaml"
+            bad.write_text("not: [valid: yaml", encoding="utf-8")
+            for subcmd in (["run", "--json", "-f", str(bad), "hi"], ["doctor", "--json", "-f", str(bad)]):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cli_main(subcmd)
+                self.assertEqual(rc, 2)
+                payload = json.loads(out.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["code"], "CFG_INVALID")
 
 
 if __name__ == "__main__":

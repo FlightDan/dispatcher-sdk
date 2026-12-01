@@ -32,6 +32,7 @@ from .cancellation import CancellationRecoveryReport, inspect_cancellation
 
 
 _UNSET = object()
+_DEFAULT_DIGEST = digest
 _OperationInput = TypeVar("_OperationInput", bound=Operation | dict[str, Any])
 
 # A failed close must not discard the exact Runtime owner. Entries are kept
@@ -574,13 +575,16 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             app_canonical = canonical(application_state)
             app_bytes = len(app_canonical.encode("utf-8"))
             app_cloned = json.loads(app_canonical)
-            parts = []
-            for key in sorted((*request.keys(), "application_state")):
-                if key == "application_state":
-                    parts.append('"application_state":' + app_canonical)
-                else:
-                    parts.append(canonical(key) + ":" + canonical(request[key]))
-            fingerprint = hashlib.sha256(("{" + ",".join(parts) + "}").encode()).hexdigest()
+            if digest is _DEFAULT_DIGEST:
+                parts = []
+                for key in sorted((*request.keys(), "application_state")):
+                    if key == "application_state":
+                        parts.append('"application_state":' + app_canonical)
+                    else:
+                        parts.append(canonical(key) + ":" + canonical(request[key]))
+                fingerprint = hashlib.sha256(("{" + ",".join(parts) + "}").encode()).hexdigest()
+            else:
+                fingerprint = digest({**request, "application_state": app_cloned})
         else:
             fingerprint = digest(request)
 

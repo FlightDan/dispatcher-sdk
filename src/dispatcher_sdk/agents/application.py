@@ -432,7 +432,7 @@ class AgentRun:
             )
             with self.app._wait_iteration(end), _batch_read_scope(getattr(self.app, "store", None)):
                 if (
-                    type(self.app)._pump is _BASE_APP_PUMP
+                    getattr(type(self.app), "_pump", None) is _BASE_APP_PUMP
                     and "_pump" not in vars(self.app)
                 ):
                     self.app._pump(_coalesce=True)
@@ -1602,7 +1602,7 @@ class AgentApp:
             return self.triggers_status()
 
     def __getattr__(self, name: str) -> AgentHandle:
-        if name.startswith("_"):
+        if name.startswith("_") or "spec" not in self.__dict__:
             raise AttributeError(name)
         try:
             return self.agent(name)
@@ -1921,7 +1921,12 @@ class AgentApp:
         return diagnostics
 
     def _resolve_invoke_target(self, name: Any, input: Any) -> tuple[str, Any]:
-        agents = self.spec.to_dict()["agents"]
+        spec = self.__dict__.get("spec")
+        if spec is None:
+            if not isinstance(name, str):
+                raise AgentConfigurationError("agent name must be a string")
+            return name, input
+        agents = spec.to_dict()["agents"]
         if name is None:
             if len(agents) == 1:
                 return next(iter(agents)), input
@@ -3186,9 +3191,11 @@ class AgentApp:
         local resource owner, and all native/resource ownership receipts are
         verified clean/released.
         """
-        if self.store is None:
+        store = self.__dict__.get("store")
+        state_dir = self.__dict__.get("state_dir")
+        if store is None or state_dir is None:
             return 0
-        invocations_dir = self.state_dir / "invocations"
+        invocations_dir = state_dir / "invocations"
         if not invocations_dir.is_dir() or invocations_dir.is_symlink():
             return 0
         try:
@@ -3709,13 +3716,55 @@ class AgentApp:
                                 raise BudgetError("invocation authority or deadline ended")
                             try:
                                 result = self.adapter.execute(request, context)
-                            except Exception:
+                            except Exception as step_exc:
+                                from .native_ownership import NativeCleanupUnknownError
+                                from .opencode import (
+                                    OpenCodeUnknownResultError,
+                                    _NativeCleanupErrors,
+                                    _ProxyCleanupErrors,
+                                    _ReaderCleanupErrors,
+                                )
+                                from .proxy import ProxyCleanupUnknownError
+                                from .tools import ToolCleanupUnknownError
+                                if isinstance(
+                                    step_exc,
+                                    (
+                                        NativeCleanupUnknownError,
+                                        ProxyCleanupUnknownError,
+                                        ToolCleanupUnknownError,
+                                        ResourceCleanupUnknownError,
+                                        OpenCodeUnknownResultError,
+                                        OpenCodePrelaunchError,
+                                        OpenCodePrelaunchCancelledError,
+                                        _NativeCleanupErrors,
+                                        _ProxyCleanupErrors,
+                                        _ReaderCleanupErrors,
+                                    ),
+                                ):
+                                    raise
                                 retry_reason = context._consume_step_retry()
-                                if retry_reason is None:
+                                if (
+                                    retry_reason is None
+                                    or context._authority_cancelled()
+                                    or time.time() >= row["deadline"]
+                                    or any(
+                                        op["state"] not in {"cleaned", "not_launched"}
+                                        for op in self.native_ownership.for_invocation(invocation_id)
+                                    )
+                                ):
                                     raise
                                 result = None
                             else:
                                 retry_reason = context._consume_step_retry()
+                                if retry_reason is not None and (
+                                    context._authority_cancelled()
+                                    or time.time() >= row["deadline"]
+                                    or any(
+                                        op["state"] not in {"cleaned", "not_launched"}
+                                        for op in self.native_ownership.for_invocation(invocation_id)
+                                    )
+                                ):
+                                    retry_reason = None
                             if retry_reason is not None:
                                 feedback = {"supervision_retry": retry_reason}
                                 step += 1
@@ -3832,7 +3881,10 @@ class AgentApp:
                         exc.diagnostic_error = diagnostic_error
                     raise
                 self.store.diagnostic(invocation_id, diagnostic)
-                if isinstance(exc, OpenCodeStartupError) and step == 0:
+                if isinstance(exc, OpenCodeStartupError) and step == 0 and all(
+                    op["state"] in {"cleaned", "not_launched"}
+                    for op in self.native_ownership.for_invocation(invocation_id)
+                ):
                     return {"outcome": "failed", "failure": {"code": "runtime_startup_failed", "type": type(exc).__name__}}
                 if (isinstance(exc, (OpenCodeConfigurationError, OpenCodePermissionError))
                         or isinstance(exc, OpenCodeError) and exc.error_type is not None):

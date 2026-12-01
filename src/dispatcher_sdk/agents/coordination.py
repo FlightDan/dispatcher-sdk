@@ -393,7 +393,13 @@ class RunCoordination:
                     "request_id": request_id,
                 }
                 call_deadline = None if timeout_seconds is None else time.time() + timeout_seconds
-                response = self.admit(caller, name, admit_args, timeout_seconds=timeout_seconds)
+                response = self.admit(
+                    caller,
+                    name,
+                    admit_args,
+                    timeout_seconds=timeout_seconds,
+                    deadline=call_deadline,
+                )
                 if name == "agent_send":
                     return response
                 remaining = None if call_deadline is None else max(0.0, call_deadline - time.time())
@@ -530,7 +536,7 @@ class RunCoordination:
         return plan, definition, config, root, action
 
     def admit(self, caller, name, arguments, *, group_id=None, source_group_id=None, bindings=None, round=None,
-              namespace="ordinary", route=None, timeout_seconds=None):
+              namespace="ordinary", route=None, timeout_seconds=None, deadline=None):
         """Persist a child intent under the actual caller's ordinary effect."""
         from .tools import ToolCallError
         app, row = self.app, caller.row
@@ -566,7 +572,9 @@ class RunCoordination:
         def persist():
             key_prefix = "call:" if namespace == "ordinary" else "route-child:"
             child_deadline = min(row["deadline"], root["deadline"])
-            if timeout_seconds is not None:
+            if deadline is not None:
+                child_deadline = min(child_deadline, float(deadline))
+            elif timeout_seconds is not None:
                 child_deadline = min(child_deadline, time.time() + float(timeout_seconds))
             target = app.store.node(root, key=key_prefix + row["invocation_id"] + ":" + request_id,
                 agent=role, config=config, input=arguments["input"], prompt=definition["prompt"], bindings=[] if bindings is None else bindings,

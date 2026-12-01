@@ -426,6 +426,55 @@ class ContentCodecTests(unittest.TestCase):
         with self.assertRaisesRegex(ContentIntegrityError, "canonically ordered"):
             decode_value(self.connection, bad_root)
 
+    def test_overflow_float_literal_rejected_and_deep_chunked_round_trip(self):
+        from dispatcher_sdk import retention
+        from dispatcher_sdk.content import _decode_plain_json
+        from dispatcher_sdk.orchestrator.store import SCHEMA, execute_schema, initialize_storage_tracking
+
+        # Overflowing float literals must never bypass strict finite JSON checks.
+        for bad_json in ("1e1000", "-1e1000", "[1e500]", '{"x":1e400}'):
+            with self.assertRaises(ContentIntegrityError):
+                decode_value(self.connection, bad_json)
+            with self.assertRaises(ContentIntegrityError):
+                _decode_plain_json(bad_json)
+
+        # Small-count list with large inline items (>64 KiB total) must still chunk.
+        inline_conn = sqlite3.connect(":memory:")
+        self.addCleanup(inline_conn.close)
+        inline_conn.executescript(CONTENT_SCHEMA)
+        items19 = ["x" * 3500 for _ in range(19)]
+        enc19 = encode_value(inline_conn, items19)
+        self.assertEqual(decode_value(inline_conn, enc19), items19)
+        max_obj_bytes = inline_conn.execute(
+            "SELECT MAX(length(CAST(encoded AS BLOB))) FROM sdk_content_objects"
+        ).fetchone()[0]
+        self.assertLessEqual(max_obj_bytes, 65536)
+
+        # Deeply nested (depth 99) 2-level chunked list must encode, decode, and pass retention scan.
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        execute_schema(db, SCHEMA)
+        initialize_storage_tracking(db)
+        val = [0] * 140_000
+        for _ in range(98):
+            val = [val]
+        enc_deep = encode_value(db, val)
+        dec_deep = decode_value(db, enc_deep)
+        cur = dec_deep
+        for _ in range(98):
+            self.assertEqual(len(cur), 1)
+            cur = cur[0]
+        self.assertEqual(len(cur), 140_000)
+        db.execute("INSERT INTO sdk_runs(run_id, revision, state) VALUES ('r-deep', 1, 'running')")
+        db.execute(
+            "INSERT INTO sdk_run_items(run_id, section, item_key, value) "
+            "VALUES ('r-deep', 'root', 'application_state', ?)",
+            (enc_deep,),
+        )
+        scanner = retention._Scanner(db, None, byte_limit=None)
+        meta, reachable = retention._scan_content_reachability(db, scanner, set(), set())
+        self.assertEqual(set(meta), reachable)
+
 
 if __name__ == "__main__":
     unittest.main()

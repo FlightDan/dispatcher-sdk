@@ -233,7 +233,8 @@ class SupervisorSchemaUpgradeTests(unittest.TestCase):
                 db.execute("UPDATE kernel_clock SET event_sequence=1")
             with maintenance_lease(source, "test", "upgrade") as lease:
                 report = upgrade_storage(source, target, lease=lease)
-            self.assertEqual((report["source_version"], report["target_version"]), (8, 19))
+            from dispatcher_sdk.execution_kernel._sqlite_schema import KERNEL_STORAGE_SCHEMA_VERSION
+            self.assertEqual((report["source_version"], report["target_version"]), (8, KERNEL_STORAGE_SCHEMA_VERSION))
             with contextlib.closing(sqlite3.connect(source)) as db, db:
                 self.assertEqual(db.execute("SELECT schema_version FROM kernel_schema_meta").fetchone()[0], 8)
                 source_execution = db.execute("SELECT * FROM kernel_executions").fetchall()

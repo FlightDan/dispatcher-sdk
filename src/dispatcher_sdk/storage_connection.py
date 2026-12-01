@@ -653,10 +653,10 @@ class SQLiteWALPool:
                     truncate=truncate,
                 )
 
-    def close(self) -> None:
-        """Close the persistent writer connection and all pooled reader connections."""
+    def _close_pooled_connections(self, *, mark_closed: bool) -> None:
         with self._pool_lock:
-            self._closed = True
+            if mark_closed:
+                self._closed = True
             entries = list(self._readers.values())
             for entry in entries:
                 entry["closed"] = True
@@ -684,6 +684,8 @@ class SQLiteWALPool:
                 if lock is not None:
                     lock.release()
         with self._write_lock:
+            if self._writer_depth != 0:
+                return
             conn = self._writer_conn
             if conn is not None:
                 try:
@@ -700,3 +702,11 @@ class SQLiteWALPool:
                         self._writer_conn = None
                         self._writer_stamp = None
                         self._writer_busy_ms = None
+
+    def close_idle(self) -> None:
+        """Close idle pooled connections while keeping the pool open for subsequent operations."""
+        self._close_pooled_connections(mark_closed=False)
+
+    def close(self) -> None:
+        """Close the persistent writer connection and all pooled reader connections."""
+        self._close_pooled_connections(mark_closed=True)

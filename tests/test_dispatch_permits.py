@@ -338,18 +338,24 @@ class CrossStorePauseTests(ManagedKernelGateTests):
         self.assertEqual(policy_result["kernel_receipt"], budget_policy)
 
     def test_bounded_projection_stream_reads_reference_nodes(self):
+        from dispatcher_sdk.content import _object_digest
         from dispatcher_sdk.orchestrator.projection_stream import iter_application_projection
         self.sdk.create_run("one", command_id="create")
-        value = "a" * 40000
+        first_value = "a" * 40000
+        second_value = "b" * 40000
         with self.sdk._transaction() as connection:
-            for key in ("first", "second"):
+            refs = []
+            for value in (first_value, second_value):
+                encoded_obj = json.dumps(["string", value], separators=(",", ":"))
+                digest_key = _object_digest(encoded_obj)
                 connection.execute("INSERT INTO sdk_content_objects VALUES(?,?,?)",
-                                   (key, json.dumps(["string", value]), len(value) + 2))
-            root = ["list", [["ref", "first", len(value) + 2], ["ref", "second", len(value) + 2]]]
+                                   (digest_key, encoded_obj, len(value) + 2))
+                refs.append(["ref", digest_key, len(value) + 2])
+            root = ["list", refs]
             connection.execute("UPDATE sdk_run_items SET value=? WHERE run_id='one' AND section='root' AND item_key='application_state'",
-                               ("sdk-content-v1:" + json.dumps(root),))
+                               ("sdk-content-v1:" + json.dumps(root, separators=(",", ":")),))
         fragments = list(iter_application_projection(self.sdk, "one", expected_revision=0, max_node_bytes=65536))
-        self.assertEqual(json.loads("".join(fragments)), [value, value])
+        self.assertEqual(json.loads("".join(fragments)), [first_value, second_value])
         with self.assertRaisesRegex(OrchestrationError, "node budget"):
             list(iter_application_projection(self.sdk, "one", expected_revision=0, max_node_bytes=1024))
 

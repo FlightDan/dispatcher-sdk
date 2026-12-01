@@ -1757,6 +1757,10 @@ class SettlementJournal:
                         raise
                     mode = "ro"
                     connection = _open_mode("ro")
+                except BaseException:
+                    if connection is not None:
+                        _close_candidate(connection)
+                    raise
             else:
                 connection = _open_mode(mode)
 

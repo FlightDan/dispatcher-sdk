@@ -105,7 +105,7 @@ class AgentStoreCallerDeadlineTests(unittest.TestCase):
                 # block readers; close idle pooled handles first so
                 # PRAGMA locking_mode=EXCLUSIVE + write holds the genuine WAL
                 # exclusive lock until released back to NORMAL.
-                store._pool.close()
+                store._pool.close_idle()
                 writer.execute('PRAGMA locking_mode=EXCLUSIVE')
                 writer.execute('BEGIN IMMEDIATE')
                 writer.execute('DELETE FROM agent_configs WHERE 0')

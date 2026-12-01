@@ -105,6 +105,13 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token}")
+    return value
+
+
 def _dump_trusted_ast(node: Any) -> str:
     """Serialize an already-validated strict JSON AST without pure-Python re-validation."""
     return json.dumps(
@@ -175,11 +182,12 @@ class _Encoder:
         self.active: set[int] = set()
         self.objects: dict[str, tuple[str, int]] = {}
 
-    def build(self, value: Any, depth: int = 0) -> tuple[list[Any], int]:
+    def build(self, value: Any, depth: int = 0) -> tuple[list[Any], int, int]:
         if depth > self.max_depth:
             raise ValueError(f"JSON value exceeds maximum depth {self.max_depth}")
 
         value_type = type(value)
+        ref_height = 0
         if value is None:
             node: list[Any] = ["null"]
             logical_bytes = 4
@@ -198,9 +206,9 @@ class _Encoder:
             node = ["string", value]
             logical_bytes = _canonical_bytes(value)
         elif value_type is list:
-            node, logical_bytes = self._list(value, depth)
+            node, logical_bytes, ref_height = self._list(value, depth)
         elif value_type is dict:
-            node, logical_bytes = self._dict(value, depth)
+            node, logical_bytes, ref_height = self._dict(value, depth)
         else:
             raise ValueError("value must be strict JSON with string object keys")
 
@@ -208,11 +216,11 @@ class _Encoder:
             raise ValueError(
                 f"JSON value is {logical_bytes} bytes; maximum is {self.maximum}"
             )
-        # Keep the deepest logical node inline so a depth-N value never
-        # creates N+1 references that its decoder would reject.
-        if logical_bytes >= self.threshold and depth < self.max_depth:
-            return self._store_object(node, logical_bytes), logical_bytes
-        return node, logical_bytes
+        # Keep the deepest logical node (and chunked trees near max_depth)
+        # inline so total reference-chain depth never exceeds max_depth.
+        if logical_bytes >= self.threshold and depth + 1 + ref_height <= self.max_depth:
+            return self._store_object(node, logical_bytes), logical_bytes, ref_height + 1
+        return node, logical_bytes, ref_height
 
     def _store_object(self, node: list[Any], logical_bytes: int) -> list[Any]:
         encoded = _dump_trusted_ast(node)
@@ -237,8 +245,11 @@ class _Encoder:
             return logical_bytes * 2 + 32
         return logical_bytes + 12
 
-    def _group_chunk_refs(self, tag: str, chunk_refs: list[list[Any]]) -> list[list[Any]]:
-        while len(chunk_refs) > _CHUNK_MAX_REFS:
+    def _group_chunk_refs(
+        self, tag: str, chunk_refs: list[list[Any]], *, max_extra_levels: int
+    ) -> tuple[list[list[Any]], int]:
+        extra = 0
+        while len(chunk_refs) > _CHUNK_MAX_REFS and extra < max_extra_levels:
             next_level: list[list[Any]] = []
             for start in range(0, len(chunk_refs), _CHUNK_MAX_REFS):
                 grp = chunk_refs[start : start + _CHUNK_MAX_REFS]
@@ -247,9 +258,10 @@ class _Encoder:
                     grp_bytes += (ref_node[2] - 2) + (1 if idx else 0)
                 next_level.append(self._store_object([tag, grp], grp_bytes))
             chunk_refs = next_level
-        return chunk_refs
+            extra += 1
+        return chunk_refs, extra
 
-    def _list(self, value: list[Any], depth: int) -> tuple[list[Any], int]:
+    def _list(self, value: list[Any], depth: int) -> tuple[list[Any], int, int]:
         identity = id(value)
         if identity in self.active:
             raise ValueError("value must be finite, acyclic strict JSON")
@@ -257,16 +269,19 @@ class _Encoder:
         try:
             n = len(value)
             if n == 0:
-                return ["list", []], 2
+                return ["list", []], 2, 0
             children: list[list[Any]] = []
             maximum = self.maximum
             next_depth = depth + 1
             build = self.build
+            child_ref_height = 0
             if n <= _CHUNK_TRIGGER_ITEMS:
                 logical_bytes = 2
                 child_sizes: list[int] | None = None
                 for index, item in enumerate(value):
-                    child, child_bytes = build(item, next_depth)
+                    child, child_bytes, c_ref_h = build(item, next_depth)
+                    if c_ref_h > child_ref_height:
+                        child_ref_height = c_ref_h
                     children.append(child)
                     logical_bytes += child_bytes + (1 if index else 0)
                     if logical_bytes > maximum:
@@ -278,23 +293,29 @@ class _Encoder:
                     elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
                         # Switch to tracking sizes only if this small-count list has large inline elements
                         child_sizes = [0] * index + [child_bytes]
-                if (
-                    child_sizes is None
-                    or depth >= self.max_depth
-                    or sum(self._estimate_node_encoded_bytes(c, b) + 1 for c, b in zip(children, child_sizes)) + 16
-                    <= _CHUNK_TARGET_ENCODED_BYTES
-                ):
-                    return ["list", children], logical_bytes
-                # Re-measure exact logical sizes for the prefix before switching
+                available_chunk_levels = self.max_depth - depth - child_ref_height
+                if child_sizes is None or available_chunk_levels < 1:
+                    return ["list", children], logical_bytes, child_ref_height
+                # Re-measure exact logical sizes for the prefix before checking chunk threshold
                 exact_sizes = [
                     c[2] if c[0] == "ref" else (b if b else _node_logical_size(c))
                     for c, b in zip(children, child_sizes)
                 ]
-                return self._chunk_list(children, exact_sizes, logical_bytes)
+                if (
+                    sum(self._estimate_node_encoded_bytes(c, b) + 1 for c, b in zip(children, exact_sizes)) + 16
+                    <= _CHUNK_TARGET_ENCODED_BYTES
+                ):
+                    return ["list", children], logical_bytes, child_ref_height
+                chunk_node, chunk_bytes, chunk_levels = self._chunk_list(
+                    children, exact_sizes, logical_bytes, max_ref_levels=available_chunk_levels
+                )
+                return chunk_node, chunk_bytes, child_ref_height + chunk_levels
             child_sizes_large: list[int] = []
             logical_bytes = 2
             for index, item in enumerate(value):
-                child, child_bytes = build(item, next_depth)
+                child, child_bytes, c_ref_h = build(item, next_depth)
+                if c_ref_h > child_ref_height:
+                    child_ref_height = c_ref_h
                 children.append(child)
                 child_sizes_large.append(child_bytes)
                 logical_bytes += child_bytes + (1 if index else 0)
@@ -302,15 +323,24 @@ class _Encoder:
                     raise ValueError(
                         f"JSON value exceeds maximum size {maximum} bytes"
                     )
-            if depth < self.max_depth:
-                return self._chunk_list(children, child_sizes_large, logical_bytes)
-            return ["list", children], logical_bytes
+            available_chunk_levels = self.max_depth - depth - child_ref_height
+            if available_chunk_levels >= 1:
+                chunk_node, chunk_bytes, chunk_levels = self._chunk_list(
+                    children, child_sizes_large, logical_bytes, max_ref_levels=available_chunk_levels
+                )
+                return chunk_node, chunk_bytes, child_ref_height + chunk_levels
+            return ["list", children], logical_bytes, child_ref_height
         finally:
             self.active.remove(identity)
 
     def _chunk_list(
-        self, children: list[list[Any]], child_sizes: list[int], logical_bytes: int
-    ) -> tuple[list[Any], int]:
+        self,
+        children: list[list[Any]],
+        child_sizes: list[int],
+        logical_bytes: int,
+        *,
+        max_ref_levels: int,
+    ) -> tuple[list[Any], int, int]:
         chunk_refs: list[list[Any]] = []
         cur_items: list[list[Any]] = []
         cur_logical = 2
@@ -331,10 +361,12 @@ class _Encoder:
             cur_items.append(child)
         if cur_items:
             chunk_refs.append(self._store_object(["list", cur_items], cur_logical))
-        chunk_refs = self._group_chunk_refs("list_chunks", chunk_refs)
-        return ["list_chunks", chunk_refs], logical_bytes
+        chunk_refs, extra_levels = self._group_chunk_refs(
+            "list_chunks", chunk_refs, max_extra_levels=max(0, min(_MAX_CHUNK_TREE_DEPTH - 1, max_ref_levels - 1))
+        )
+        return ["list_chunks", chunk_refs], logical_bytes, 1 + extra_levels
 
-    def _dict(self, value: dict[str, Any], depth: int) -> tuple[list[Any], int]:
+    def _dict(self, value: dict[str, Any], depth: int) -> tuple[list[Any], int, int]:
         for key in value:
             if type(key) is not str:
                 raise ValueError("value must be strict JSON with string object keys")
@@ -345,17 +377,20 @@ class _Encoder:
         try:
             n = len(value)
             if n == 0:
-                return ["dict", []], 2
+                return ["dict", []], 2, 0
             entries: list[list[Any]] = []
             maximum = self.maximum
             next_depth = depth + 1
             build = self.build
             sorted_keys = sorted(value)
+            child_ref_height = 0
             if n <= _CHUNK_TRIGGER_ITEMS:
                 logical_bytes = 2
                 entry_sizes: list[int] | None = None
                 for index, key in enumerate(sorted_keys):
-                    child, child_bytes = build(value[key], next_depth)
+                    child, child_bytes, c_ref_h = build(value[key], next_depth)
+                    if c_ref_h > child_ref_height:
+                        child_ref_height = c_ref_h
                     entries.append([key, child])
                     e_bytes = _canonical_bytes(key) + 1 + child_bytes
                     logical_bytes += e_bytes + (1 if index else 0)
@@ -367,26 +402,32 @@ class _Encoder:
                         entry_sizes.append(e_bytes)
                     elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
                         entry_sizes = [0] * index + [e_bytes]
-                if (
-                    entry_sizes is None
-                    or depth >= self.max_depth
-                    or sum(
-                        _canonical_bytes(e[0]) + 5 + self._estimate_node_encoded_bytes(e[1], b)
-                        for e, b in zip(entries, entry_sizes)
-                    )
-                    + 16
-                    <= _CHUNK_TARGET_ENCODED_BYTES
-                ):
-                    return ["dict", entries], logical_bytes
+                available_chunk_levels = self.max_depth - depth - child_ref_height
+                if entry_sizes is None or available_chunk_levels < 1:
+                    return ["dict", entries], logical_bytes, child_ref_height
                 exact_entry_sizes = [
                     b if b else (_canonical_bytes(e[0]) + 1 + (e[1][2] if e[1][0] == "ref" else _node_logical_size(e[1])))
                     for e, b in zip(entries, entry_sizes)
                 ]
-                return self._chunk_dict(entries, exact_entry_sizes, logical_bytes)
+                if (
+                    sum(
+                        _canonical_bytes(e[0]) + 5 + self._estimate_node_encoded_bytes(e[1], b - _canonical_bytes(e[0]) - 1)
+                        for e, b in zip(entries, exact_entry_sizes)
+                    )
+                    + 16
+                    <= _CHUNK_TARGET_ENCODED_BYTES
+                ):
+                    return ["dict", entries], logical_bytes, child_ref_height
+                chunk_node, chunk_bytes, chunk_levels = self._chunk_dict(
+                    entries, exact_entry_sizes, logical_bytes, max_ref_levels=available_chunk_levels
+                )
+                return chunk_node, chunk_bytes, child_ref_height + chunk_levels
             entry_sizes_large: list[int] = []
             logical_bytes = 2
             for index, key in enumerate(sorted_keys):
-                child, child_bytes = build(value[key], next_depth)
+                child, child_bytes, c_ref_h = build(value[key], next_depth)
+                if c_ref_h > child_ref_height:
+                    child_ref_height = c_ref_h
                 entries.append([key, child])
                 e_bytes = _canonical_bytes(key) + 1 + child_bytes
                 entry_sizes_large.append(e_bytes)
@@ -395,15 +436,24 @@ class _Encoder:
                     raise ValueError(
                         f"JSON value exceeds maximum size {maximum} bytes"
                     )
-            if depth < self.max_depth:
-                return self._chunk_dict(entries, entry_sizes_large, logical_bytes)
-            return ["dict", entries], logical_bytes
+            available_chunk_levels = self.max_depth - depth - child_ref_height
+            if available_chunk_levels >= 1:
+                chunk_node, chunk_bytes, chunk_levels = self._chunk_dict(
+                    entries, entry_sizes_large, logical_bytes, max_ref_levels=available_chunk_levels
+                )
+                return chunk_node, chunk_bytes, child_ref_height + chunk_levels
+            return ["dict", entries], logical_bytes, child_ref_height
         finally:
             self.active.remove(identity)
 
     def _chunk_dict(
-        self, entries: list[list[Any]], entry_sizes: list[int], logical_bytes: int
-    ) -> tuple[list[Any], int]:
+        self,
+        entries: list[list[Any]],
+        entry_sizes: list[int],
+        logical_bytes: int,
+        *,
+        max_ref_levels: int,
+    ) -> tuple[list[Any], int, int]:
         chunk_refs: list[list[Any]] = []
         cur_entries: list[list[Any]] = []
         cur_logical = 2
@@ -426,8 +476,10 @@ class _Encoder:
             cur_entries.append(entry)
         if cur_entries:
             chunk_refs.append(self._store_object(["dict", cur_entries], cur_logical))
-        chunk_refs = self._group_chunk_refs("dict_chunks", chunk_refs)
-        return ["dict_chunks", chunk_refs], logical_bytes
+        chunk_refs, extra_levels = self._group_chunk_refs(
+            "dict_chunks", chunk_refs, max_extra_levels=max(0, min(_MAX_CHUNK_TREE_DEPTH - 1, max_ref_levels - 1))
+        )
+        return ["dict_chunks", chunk_refs], logical_bytes, 1 + extra_levels
 
 
 def _node_logical_size(node: list[Any]) -> int:
@@ -491,7 +543,7 @@ def encode_value(
     encoded_limit = _encoded_limit(maximum, requested_encoded)
     depth_limit = _positive_integer(max_depth, "max_depth")
     encoder = _Encoder(threshold, maximum, encoded_limit, depth_limit)
-    root, _ = encoder.build(value)
+    root, _, _ = encoder.build(value)
     root_encoded = _dump_trusted_ast(root)
     root_bytes = _utf8_size_with_limit(root_encoded, encoded_limit)
     if len(CONTENT_PREFIX.encode("utf-8")) + root_bytes > encoded_limit:
@@ -528,7 +580,11 @@ class _Decoder:
                 f"{label} exceeds maximum encoded size {self.encoded_limit} bytes"
             )
         try:
-            node = json.loads(encoded, parse_constant=_reject_json_constant)
+            node = json.loads(
+                encoded,
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+            )
         except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
             raise ContentIntegrityError(f"{label} is not valid encoded content") from exc
         try:
@@ -1023,7 +1079,11 @@ def _decode_internal(
                 f"legacy encoded content exceeds maximum encoded size {encoded_limit} bytes"
             )
         try:
-            value = json.loads(encoded, parse_constant=_reject_json_constant)
+            value = json.loads(
+                encoded,
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+            )
         except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
             raise ContentIntegrityError("legacy value is not valid JSON") from exc
         if not need_size and raw_utf8 * 5 <= maximum and "\\u" not in encoded:
@@ -1067,7 +1127,11 @@ def _decode_plain_json(
             f"legacy encoded content exceeds maximum encoded size {encoded_limit} bytes"
         )
     try:
-        value = json.loads(encoded, parse_constant=_reject_json_constant)
+        value = json.loads(
+            encoded,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
     except (json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
         raise ContentIntegrityError("legacy value is not valid JSON") from exc
     if raw_utf8 * 5 <= maximum and "\\u" not in encoded:

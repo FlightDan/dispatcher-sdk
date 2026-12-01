@@ -6947,7 +6947,7 @@ class InProcessRuntime:
                     if (
                         execution_id is None
                         and self.isolation_mode == "process"
-                        and self._thread_slots is not None
+                        and getattr(self, "_thread_slots", None) is not None
                     ):
                         include_thread = self._has_available_thread_slot(child=targeted_child)
                     revisions = self._accepted_claim_revisions(include_thread=include_thread)

@@ -184,11 +184,15 @@ def _execute_run(args, *, adapter=None):
         _emit_run_error(args, code="INVALID_TIMEOUT", message="timeout must be a finite positive number")
         return 2
 
-    spec = _load_cli_spec(
-        args.file,
-        model=args.model,
-        allow_internal_calls=args.allow_internal_calls,
-    )
+    try:
+        spec = _load_cli_spec(
+            args.file,
+            model=args.model,
+            allow_internal_calls=args.allow_internal_calls,
+        )
+    except AgentConfigurationError as exc:
+        _emit_run_error(args, code="CFG_INVALID", message=str(exc))
+        return 2
     base_dir = Path(args.file).absolute().parent if args.file else Path.cwd()
     effective_adapter = adapter if adapter is not None else OpenCodeAdapter(args.opencode)
 
@@ -347,11 +351,15 @@ def _execute_run(args, *, adapter=None):
 
 
 def _execute_doctor(args, *, adapter=None):
-    spec = _load_cli_spec(
-        args.file,
-        model=args.model,
-        allow_internal_calls=args.allow_internal_calls,
-    )
+    try:
+        spec = _load_cli_spec(
+            args.file,
+            model=args.model,
+            allow_internal_calls=args.allow_internal_calls,
+        )
+    except AgentConfigurationError as exc:
+        _emit_run_error(args, code="CFG_INVALID", message=str(exc))
+        return 2
     base_dir = Path(args.file).absolute().parent if args.file else Path.cwd()
     diagnostics = run_preflight(
         spec,

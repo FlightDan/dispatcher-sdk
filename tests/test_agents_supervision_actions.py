@@ -91,6 +91,29 @@ class SupervisionActionTests(unittest.TestCase):
                 self.assertTrue(recorded[0]["detail"]["applied"])
                 self.assertEqual(app.store.get(inv.invocation_id)["state"], "succeeded")
 
+    def test_cancel_and_retry_never_swallows_cleanup_unknown_error(self):
+        from dispatcher_sdk.agents.application import AgentExecutionError
+        from dispatcher_sdk.agents.native_ownership import NativeCleanupUnknownError
+
+        runs = []
+
+        class FailingCleanupAdapter:
+            def execute(self, request, context):
+                context.charge_turn()
+                runs.append(request.input)
+                deadline = time.monotonic() + 15
+                while not context.cancelled() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                raise NativeCleanupUnknownError("tree cleanup unconfirmed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with AgentApp(_spec(["cancel_and_retry"]), state_dir=directory, adapter=FailingCleanupAdapter()) as app:
+                inv = app.worker("go", request_id="w-unknown")
+                with self.assertRaises(AgentExecutionError):
+                    inv.wait(30)
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(app.store.get(inv.invocation_id)["state"], "recovery_required")
+
 
 if __name__ == "__main__":
     unittest.main()
