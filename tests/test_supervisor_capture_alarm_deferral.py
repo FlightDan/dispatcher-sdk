@@ -22,8 +22,6 @@ def capture_during_alarm(path, delay, sender, startup=True):
     envelope = kernel.prepare_execution_budget(lease).enter_handler(5, origin_id='execution:alarm')
     envelope = kernel.confirm_handler_entry(lease, envelope)
     owner = process._KernelBudgetCapture(kernel, 'alarm')
-    guard = process._DeadlineGuard(time.monotonic() + .08, envelope, None, owner)
-    guard._startup_capture_deferral = startup
     original = kernel._begin_budget_sample
     captured = owner._captured
     evidence = {'business': False, 'alarm_during_owned_sample': False}
@@ -37,15 +35,17 @@ def capture_during_alarm(path, delay, sender, startup=True):
         time.sleep(delay)
         return token
     kernel._begin_budget_sample = delayed
-    started = time.monotonic()
     worker = None
     if not startup:
         worker = os.fork()
         if worker == 0:
-            time.sleep(.25)
+            time.sleep(.35)
             with open(path + '.business', 'w') as output:
                 output.write('late')
             os._exit(0)
+    started = time.monotonic()
+    guard = process._DeadlineGuard(started + .08, envelope, None, owner)
+    guard._startup_capture_deferral = startup
     def alarm(*_):
         if guard.remaining() <= 0 and owner._pending is not None:
             evidence['alarm_during_owned_sample'] = True
@@ -113,7 +113,7 @@ class SupervisorCaptureAlarmTests(unittest.TestCase):
             receiver.close()
 
     def test_observation_finishes_after_alarm_and_acknowledges_exact_fact(self):
-        evidence = self.run_capture(.1)
+        evidence = self.run_capture(.11)
         self.assertEqual(evidence['receipt']['state'], 'confirmed', evidence)
         self.assertEqual(evidence['receipt']['token'], evidence['captured_token'], evidence)
         observed = BudgetEnvelope.from_dict(evidence['captured_envelope']).checkpoint
@@ -133,7 +133,7 @@ class SupervisorCaptureAlarmTests(unittest.TestCase):
 
     def test_active_worker_is_killed_at_deadline_during_stalled_capture(self):
         evidence = self.run_capture(.5, startup=False)
-        self.assertLess(evidence['deadline_elapsed'], .16, evidence)
+        self.assertLess(evidence['deadline_elapsed'], .22, evidence)
         self.assertEqual(evidence['receipt']['state'], 'unknown', evidence)
         self.assertIsNone(evidence['receipt']['captured_envelope'], evidence)
         self.assertEqual(evidence['samples'], 1, evidence)

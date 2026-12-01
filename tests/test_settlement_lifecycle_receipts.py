@@ -198,8 +198,8 @@ class LifecycleReceiptTests(unittest.TestCase):
             identity = {'execution_id': 'job', 'attempt': 0, 'fence': 0}
             kernel.lifecycle_reserve('job', 0, 0, 'p', slots=1)
             kernel.lifecycle_append('p', 'event', 'phase', {})
-            journal.lifecycle_note(identity, 'phase', {}, store_id=store, outbox_sequence=1)
-            kernel.lifecycle_ack(1, 'event')
+            journal.lifecycle_note(identity, 'phase', {}, store_id=store, outbox_sequence=1, timeout_seconds=2)
+            kernel.lifecycle_ack(1, 'event', timeout_seconds=2)
             kernel.lifecycle_finish('p')
             checked, release, outcomes = threading.Event(), threading.Event(), []
             original = journal._kernel_retired_watermark
@@ -222,7 +222,7 @@ class LifecycleReceiptTests(unittest.TestCase):
                 def retire():
                     try:
                         retire_entered.set()
-                        retirement.append(kernel.lifecycle_retire_generation('job', 0, 0))
+                        retirement.append(kernel.lifecycle_retire_generation('job', 0, 0, timeout_seconds=2))
                     except Exception as error:
                         retirement.append(error)
                 retire_worker = threading.Thread(target=retire)
@@ -239,9 +239,9 @@ class LifecycleReceiptTests(unittest.TestCase):
             self.assertFalse(retire_worker.is_alive())
             self.assertIsInstance(outcomes[0], dict)
             self.assertIsInstance(retirement[0], dict)
-            self.assertEqual(journal.prune_lifecycle_notes('job', 0, 0, store_id=store), {'pruned': 1, 'more': False})
+            self.assertEqual(journal.prune_lifecycle_notes('job', 0, 0, store_id=store, timeout_seconds=2), {'pruned': 1, 'more': False})
             with self.assertRaises(SettlementConflictError):
-                journal.lifecycle_note(identity, 'phase', {}, store_id=store, outbox_sequence=1)
+                journal.lifecycle_note(identity, 'phase', {}, store_id=store, outbox_sequence=1, timeout_seconds=2)
             kernel.close()
 
     def test_ack_verifier_and_prune_use_bounded_locks(self):
@@ -254,10 +254,10 @@ class LifecycleReceiptTests(unittest.TestCase):
             journal = SettlementJournal(Path(directory) / 'journal', source_id='source', kernel_path=path)
             kernel.lifecycle_reserve('job', 0, 0, 'job-token', slots=1)
             kernel.lifecycle_append('job-token', 'job-event', 'phase', {})
-            journal.lifecycle_note({'execution_id': 'job', 'attempt': 0, 'fence': 0}, 'phase', {}, store_id=store, outbox_sequence=1)
-            kernel.lifecycle_ack(1, 'job-event')
+            journal.lifecycle_note({'execution_id': 'job', 'attempt': 0, 'fence': 0}, 'phase', {}, store_id=store, outbox_sequence=1, timeout_seconds=2)
+            kernel.lifecycle_ack(1, 'job-event', timeout_seconds=2)
             kernel.lifecycle_finish('job-token')
-            kernel.lifecycle_retire_generation('job', 0, 0)
+            kernel.lifecycle_retire_generation('job', 0, 0, timeout_seconds=2)
             kernel.lifecycle_reserve('other', 0, 0, 'token', slots=1)
             sequence = kernel.lifecycle_append('token', 'other-event', 'phase', {}, identity=('other', 0, 0))
             verifier_entered, release = threading.Event(), threading.Event()

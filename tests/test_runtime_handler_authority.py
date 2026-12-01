@@ -447,7 +447,7 @@ class HandlerAuthorityTests(unittest.TestCase):
         command = runtime.command('work', execution_id='x', idempotency_key='x',
             correlation_id='x', timeout_seconds=5, payload={'actual': 'result'})
         runtime.submit(command)
-        complete = runtime.kernel._complete_owned_handler_result
+        complete = runtime._complete_live_owned_candidate
         def gated(*args, **kwargs):
             entered.set()
             if not release.wait(4):
@@ -462,7 +462,7 @@ class HandlerAuthorityTests(unittest.TestCase):
         _RETAINED.append({'root': root, 'runtime': runtime, 'worker': worker,
                           'release': release, 'errors': errors, 'results': results})
         try:
-            with patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=gated):
+            with patch.object(runtime, '_complete_live_owned_candidate', side_effect=gated):
                 worker.start()
                 self.assertTrue(entered.wait(3))
                 with self.assertRaises(runtime_module._ThreadCompletionHandoffPendingError):

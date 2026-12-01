@@ -6612,7 +6612,7 @@ class InProcessRuntime:
             and "settle" not in vars(self._settlement_journal)
         )
         if self._settlement_journal is not None:
-            _record_timeout = .5 if os.name == 'nt' else .1
+            _record_timeout = .5
             try:
                 if fast_fact_committed:
                     record = self._settlement_journal.record(
@@ -6674,13 +6674,13 @@ class InProcessRuntime:
                 if record is None or deferred:
                     _wake_settlement()
                 return snapshot
-            operation_deadline = time.monotonic() + (1.0 if os.name == 'nt' else .5)
+            operation_deadline = time.monotonic() + 1.0
 
             def operation_timeout():
                 remaining = operation_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("completion operation window elapsed")
-                return min(.75 if os.name == 'nt' else .25, remaining)
+                return min(.75, remaining)
 
             if record is not None:
                 try:

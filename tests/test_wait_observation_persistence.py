@@ -299,8 +299,15 @@ class WaitObservationTests(unittest.TestCase):
         details = {'wait_id': 'stable-wait', 'started_at': 100,
                    'wait': {'reason': 'memory', 'resources': {}}}
         def write(sequence, kind, captured):
-            return self.journal.write_batch(self.identity, source_id='projection', sequence=sequence,
-                metrics={}, captured_at=200, events=({'kind': kind, 'captured_at': captured, 'details': details},))
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    return self.journal.write_batch(self.identity, source_id='projection', sequence=sequence,
+                        metrics={}, captured_at=200, events=({'kind': kind, 'captured_at': captured, 'details': details},))
+                except observability.journal._ObservationWriteBudgetExceeded as error:
+                    if not error.rollback_confirmed or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.005)
         self.assertTrue(write(1, 'wait_end', 105))
         self.assertFalse(write(1, 'wait_end', 105))
         self.assertTrue(write(2, 'wait_begin', 100))

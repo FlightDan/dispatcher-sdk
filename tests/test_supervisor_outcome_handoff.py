@@ -78,12 +78,21 @@ def supervisor_with_short_work_budget(sender, binding, worker_delay=0):
     from dispatcher_sdk.execution_kernel import _process_runtime as process
     original_guard = process._DeadlineGuard
     original_send = process._send_packet
+    active_guard = [None]
 
     class ShortWorkGuard(original_guard):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.deadline = time.monotonic() + .04
-            self.hard_deadline = time.monotonic() + 1
+            self.deadline = time.monotonic() + 2
+            self.hard_deadline = time.monotonic() + 3
+            active_guard[0] = self
+
+    def send_and_start_work_budget(channel, packet):
+        original_send(channel, packet)
+        if type(packet) is dict and packet.get('kind') == 'invoke' and active_guard[0] is not None:
+            active_guard[0].deadline = time.monotonic() + .08
+            active_guard[0].hard_deadline = time.monotonic() + 2
+            active_guard[0].arm()
 
     def fake_worker(db_path, handler, command, lease, now, channel, *args):
         original_send(channel, {'kind': 'worker_ready'})
@@ -95,6 +104,7 @@ def supervisor_with_short_work_budget(sender, binding, worker_delay=0):
         return 0
 
     process._DeadlineGuard = ShortWorkGuard
+    process._send_packet = send_and_start_work_budget
     process._worker_entry = fake_worker
     process._supervisor_entry('unused', None, SimpleNamespace(timeout_seconds=5), IDENTITY,
                               None, sender, 'full', startup_deadline=time.monotonic() + 5,

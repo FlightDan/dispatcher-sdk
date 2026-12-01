@@ -46,7 +46,7 @@ class LegacyCopyOwnershipTests(unittest.TestCase):
             if version == 3:
                 db.execute('INSERT INTO settlement_recovery_cursor VALUES(1,NULL)')
         method = getattr(SettlementJournal, f'upgrade_v{version}_copy')
-        return source, destination, lambda: method(source, destination, source_id='source', kernel_path=self.kernel, timeout_seconds=1)
+        return source, destination, lambda: method(source, destination, source_id='source', kernel_path=self.kernel, timeout_seconds=5 if os.name == 'nt' else 1)
 
     def test_unknown_destination_close_preserves_live_connection_and_file(self):
         for version in (2, 3):

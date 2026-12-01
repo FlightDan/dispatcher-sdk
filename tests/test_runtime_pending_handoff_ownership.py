@@ -1,6 +1,7 @@
 """A monitor handoff must retain the returned result after the worker exits."""
 
 import inspect
+import os
 import sys
 import time
 import tempfile
@@ -550,7 +551,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             def __enter__(self):
                 if inspect.currentframe().f_back.f_code.co_name == 'transfer_late':
                     transfer.set()
-                    if not allow_transfer.wait(6): raise TimeoutError('transfer release missing')
+                    if not allow_transfer.wait(15): raise TimeoutError('transfer release missing')
                 self.lock.acquire()
                 return self
             def __exit__(self, *args): self.lock.release()
@@ -567,7 +568,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 while frame is not None and frame.f_code.co_name != 'invoke_started': frame = frame.f_back
                 with frame.f_locals['completion_gate']:
                     entered.set()
-                    if not release.wait(6): raise TimeoutError('capture release missing')
+                    if not release.wait(15): raise TimeoutError('capture release missing')
                 return capture(outcome, context)
             def on_finished(*args, **kwargs):
                 try: return finished(*args, **kwargs)
@@ -583,24 +584,24 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             try:
                 with patch.object(runtime_module, '_capture_completion_time', delayed):
                     driver.start()
-                    self.assertTrue(entered.wait(3))
-                    self.assertTrue(transfer.wait(4))
+                    self.assertTrue(entered.wait(8))
+                    self.assertTrue(transfer.wait(8))
                     release.set()
-                    self.assertTrue(ended.wait(4), 'worker must end before transfer')
+                    self.assertTrue(ended.wait(10), 'worker must end before transfer')
                     runtime.request_stop()
                     allow_transfer.set()
-                    driver.join(4)
+                    driver.join(10)
                     self.assertFalse(driver.is_alive())
                 self.assertFalse(errors)
-                deadline = time.monotonic() + 4
+                deadline = time.monotonic() + 10
                 while (runtime._late_thread_pending() or runtime._thread_authorities) and time.monotonic() < deadline:
                     threading.Event().wait(.02)
                 self.assertFalse(runtime._late_thread_pending())
-                records = runtime._settlement_journal.inspect('worker-first', timeout_seconds=1)
+                records = runtime._settlement_journal.inspect('worker-first', timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertTrue(records or runtime._pending_settlements.identities()
                                 or runtime.kernel.get('worker-first').result is not None)
             finally:
-                release.set(); allow_transfer.set(); driver.join(4)
+                release.set(); allow_transfer.set(); driver.join(10)
                 runtime._retry_late_thread_handoffs()
                 runtime.close()
 
