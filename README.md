@@ -57,8 +57,8 @@ Check [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)
 for its publication status. Real ModPort old-Run adoption and host acceptance
 remain separate from the SDK release. Read the documentation shipped with the
 version you install.
-Kernel storage uses schema 19; Orchestrator storage uses schema 6; new
-Settlement Journals use schema 4. Older databases
+Kernel storage uses schema 20; Orchestrator storage uses schema 6; Agent control
+storage uses schema 2; new Settlement Journals use schema 4. Older databases
 need an explicit upgrade. Read [storage and upgrades](docs/STORAGE_AND_UPGRADES.md),
 [storage retention](docs/STORAGE_RETENTION.md), [Agent control](docs/AGENT_CONTROL.md)
 and the [compatibility guide](docs/PUBLIC_API.md) before opening them with this version.
@@ -136,6 +136,22 @@ external API calls. Execution success does not decide business acceptance.
 
 See the [0.7 design and migration notes](docs/DEV_0_7.md) and
 [managed application API](docs/MANAGED_APPLICATION.md).
+
+### Quick start: Agent CLI and Python ergonomics
+
+For declarative multi-agent workflows (install optional YAML support with `pip install 'dispatcher-sdk[agents]'`), use side-effect-free preflight diagnostics and one-shot CLI execution:
+
+```sh
+dispatcher-agents doctor --model openai/gpt-4o
+dispatcher-agents run --model openai/gpt-4o "Explain what this SDK does."
+dispatcher-agents validate agents.yaml --env
+dispatcher-agents run -f agents.yaml -a planner --allow-internal-calls "Draft a plan."
+dispatcher-agents status --state-dir ./.dispatcher-state --invocation-id <ID>
+dispatcher-agents cancel --state-dir ./.dispatcher-state --invocation-id <ID>
+dispatcher-agents upgrade-agent-store --state-dir ./.dispatcher-state --from-version 1
+```
+
+In Python, `AgentApp(model=...)`, `AgentApp.from_file("agents.yaml")`, and `app.run_once("prompt")` provide concise entry points while preserving `AgentApp.run(run_id)` for run handles. Default-deny ACLs remain intact; you can declare caller-side `can_invoke` / `can_send` sugar on `AgentSpec` or pass `allow_internal_calls=True` for trusted internal multi-agent graphs. See [Agent control](docs/AGENT_CONTROL.md) for full details.
 
 ## Advanced integration examples
 

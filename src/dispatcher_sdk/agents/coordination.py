@@ -7,6 +7,8 @@ controller budget. Intent rows and causation labels alone grant no authority.
 """
 from __future__ import annotations
 
+import hashlib
+import math
 import threading
 import time
 
@@ -353,6 +355,49 @@ class RunCoordination:
                 return self.wait(caller, target["invocation_id"])
             if name.startswith("agent_group_") or name == "agent_rework":
                 return self.groups.tool(caller, name, arguments)
+            if name in {"agent_call", "agent_send"}:
+                if (
+                    type(arguments) is not dict
+                    or not {"agent", "input"} <= set(arguments)
+                    or set(arguments) - {"agent", "input", "request_id", "timeout_seconds"}
+                ):
+                    raise ToolCallError("agent_arguments_invalid")
+                timeout_seconds = arguments.get("timeout_seconds")
+                if timeout_seconds is not None:
+                    if (
+                        type(timeout_seconds) not in (int, float)
+                        or not math.isfinite(timeout_seconds)
+                        or timeout_seconds <= 0
+                    ):
+                        raise ToolCallError("agent_arguments_invalid")
+                    timeout_seconds = float(timeout_seconds)
+                request_id = arguments.get("request_id")
+                if request_id is None:
+                    role_arg = arguments["agent"]
+                    if type(role_arg) is not str or not role_arg.strip():
+                        raise ToolCallError("agent_arguments_invalid")
+                    from .store import encode
+                    try:
+                        encoded_key = encode({
+                            "op": name,
+                            "caller": row["invocation_id"],
+                            "agent": role_arg,
+                            "input": arguments["input"],
+                        })
+                    except (TypeError, ValueError, RecursionError) as exc:
+                        raise ToolCallError("agent_arguments_invalid") from exc
+                    request_id = "auto:" + hashlib.sha256(encoded_key.encode("utf-8")).hexdigest()[:32]
+                admit_args = {
+                    "agent": arguments["agent"],
+                    "input": arguments["input"],
+                    "request_id": request_id,
+                }
+                call_deadline = None if timeout_seconds is None else time.time() + timeout_seconds
+                response = self.admit(caller, name, admit_args, timeout_seconds=timeout_seconds)
+                if name == "agent_send":
+                    return response
+                remaining = None if call_deadline is None else max(0.0, call_deadline - time.time())
+                return self.wait(caller, response["invocation_id"], timeout_seconds=remaining)
             response = self.admit(caller, name, arguments)
             if name == "agent_send":
                 return response
@@ -485,7 +530,7 @@ class RunCoordination:
         return plan, definition, config, root, action
 
     def admit(self, caller, name, arguments, *, group_id=None, source_group_id=None, bindings=None, round=None,
-              namespace="ordinary", route=None):
+              namespace="ordinary", route=None, timeout_seconds=None):
         """Persist a child intent under the actual caller's ordinary effect."""
         from .tools import ToolCallError
         app, row = self.app, caller.row
@@ -501,6 +546,8 @@ class RunCoordination:
         plan, definition, config, root, action = self.preflight_admit(caller, name, arguments, check_permissions=False)
         role, request_id = arguments["agent"], arguments["request_id"]
         request = {"action": action, **arguments}
+        if timeout_seconds is not None:
+            request["timeout_seconds"] = float(timeout_seconds)
         if name in {"agent_group_send", "agent_group_call"}:
             # The group consumer is not itself a member of the closed group.
             # Record its source separately from store.node's membership argument.
@@ -518,10 +565,13 @@ class RunCoordination:
 
         def persist():
             key_prefix = "call:" if namespace == "ordinary" else "route-child:"
+            child_deadline = min(row["deadline"], root["deadline"])
+            if timeout_seconds is not None:
+                child_deadline = min(child_deadline, time.time() + float(timeout_seconds))
             target = app.store.node(root, key=key_prefix + row["invocation_id"] + ":" + request_id,
                 agent=role, config=config, input=arguments["input"], prompt=definition["prompt"], bindings=[] if bindings is None else bindings,
                 parent_invocation_id=row["invocation_id"], depth=row["depth"] + 1, round=row["round"] if round is None else round,
-                origin=origin, deadline=min(row["deadline"], root["deadline"]), group_id=group_id)
+                origin=origin, deadline=child_deadline, group_id=group_id)
             return {"invocation_id": target["invocation_id"]}
 
         # Serializes host cancellation with intent persistence. The SDK
@@ -674,9 +724,14 @@ class RunCoordination:
             current = (task["owner"] if row["state"] not in _TERMINAL and task is not None
                        and task["owner"] not in (None, row["invocation_id"]) else None)
 
-    def wait(self, caller, target_id):
+    def wait(self, caller, target_id, *, timeout_seconds=None):
         from .tools import ToolCallError
         app, source = self.app, caller.row["invocation_id"]
+        slice_deadline = (
+            None
+            if timeout_seconds is None
+            else min(caller.row["deadline"], time.time() + float(timeout_seconds))
+        )
         with app._lock:
             self._check_wait_path(source, target_id)
             app._waiting[source] = target_id
@@ -700,6 +755,8 @@ class RunCoordination:
                             "output": target["result"]["value"]["output"], "artifacts": app.store.artifacts(target_id)}
                 if target["state"] in _TERMINAL:
                     return {"invocation_id": target_id, "status": target["state"], "result": target["result"]}
+                if slice_deadline is not None and time.time() >= slice_deadline:
+                    raise ToolCallError("agent_wait_timeout")
                 with app._lock:
                     predecessors = set()
                     for waiting in app._waiting:
@@ -715,7 +772,8 @@ class RunCoordination:
                     # wait so its caller can finish and release real resources;
                     # do not pretend cancellation proves resource cleanup.
                     raise ToolCallError("agent_memory_deadlock")
-                wait_for = min(.25 if host_active else .05, max(.005, caller.row["deadline"] - time.time()))
+                effective_deadline = caller.row["deadline"] if slice_deadline is None else slice_deadline
+                wait_for = min(.25 if host_active else .05, max(.005, effective_deadline - time.time()))
                 if cond is not None:
                     with cond:
                         if getattr(app, "_invocation_seq", 0) == seq:

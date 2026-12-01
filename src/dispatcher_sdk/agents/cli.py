@@ -1,5 +1,6 @@
-"""Configuration and foreground-host commands for Agent control."""
+"""Configuration, one-shot execution, diagnostics, and foreground-host commands for Agent control."""
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -8,7 +9,9 @@ from pathlib import Path
 import signal
 import sqlite3
 import sys
+import tempfile
 
+from .preflight import PreflightError, run_preflight
 from .spec import ApplicationSpec, AgentConfigurationError
 
 
@@ -134,11 +137,284 @@ def _serve_with_signals(server_factory):
         raise priority.with_traceback(priority.__traceback__)
 
 
+def _load_cli_spec(file_path, *, model=None, allow_internal_calls=False):
+    from .application import _coerce_agent_spec
+
+    if file_path is not None:
+        base_spec = ApplicationSpec.from_yaml(file_path)
+        return _coerce_agent_spec(
+            base_spec,
+            model=model,
+            allow_internal_calls=allow_internal_calls,
+        )
+    if model is not None:
+        return _coerce_agent_spec(
+            None,
+            model=model,
+            allow_internal_calls=allow_internal_calls,
+        )
+    return None
+
+
+def _read_cli_prompt(raw_prompt):
+    if raw_prompt is not None:
+        return raw_prompt
+    if not sys.stdin.isatty():
+        text = sys.stdin.read()
+        if text:
+            return text
+    return None
+
+
+def _emit_run_error(args, *, code, message, details=None):
+    if args.json:
+        payload = {"ok": False, "code": code, "error": message}
+        if details is not None:
+            payload.update(details)
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+
+
+def _execute_run(args, *, adapter=None):
+    from .application import AgentApp, AgentExecutionError
+    from .opencode import OpenCodeAdapter
+
+    if args.timeout is None or not math.isfinite(args.timeout) or args.timeout <= 0:
+        _emit_run_error(args, code="INVALID_TIMEOUT", message="timeout must be a finite positive number")
+        return 2
+
+    spec = _load_cli_spec(
+        args.file,
+        model=args.model,
+        allow_internal_calls=args.allow_internal_calls,
+    )
+    base_dir = Path(args.file).absolute().parent if args.file else Path.cwd()
+    effective_adapter = adapter if adapter is not None else OpenCodeAdapter(args.opencode)
+
+    # Determine target role (if spec is valid) before preflight so target_agent checks apply.
+    target_agent = args.agent
+    if spec is not None and target_agent is None:
+        role_names = list(spec.to_dict()["agents"])
+        if len(role_names) == 1:
+            target_agent = role_names[0]
+        else:
+            _emit_run_error(
+                args,
+                code="AGENT_REQUIRED",
+                message=f"--agent is required when multiple agents are configured: {', '.join(sorted(role_names))}",
+            )
+            return 2
+
+    prompt = _read_cli_prompt(args.prompt)
+    if prompt is None:
+        has_prompt_file = False
+        if spec is not None and target_agent is not None:
+            agents_map = spec.to_dict()["agents"]
+            if target_agent in agents_map and agents_map[target_agent].get("prompt"):
+                has_prompt_file = True
+        if not has_prompt_file:
+            _emit_run_error(
+                args,
+                code="PROMPT_MISSING",
+                message="a prompt argument or piped stdin is required",
+            )
+            return 2
+
+    # Side-effect-free preflight BEFORE creating ephemeral/persistent state_dir or SQLite files.
+    if not args.no_preflight:
+        check_sd = None if args.ephemeral else Path(args.state_dir).absolute()
+        diagnostics = run_preflight(
+            spec,
+            state_dir=check_sd,
+            base_dir=base_dir,
+            adapter=effective_adapter,
+            opencode_binary=args.opencode,
+            check_env=True,
+            check_state_dir=(not args.ephemeral),
+            target_agent=target_agent,
+        )
+        if any(item.severity == "error" for item in diagnostics):
+            err = PreflightError(diagnostics)
+            _emit_run_error(
+                args,
+                code="PREFLIGHT_FAILED",
+                message=str(err),
+                details={"diagnostics": [item.to_dict() for item in diagnostics]},
+            )
+            return 2
+    elif spec is None:
+        _emit_run_error(
+            args,
+            code="CFG_MODEL_MISSING",
+            message="either --file or --model is required",
+        )
+        return 2
+
+    with ExitStack() as stack:
+        if args.ephemeral:
+            ephemeral_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="dispatcher-agents-"))
+            os.chmod(ephemeral_dir, 0o700)
+            state_dir = Path(ephemeral_dir)
+        else:
+            state_dir = Path(args.state_dir).absolute()
+
+        app = AgentApp(
+            spec,
+            state_dir=state_dir,
+            adapter=effective_adapter,
+            base_dir=base_dir,
+            preflight=False,
+        )
+        inv = None
+        exit_code = None
+        try:
+            app.start()
+            inv = app.invoke(target_agent, prompt, request_id=args.request_id)
+            output = inv.wait(timeout=args.timeout)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "agent": target_agent,
+                            "invocation_id": inv.invocation_id,
+                            "run_id": inv.run.run_id,
+                            "output": output,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                if isinstance(output, str):
+                    print(output)
+                else:
+                    print(json.dumps(output, ensure_ascii=False))
+            exit_code = 0
+            return 0
+        except AgentExecutionError as exc:
+            _emit_run_error(
+                args,
+                code="EXECUTION_FAILED",
+                message=str(exc),
+                details={
+                    "invocation_id": None if inv is None else inv.invocation_id,
+                    "state": exc.snapshot.get("state"),
+                    "completion_state": exc.completion_state,
+                },
+            )
+            exit_code = 3
+            return 3
+        except TimeoutError as exc:
+            if inv is not None:
+                try:
+                    inv.cancel()
+                except Exception:
+                    pass
+            _emit_run_error(
+                args,
+                code="TIMEOUT",
+                message=str(exc),
+                details={"invocation_id": None if inv is None else inv.invocation_id},
+            )
+            exit_code = 4
+            return 4
+        except KeyboardInterrupt:
+            if inv is not None:
+                try:
+                    inv.cancel()
+                except Exception:
+                    pass
+            _emit_run_error(
+                args,
+                code="INTERRUPTED",
+                message="interrupted; invocation cancellation requested",
+                details={"invocation_id": None if inv is None else inv.invocation_id},
+            )
+            exit_code = 130
+            return 130
+        finally:
+            try:
+                app.close()
+            except Exception as close_exc:
+                if exit_code in (4, 130):
+                    print(
+                        f"warning: host cleanup incomplete after interrupt/timeout: {type(close_exc).__name__}: {close_exc}",
+                        file=sys.stderr,
+                    )
+                else:
+                    raise
+
+
+def _execute_doctor(args, *, adapter=None):
+    spec = _load_cli_spec(
+        args.file,
+        model=args.model,
+        allow_internal_calls=args.allow_internal_calls,
+    )
+    base_dir = Path(args.file).absolute().parent if args.file else Path.cwd()
+    diagnostics = run_preflight(
+        spec,
+        state_dir=Path(args.state_dir).absolute(),
+        base_dir=base_dir,
+        adapter=adapter,
+        opencode_binary=args.opencode,
+        check_env=True,
+        check_state_dir=True,
+        target_agent=args.agent,
+    )
+    has_errors = any(item.severity == "error" for item in diagnostics)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": not has_errors,
+                    "diagnostics": [item.to_dict() for item in diagnostics],
+                },
+                ensure_ascii=False,
+            )
+        )
+    elif diagnostics:
+        print("\n\n".join(item.format() for item in diagnostics), file=sys.stderr if has_errors else sys.stdout)
+    else:
+        print("All preflight checks passed.")
+    return 2 if has_errors else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='dispatcher-agents')
     commands = parser.add_subparsers(dest='command', required=True)
+
+    run_cmd = commands.add_parser('run', help='Run a single agent invocation and wait for its result')
+    run_cmd.add_argument('prompt', nargs='?', help='Prompt text (falls back to stdin if piped)')
+    run_cmd.add_argument('-f', '--file', help='Path to agents YAML configuration')
+    run_cmd.add_argument('-a', '--agent', help='Target agent role name (optional for single-agent specs)')
+    run_cmd.add_argument('-m', '--model', help='Default provider/model (e.g. openai/gpt-4o)')
+    run_cmd.add_argument('--state-dir', default='./.dispatcher-state', help='Host state directory (default: ./.dispatcher-state)')
+    run_cmd.add_argument('--ephemeral', action='store_true', help='Use an isolated temporary state directory')
+    run_cmd.add_argument('--timeout', type=float, default=300.0, help='Wait timeout in seconds (default: 300)')
+    run_cmd.add_argument('--request-id', help='Explicit idempotent request ID')
+    run_cmd.add_argument('--json', action='store_true', help='Emit machine-readable JSON output')
+    run_cmd.add_argument('--no-preflight', action='store_true', help='Skip preflight checks before running')
+    run_cmd.add_argument('--opencode', default='opencode', help='Path or name of opencode executable')
+    run_cmd.add_argument('--allow-internal-calls', action='store_true', help="Inject '*' into every role's access.invoke and access.send")
+
+    doctor = commands.add_parser('doctor', help='Run side-effect-free configuration and environment preflight checks')
+    doctor.add_argument('-f', '--file', help='Path to agents YAML configuration')
+    doctor.add_argument('-a', '--agent', help='Target agent role name to check')
+    doctor.add_argument('-m', '--model', help='Default provider/model to check')
+    doctor.add_argument('--state-dir', default='./.dispatcher-state', help='Host state directory to inspect')
+    doctor.add_argument('--opencode', default='opencode', help='Path or name of opencode executable')
+    doctor.add_argument('--allow-internal-calls', action='store_true', help="Compile spec with internal calls allowed")
+    doctor.add_argument('--json', action='store_true', help='Emit machine-readable JSON diagnostics')
+
     validate = commands.add_parser('validate', help='Validate configuration without starting agents')
     validate.add_argument('path')
+    validate.add_argument('--env', action='store_true', help='Also run environment preflight checks (binary, credentials, platform)')
+    validate.add_argument('--opencode', default='opencode', help='Path or name of opencode executable for --env checks')
+    validate.add_argument('--state-dir', help='Optional state directory to inspect with --env')
+    validate.add_argument('--allow-internal-calls', action='store_true', help="Validate with internal calls enabled")
+
     config = commands.add_parser('config', help='Inspect configuration')
     inspection = config.add_subparsers(dest='inspection', required=True)
     show = inspection.add_parser('show')
@@ -147,6 +423,9 @@ def main(argv=None):
     upgrade = commands.add_parser('upgrade-service-store', help='Explicitly upgrade a stopped host service sidecar')
     upgrade.add_argument('--state-dir', required=True)
     upgrade.add_argument('--from-version', type=int, choices=(2, 3), required=True)
+    agent_upgrade = commands.add_parser('upgrade-agent-store', help='Explicitly upgrade a stopped host agent control store')
+    agent_upgrade.add_argument('--state-dir', required=True)
+    agent_upgrade.add_argument('--from-version', type=int, choices=(1,), default=1)
     dependency_upgrade = commands.add_parser('upgrade-dependency-store', help='Explicitly upgrade a stopped host dependency sidecar')
     dependency_upgrade.add_argument('--state-dir', required=True)
     dependency_upgrade.add_argument('--from-version', type=int, choices=(1,), required=True)
@@ -166,15 +445,22 @@ def main(argv=None):
                        help='Host-granted writable workspace root; repeat to admit more roots')
     serve.add_argument('--workspace-registry',
                        help='Existing protected 0700 ownership registry shared by all hosts of writable roots')
+    serve.add_argument('--allow-internal-calls', action='store_true',
+                       help="Inject '*' into every role's access.invoke and access.send")
     for name in ('status', 'stop', 'resume'):
         command = commands.add_parser(name)
         command.add_argument('--state-dir', required=True)
         target = command.add_mutually_exclusive_group(required=name == 'resume')
         target.add_argument('--agent')
         target.add_argument('--triggers', action='store_true', help='Control automatic trigger admission')
+        if name == 'status':
+            target.add_argument('--invocation-id', help='Inspect one invocation status')
         if name == 'stop':
             command.add_argument('--mode', choices=('drain', 'cancel'), default='drain')
             command.add_argument('--timeout', type=float, default=10)
+    cancel_cmd = commands.add_parser('cancel', help='Request cancellation of an invocation in a foreground host')
+    cancel_cmd.add_argument('--state-dir', required=True)
+    cancel_cmd.add_argument('--invocation-id', required=True)
     invocations = commands.add_parser('invocations', help='List invocation status in a foreground host')
     invocations.add_argument('--state-dir', required=True)
     invocations.add_argument('--agent')
@@ -191,9 +477,17 @@ def main(argv=None):
             command.add_argument('--reason')
     args = parser.parse_args(argv)
     try:
+        if args.command == 'run':
+            return _execute_run(args)
+        if args.command == 'doctor':
+            return _execute_doctor(args)
         if args.command == 'upgrade-service-store':
             from .services import upgrade_service_store
             print(json.dumps(upgrade_service_store(args.state_dir, from_version=args.from_version)))
+            return 0
+        if args.command == 'upgrade-agent-store':
+            from .store import upgrade_agent_store
+            print(json.dumps(upgrade_agent_store(args.state_dir, from_version=args.from_version)))
             return 0
         if args.command == 'upgrade-dependency-store':
             from .dependency_delivery import upgrade_dependency_store
@@ -210,9 +504,22 @@ def main(argv=None):
             return 0
         if args.command in ('validate', 'config', 'serve'):
             spec = ApplicationSpec.from_yaml(args.path)
+            if getattr(args, 'allow_internal_calls', False):
+                spec = spec.with_internal_calls()
             if args.command == 'validate':
+                diagnostics = run_preflight(
+                    spec,
+                    state_dir=args.state_dir,
+                    base_dir=Path(args.path).absolute().parent,
+                    opencode_binary=args.opencode,
+                    check_env=args.env,
+                    check_state_dir=bool(args.env and args.state_dir),
+                )
+                if any(item.severity == 'error' for item in diagnostics):
+                    raise PreflightError(diagnostics)
                 value = spec.to_dict()
-                print(f"Valid schema {value['schema_version']}; {len(value['agents'])} agents. Runtime support is checked at invocation.")
+                suffix = " Environment preflight passed." if args.env else " Runtime support is checked at invocation."
+                print(f"Valid schema {value['schema_version']}; {len(value['agents'])} agents.{suffix}")
                 return 0
             if args.command == 'config':
                 print(json.dumps(spec.to_dict(), ensure_ascii=False, indent=2))
@@ -242,7 +549,14 @@ def main(argv=None):
         from .host import AgentClient
         client = AgentClient(args.state_dir)
         if args.command == 'status':
-            value = client.triggers_status() if args.triggers else client.status(agent=args.agent)
+            if args.triggers:
+                value = client.triggers_status()
+            elif args.invocation_id is not None:
+                value = client.status(invocation_id=args.invocation_id)
+            else:
+                value = client.status(agent=args.agent)
+        elif args.command == 'cancel':
+            value = client.cancel(args.invocation_id)
         elif args.command == 'invocations':
             value = client.list_invocations(agent=args.agent, run_id=args.run_id, after=args.after, limit=args.limit)
         elif args.command == 'stop':
@@ -258,8 +572,11 @@ def main(argv=None):
             value = client.resume_triggers() if args.triggers else client.resume(args.agent)
         print(json.dumps(value, ensure_ascii=False))
         return 0
+    except PreflightError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except AgentConfigurationError as exc:
-        if args.command in ('validate', 'config'):
+        if args.command in ('validate', 'config', 'run', 'doctor'):
             print(str(exc), file=sys.stderr)
         else:
             print(type(exc).__name__, file=sys.stderr)

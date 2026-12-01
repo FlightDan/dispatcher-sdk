@@ -268,7 +268,7 @@ The verifier for isolated-wheel candidate 05 reported G01, G02, G03, G04, G08, G
 
 ## Agent calls and request scope in current source
 
-When declared access enables coordination, the current source uses a conditional SDK controller and exposes `agent_call`, `agent_send` and `agent_wait` alongside `agent_context`. `agent_call` and `agent_send` accept exactly `agent`, `input` and a stable `request_id`; the ID is scoped to the calling invocation. Reusing it with the same input returns the same child; changed input is rejected. `agent_call` waits for the result, while `agent_send` leaves it in the original Run and budget. `agent_wait` accepts an invocation ID and only waits for an authorized invocation in the same Run. `agent_context({})` returns the caller's SDK-bound role, invocation, Run, problem, round, depth, tags and status; extra arguments are rejected. Caller identity is supplied by the SDK, not by tool arguments.
+When declared access enables coordination, the current source uses a conditional SDK controller and exposes `agent_call`, `agent_send` and `agent_wait` alongside `agent_context`. `agent_call` and `agent_send` accept `agent`, `input`, optional `request_id` (scoped to the calling invocation; when omitted, a deterministic `auto:<hash>` key is derived from `(op, caller_invocation_id, agent, input)` so identical replays return the same child), and optional positive finite `timeout_seconds` (which slices both child admission deadline and wait duration without extending the parent's original deadline). Reusing a `request_id` with the same input returns the same child; changed input is rejected. `agent_call` waits for the result, while `agent_send` leaves it in the original Run and budget. `agent_wait` accepts an invocation ID and only waits for an authorized invocation in the same Run. `agent_context({})` returns the caller's SDK-bound role, invocation, Run, problem, round, depth, tags and status; extra arguments are rejected. Caller identity is supplied by the SDK, not by tool arguments.
 
 Grants are incoming on the **target**: `access.invoke` and `access.send` list caller roles or explicit `*`. A call implicitly permits the caller to read its result; `access.read_artifacts` grants other declared caller roles permission to wait for and read that target's result. These are independent grants. The ordinary, unrecovered SDK admission effect precedes use of the actual controller lease and caller-derived budget. The controller's Kernel parent is distinct from the logical Agent parent. Ancestor call and model-turn quotas and depth limits can only tighten along the chain; child calls do not reset them. Cancellation follows the precise logical subtree, including projection of external SDK revocation.
 
@@ -352,3 +352,43 @@ Pending accepted intents are reconsidered after host reopen under the original c
 Host role revocation uses `app.revoke_permissions("worker", request_id="revoke-1", reason="host decision")`, `app.permissions_status("worker")`, and `app.restore_permissions("worker", request_id="restore-1")`; authenticated `AgentClient` provides the same methods. CLI equivalents are `revoke-permissions`, `permissions-status`, and `restore-permissions`, each with `--state-dir DIR --agent worker`; decisions require `--request-id`, and revocation optionally accepts `--reason`. These are host administration operations, not model tools.
 
 The default is allowed with generation `0`, still subject to the configured incoming access grants. Revocation persistently denies new role admissions and cancels unfinished matching invocations and their delegated descendants across open Runs, including live children of completed parents; completed results and unrelated roles are preserved. Invocation status exposes `permission_revocation` with the deciding request ID, role, generation and optional reason. SDK cancellation and native cleanup are separate facts, and an uncertain effect remains uncertain. Restore allows future admissions only; it never resumes cancelled work or clears quarantined ownership, stopped services or paused triggers. Config updates, service resume and host restart do not erase the decision. Exact request replay returns its original receipt without applying an old decision over a newer one; conflicting contents raise an error. Administrative decision IDs are unique across the state directory. Role and decision IDs are nonempty strings of at most 256 characters; an optional reason is a nonempty string of at most 4096 characters; NUL is rejected. Active calls retain their frozen configuration and original budget. These operations revoke the role's invocation authority; they do not selectively edit its frozen file/tool grants.
+
+## Ergonomics, preflight diagnostics, ACL sugar, CLI, and store schema 2
+
+### Top-level exports and concise Python entry points
+
+`dispatcher_sdk.agents` directly exports `AgentExecutionError`, `OpenCodeAdapter` (loaded lazily), `PreflightError`, `DiagnosticItem`, `run_preflight`, and `upgrade_agent_store` alongside `AgentApp`, `AgentSpec`, `ApplicationSpec`, `AgentHandle`, `Invocation`, `AgentRun`, and `MountedAgents`.
+
+`AgentApp` accepts an `ApplicationSpec`, a mapping (either a full schema-1 mapping with `agents` or a role map), a sequence of `AgentSpec` or role-name strings, or `None` (creating a single `"agent"` role with `model=...`). `state_dir` defaults to `./.dispatcher-state` (created with mode `0700`; when newly created inside a git repository or alongside an existing `.gitignore`, `.dispatcher-state/` is appended once if absent).
+
+- `AgentApp.from_file(path, *, model=None, state_dir="./.dispatcher-state", allow_internal_calls=False, preflight=True, ...)` loads a YAML spec via `ApplicationSpec.from_yaml` and resolves relative `prompt`/`soul` paths against the YAML file's parent directory.
+- For single-agent applications, `app.invoke("prompt")` and `app.run_once("prompt", timeout=30)` omit the role name cleanly while preserving `app.invoke("worker")` when the first argument matches the declared role name. `app.run_once(...)` equals `app.invoke(...).wait(timeout=timeout)` and leaves `app.run(run_id)` untouched.
+
+### Side-effect-free preflight diagnostics
+
+`run_preflight(...)` and `app.preflight()` collect **all** configuration and environment errors without creating directories, `.gitignore` entries, host locks, or SQLite files, raising `PreflightError` (a subclass of `AgentConfigurationError`) with Cargo-style diagnostics (`error[CODE]: ...`, `--> path`, `= help: ...`):
+
+- Configuration checks: `CFG_MODEL_MISSING`, `CFG_ACL_INVALID`, `CFG_PROMPT_FILE_MISSING` (including relative path escapes outside `base_dir`).
+- Environment checks (for native `OpenCodeAdapter` / default adapter): `ENV_PLATFORM_UNSUPPORTED`, `ENV_BINARY_MISSING`, `ENV_CREDENTIAL_MISSING` (provider API key or compatible custom endpoint variable such as `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`, `provider_config`, or local providers such as `local/...` / `ollama/...`), `ENV_STATE_DIR_UNWRITABLE`, and `ENV_STATE_DIR_LOCKED` (non-creating lock probe).
+- Preflight defaults to ON for `AgentApp(model=...)`, `AgentApp()`, and `AgentApp.from_file(...)`, and defaults to OFF for explicit `AgentApp(spec, ...)` to preserve compatibility with existing callers; pass `preflight=True` or `preflight=False` to override.
+
+### Caller-side ACL sugar and internal-calls opt-in
+
+Default-deny remains unchanged (`access.invoke: []`, `access.send: []`). Two ergonomic options compile into standard schema-1 target ACLs:
+
+- **Caller-side sugar**: `can_invoke` and `can_send` on `AgentSpec`, agent mappings, or `defaults` (including YAML) accept a list of target role names or `["*"]`. They are validated and compiled into the corresponding targets' `access.invoke` / `access.send` before graph/supervision validation and stripped from resolved dicts so `to_dict()` remains strictly schema-1 compatible.
+- **Trusted internal calls**: `spec.with_internal_calls()`, `AgentApp(..., allow_internal_calls=True)`, `AgentApp.from_file(..., allow_internal_calls=True)`, and CLI `--allow-internal-calls` (`run`, `doctor`, `validate`, `serve`) inject `"*"` into every role's `access.invoke` and `access.send`.
+
+### CLI commands
+
+`dispatcher-agents` provides:
+
+- `run [PROMPT] [-f FILE] [-a AGENT] [-m MODEL] [--state-dir DIR] [--ephemeral] [--timeout SECONDS] [--request-id ID] [--json] [--no-preflight] [--opencode PATH] [--allow-internal-calls]`: runs one invocation (reading stdin when piped), runs side-effect-free preflight before touching disk, cancels active work before closing on timeout or `SIGINT`, and exits `0` (success), `2` (config/preflight error), `3` (`AgentExecutionError`), `4` (`TimeoutError`), or `130` (`KeyboardInterrupt`).
+- `doctor [-f FILE] [-a AGENT] [-m MODEL] [--state-dir DIR] [--opencode PATH] [--allow-internal-calls] [--json]`: runs side-effect-free preflight diagnostics (exits `0` or `2`).
+- `validate FILE [--env] [--opencode PATH] [--state-dir DIR] [--allow-internal-calls]`: validates schema, effective model completeness, and prompt/soul files (plus environment checks with `--env`).
+- `status --state-dir DIR [--agent ROLE | --triggers | --invocation-id ID]` and `cancel --state-dir DIR --invocation-id ID`.
+- `upgrade-agent-store --state-dir DIR [--from-version 1]`: explicitly upgrades a stopped host's Agent control store from schema v1 to v2.
+
+### Agent control store schema 2
+
+Agent control storage (`control.sqlite3`) uses `agent_schema` version `2` with core indexes over `agent_requests`, `agent_nodes`, `agent_node_meta`, `agent_plans`, `agent_groups`, and `agent_diagnostics`. Older v1 control stores are refused on open until explicitly upgraded while stopped via `upgrade_agent_store(state_dir, from_version=1)` or `dispatcher-agents upgrade-agent-store --state-dir DIR --from-version 1`.

@@ -2,11 +2,13 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .application import AgentApp, AgentHandle, Invocation, AgentRun
+    from .application import AgentApp, AgentExecutionError, AgentHandle, Invocation, AgentRun
     from .host import AgentServer, AgentClient, HostError
     from .mount import MountedAgents
+    from .opencode import OpenCodeAdapter
 
 from .permissions import PermissionRevokedError
+from .preflight import DiagnosticItem, PreflightError, run_preflight
 from .spec import AgentSpec, ApplicationSpec, AgentConfigurationError
 from .references import AgentRef, ArtifactRef
 from .runtime import RuntimeAdapter, RuntimeRequest, RuntimeResult
@@ -18,7 +20,8 @@ from .store import upgrade_agent_store
 from .capabilities import RuntimeCapabilities, IsolationRequirement, IsolationGrant, CapabilityError, negotiate_isolation
 
 __all__ = ["AgentSpec", "ApplicationSpec", "AgentConfigurationError", "AgentRef", "ArtifactRef",
-           "PermissionRevokedError", "AgentApp", "AgentHandle", "Invocation", "AgentRun", "MountedAgents",
+           "PermissionRevokedError", "AgentApp", "AgentExecutionError", "AgentHandle", "Invocation", "AgentRun",
+           "MountedAgents", "OpenCodeAdapter", "PreflightError", "DiagnosticItem", "run_preflight",
            "SUPPORTED_METRICS", "SUPPORTED_ACTIONS",
            "RuntimeAdapter", "RuntimeRequest", "RuntimeResult",
            "KnowledgeStore", "KnowledgeConflictError", "KnowledgePermissionError",
@@ -34,12 +37,17 @@ def __getattr__(name):
         result = getattr(mount, name)
         globals()[name] = result
         return result
+    if name == "OpenCodeAdapter":
+        from . import opencode
+        result = getattr(opencode, name)
+        globals()[name] = result
+        return result
     if name in {"AgentServer", "AgentClient", "HostError"}:
         from . import host
         result = getattr(host, name)
         globals()[name] = result
         return result
-    if name not in {"AgentApp", "AgentHandle", "Invocation", "AgentRun"}:
+    if name not in {"AgentApp", "AgentExecutionError", "AgentHandle", "Invocation", "AgentRun"}:
         raise AttributeError(name)
     from . import application
     result = getattr(application, name)

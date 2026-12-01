@@ -47,7 +47,7 @@ Dispatcher 在 Python 应用中运行函数和脚本，控制超时与取消，�
 当前工作区版本为 `0.8.1`，要求 Python 3.10+。是否正式发布请查看
 [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases)。真实 ModPort 旧 Run
 接入和宿主验收与 SDK 发布分别核对；请使用与实际安装版本对应的文档。
-Kernel 存储使用 schema 19，Orchestrator 存储使用 schema 6，新建 Settlement Journal 使用 schema 4。旧数据库需要显式升级，
+Kernel 存储使用 schema 20，Orchestrator 存储使用 schema 6，Agent 控制存储使用 schema 2，新建 Settlement Journal 使用 schema 4。旧数据库需要显式升级，
 打开前请阅读[存储与升级](docs/STORAGE_AND_UPGRADES.md)、[存储保留与维护](docs/STORAGE_RETENTION.md)、
 [Agent 控制层](docs/AGENT_CONTROL.md)和[兼容性说明](docs/PUBLIC_API.md)。
 [实施记录](docs/SDK_0_7_2_IMPLEMENTATION_STATUS.md)区分本地验证、平台覆盖、宿主接入和真实 Run 验收。
@@ -115,6 +115,22 @@ if __name__ == "__main__":
 与消费标记在一个事务中提交。外部 API 调用仍需业务幂等；执行成功也不代替业务验收。
 
 参见 [0.7 开发设计与迁移说明](docs/DEV_0_7.md)和[统一应用接口](docs/MANAGED_APPLICATION.md)。
+
+### 快速开始：Agent CLI 与 Python 快捷接口
+
+声明式多 Agent 工作流（使用 `pip install 'dispatcher-sdk[agents]'` 安装可选 YAML 支持）现已提供无副作用预检与单次命令行执行：
+
+```sh
+dispatcher-agents doctor --model openai/gpt-4o
+dispatcher-agents run --model openai/gpt-4o "说明这个 SDK 的用途。"
+dispatcher-agents validate agents.yaml --env
+dispatcher-agents run -f agents.yaml -a planner --allow-internal-calls "起草执行计划。"
+dispatcher-agents status --state-dir ./.dispatcher-state --invocation-id <ID>
+dispatcher-agents cancel --state-dir ./.dispatcher-state --invocation-id <ID>
+dispatcher-agents upgrade-agent-store --state-dir ./.dispatcher-state --from-version 1
+```
+
+Python 侧提供 `AgentApp(model=...)`、`AgentApp.from_file("agents.yaml")` 和 `app.run_once("prompt")` 快捷入口，同时保持 `AgentApp.run(run_id)` 语义不变。ACL 仍保持默认拒绝；可在 `AgentSpec` 上声明调用方语法糖 `can_invoke` / `can_send`，或在可信内部协作场景传入 `allow_internal_calls=True`。完整说明见 [Agent 控制层](docs/AGENT_CONTROL.md)。
 
 ## 高级接入案例
 

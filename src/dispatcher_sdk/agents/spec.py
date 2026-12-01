@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 import math
+import os
 import re
 from typing import Any
 
@@ -13,6 +14,26 @@ from .references import AgentRef, ArtifactRef
 
 class AgentConfigurationError(ValueError):
     """A configuration error including the path of the offending value."""
+
+
+_CALLER_ACL_SUGAR = {"can_invoke": "invoke", "can_send": "send"}
+
+
+def _extract_caller_sugar(settings: Mapping[str, Any], prefix: str) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Validate and peel off caller-side ``can_invoke`` / ``can_send`` sugar."""
+    if not isinstance(settings, Mapping):
+        _error(prefix or "settings", "must be a mapping")
+    cleaned: dict[str, Any] = {}
+    sugar: dict[str, list[str]] = {}
+    for key, val in settings.items():
+        if key in _CALLER_ACL_SUGAR:
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if not isinstance(val, list) or any(not isinstance(item, str) or not item for item in val):
+                _error(path, "must be a list of non-empty strings")
+            sugar[key] = list(val)
+        else:
+            cleaned[key] = val
+    return cleaned, sugar
 
 
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
@@ -176,8 +197,9 @@ class AgentSpec:
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             _error("name", "must be an identifier")
         self._name = name
-        # Keep explicit overrides for application inheritance.
-        _merge(agent_defaults(), settings)
+        # Validate both schema-1 fields and optional caller-side ACL sugar.
+        cleaned, _ = _extract_caller_sugar(settings, f"agents.{name}")
+        _merge(agent_defaults(), cleaned)
         self._settings = deepcopy(settings)
 
     @property
@@ -185,7 +207,8 @@ class AgentSpec:
         return self._name
 
     def to_dict(self) -> dict:
-        return _merge(agent_defaults(), self._settings)
+        cleaned, _ = _extract_caller_sugar(self._settings, f"agents.{self._name}")
+        return _merge(agent_defaults(), cleaned)
 
     @classmethod
     def _resolved(cls, name: str, settings: dict) -> AgentSpec:
@@ -200,12 +223,17 @@ class ApplicationSpec:
             _error("schema_version", "only schema version 1 is supported")
         if not isinstance(agents, Mapping) or not agents:
             _error("agents", "must be a non-empty mapping")
-        if defaults is _OMITTED_DEFAULTS:
-            defaults = {}
+        if isinstance(defaults, _OmittedDefaults):
+            defaults_map: Mapping[str, Any] = {}
         elif not isinstance(defaults, Mapping):
             _error("defaults", "must be a mapping")
-        resolved_defaults = _merge(agent_defaults(), defaults)
+            defaults_map = {}
+        else:
+            defaults_map = defaults
+        cleaned_defaults, default_sugar = _extract_caller_sugar(defaults_map, "defaults")
+        resolved_defaults = _merge(agent_defaults(), cleaned_defaults)
         resolved = {}
+        role_sugar: dict[str, dict[str, list[str]]] = {}
         for name, item in agents.items():
             if not isinstance(name, str) or not _NAME.fullmatch(name):
                 _error("agents", "agent names must be identifiers")
@@ -217,7 +245,15 @@ class ApplicationSpec:
                 overrides = item
             else:
                 _error(f"agents.{name}", "must be an AgentSpec or mapping")
-            effective = _merge(resolved_defaults, overrides)
+            cleaned_overrides, agent_sugar = _extract_caller_sugar(overrides, f"agents.{name}")
+            merged_sugar: dict[str, list[str]] = {}
+            for sugar_key in _CALLER_ACL_SUGAR:
+                if sugar_key in agent_sugar:
+                    merged_sugar[sugar_key] = list(agent_sugar[sugar_key])
+                elif sugar_key in default_sugar:
+                    merged_sugar[sugar_key] = list(default_sugar[sugar_key])
+            role_sugar[name] = merged_sugar
+            effective = _merge(resolved_defaults, cleaned_overrides)
             for key, limit in resolved_defaults["budget"].items():
                 actual = effective["budget"][key]
                 if key in ("agent_calls", "model_turns") and actual is None:
@@ -232,6 +268,27 @@ class ApplicationSpec:
                 _error(f"agents.{name}.resources.memory.capacity_bytes", "is application-wide and must be set in defaults")
             _validate_effective(effective, f"agents.{name}")
             resolved[name] = effective
+        # Compile caller-side can_invoke / can_send sugar into target access lists
+        # before graph/supervision validation; sugar keys are never emitted in schema-1 dicts.
+        for caller_name, sugar_map in role_sugar.items():
+            for sugar_key, access_action in _CALLER_ACL_SUGAR.items():
+                targets = sugar_map.get(sugar_key)
+                if not targets:
+                    continue
+                for target in targets:
+                    if target == "*":
+                        for other_name in resolved:
+                            if other_name == caller_name:
+                                continue
+                            acl = resolved[other_name]["access"][access_action]
+                            if caller_name not in acl and "*" not in acl:
+                                acl.append(caller_name)
+                    else:
+                        if target not in resolved:
+                            _error(f"agents.{caller_name}.{sugar_key}", f"unknown agent {target!r}")
+                        acl = resolved[target]["access"][access_action]
+                        if caller_name not in acl and "*" not in acl:
+                            acl.append(caller_name)
         self._validate_graph(resolved)
         self._validate_state_graph(resolved)
         self._defaults, self._agents = deepcopy(resolved_defaults), deepcopy(resolved)
@@ -349,7 +406,7 @@ class ApplicationSpec:
         return cls(mapping["agents"], mapping["defaults"], version)
 
     @classmethod
-    def from_yaml(cls, path: str) -> ApplicationSpec:
+    def from_yaml(cls, path: str | os.PathLike[str]) -> ApplicationSpec:
         try:
             import yaml
         except ImportError as exc:
@@ -371,11 +428,20 @@ class ApplicationSpec:
             return mapping
         UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
         try:
-            with open(path, encoding="utf-8") as stream:
+            with open(os.fspath(path), encoding="utf-8") as stream:
                 data = yaml.load(stream, Loader=UniqueLoader)
         except (OSError, yaml.YAMLError, RecursionError) as exc:
             raise AgentConfigurationError(f"cannot load YAML configuration: {exc}") from exc
         return cls.from_mapping(data)
+
+    def with_internal_calls(self) -> ApplicationSpec:
+        """Return a copy injecting ``'*'`` into every agent's ``access.invoke`` and ``access.send``."""
+        doc = self.to_dict()
+        for cfg in doc["agents"].values():
+            for action in ("invoke", "send"):
+                if "*" not in cfg["access"][action]:
+                    cfg["access"][action].append("*")
+        return ApplicationSpec.from_mapping(doc)
 
     def to_dict(self) -> dict:
         return {"schema_version": 1, "defaults": deepcopy(self._defaults), "agents": deepcopy(self._agents)}

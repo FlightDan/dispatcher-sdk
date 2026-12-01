@@ -741,13 +741,25 @@ class Wave1AuditRegressionTests(unittest.TestCase):
             state_dir = root / "s2"
             with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
                 with AgentApp(good_spec, state_dir=state_dir, base_dir=base_dir, adapter=_SimpleAdapter()) as app:
-                    inv = app.worker("hello", request_id="ok-1")
-                    self.assertEqual(inv.wait(15), "ok:hello")
-                    workdir = state_dir / "invocations" / inv.invocation_id
+                    app._INVOCATION_WORKDIR_KEEP_RECENT = 1
+                    inv1 = app.worker("hello-1", request_id="ok-1")
+                    self.assertEqual(inv1.wait(15), "ok:hello-1")
+                    workdir1 = state_dir / "invocations" / inv1.invocation_id
+                    # Most recent settled workdir is preserved for post-run inspection.
+                    self.assertTrue(workdir1.exists())
+                    time.sleep(0.02)
+                    inv2 = app.worker("hello-2", request_id="ok-2")
+                    self.assertEqual(inv2.wait(15), "ok:hello-2")
+                    workdir2 = state_dir / "invocations" / inv2.invocation_id
                     deadline = time.monotonic() + 3.0
-                    while workdir.exists() and time.monotonic() < deadline:
+                    while workdir1.exists() and time.monotonic() < deadline:
+                        app._cleanup_settled_invocation_workdirs()
                         time.sleep(0.02)
-                    self.assertFalse(workdir.exists(), "settled per_task invocation workdir was not cleaned up")
+                    self.assertFalse(workdir1.exists(), "excess settled per_task invocation workdir was not cleaned up")
+                    self.assertTrue(workdir2.exists(), "most recent per_task invocation workdir should be retained")
+                    # Explicit keep_recent=0 cleans remaining settled workdirs.
+                    app._cleanup_settled_invocation_workdirs(keep_recent=0)
+                    self.assertFalse(workdir2.exists())
 
     def test_application_state_size_limit_enforced_in_reopen_and_cross_store_registration(self):
         with tempfile.TemporaryDirectory() as tmp:

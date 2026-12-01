@@ -1,6 +1,7 @@
 """Agent calls and frozen dependency graphs on the public Orchestrator API."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from contextlib import contextmanager, nullcontext
 import json
@@ -12,6 +13,7 @@ import stat
 import sys
 import threading
 import time
+from typing import Any
 from uuid import uuid4
 
 from ..application_budget import ApplicationBudget, BudgetError
@@ -25,9 +27,10 @@ from .files import FileTools, validate_shared_roots
 from .knowledge import KnowledgeStore, ScopedKnowledge, KnowledgeConflictError, KnowledgePermissionError
 from .native_activity import NativeActivity, inspect_native_activity
 from .permissions import PermissionJournal, PermissionRevokedError, permissions_status
+from .preflight import DiagnosticItem, PreflightError, run_preflight
 from .runtime import RuntimeRequest
 from .resource_ownership import ResourceCleanupUnknownError
-from .spec import ApplicationSpec, AgentConfigurationError
+from .spec import AgentSpec, ApplicationSpec, AgentConfigurationError
 from .store import AgentStore, AgentConflictError, encode, _STDLIB_CONNECT
 from .task_instances import workspace_binding_matches
 from .validation import ValidationContext, ValidatorRegistry, ValidatorExecutionError
@@ -971,18 +974,118 @@ class _InvocationContext:
         return self.app.native_ownership.complete(operation_id)
 
 
+def _coerce_agent_spec(
+    spec: ApplicationSpec | Mapping[str, Any] | Sequence[AgentSpec | str] | None,
+    *,
+    model: str | None = None,
+    allow_internal_calls: bool = False,
+) -> ApplicationSpec:
+    if model is not None and (type(model) is not str or not model.strip()):
+        raise AgentConfigurationError("model must be a non-empty string")
+    resolved: ApplicationSpec
+    if spec is None:
+        defaults = {"runtime": {"model": model}} if model is not None else {}
+        resolved = ApplicationSpec({"agent": {}}, defaults=defaults)
+    elif isinstance(spec, ApplicationSpec):
+        doc = spec.to_dict()
+        if model is not None:
+            doc["defaults"]["runtime"]["model"] = model
+            for cfg in doc["agents"].values():
+                if cfg["runtime"]["model"] is None:
+                    cfg["runtime"]["model"] = model
+        resolved = ApplicationSpec.from_mapping(doc)
+    elif isinstance(spec, Mapping):
+        if "agents" in spec and isinstance(spec["agents"], Mapping):
+            base_spec = ApplicationSpec.from_mapping(spec)
+            doc = base_spec.to_dict()
+            if model is not None:
+                doc["defaults"]["runtime"]["model"] = model
+                for cfg in doc["agents"].values():
+                    if cfg["runtime"]["model"] is None:
+                        cfg["runtime"]["model"] = model
+            resolved = ApplicationSpec.from_mapping(doc)
+        else:
+            defaults = {"runtime": {"model": model}} if model is not None else {}
+            resolved = ApplicationSpec(spec, defaults=defaults)
+    elif isinstance(spec, Sequence) and not isinstance(spec, (str, bytes, bytearray)):
+        if not spec:
+            raise AgentConfigurationError("agents sequence must not be empty")
+        agents_map: dict[str, AgentSpec | dict[str, Any]] = {}
+        for item in spec:
+            if isinstance(item, AgentSpec):
+                if item.name in agents_map:
+                    raise AgentConfigurationError(f"duplicate agent name {item.name!r}")
+                agents_map[item.name] = item
+            elif isinstance(item, str):
+                if item in agents_map:
+                    raise AgentConfigurationError(f"duplicate agent name {item!r}")
+                agents_map[item] = {}
+            else:
+                raise AgentConfigurationError("agent sequence entries must be AgentSpec or str")
+        defaults = {"runtime": {"model": model}} if model is not None else {}
+        resolved = ApplicationSpec(agents_map, defaults=defaults)
+    else:
+        raise TypeError("spec must be ApplicationSpec, Mapping, sequence of AgentSpec/str, or None")
+    if allow_internal_calls:
+        resolved = resolved.with_internal_calls()
+    return resolved
+
+
+def _inside_git_repo(directory: Path) -> bool:
+    probe = directory.resolve()
+    while True:
+        if (probe / ".git").exists():
+            return True
+        if probe == probe.parent:
+            return False
+        probe = probe.parent
+
+
+def _ensure_gitignore_entry(parent_dir: Path, entry: str) -> None:
+    """Append ``entry`` to ``parent_dir/.gitignore`` when inside a git repo or .gitignore exists."""
+    gitignore = parent_dir / ".gitignore"
+    if not gitignore.is_file() and not _inside_git_repo(parent_dir):
+        return
+    try:
+        existing = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
+        stripped = entry.rstrip("/")
+        for line in existing.splitlines():
+            token = line.strip()
+            if token in (entry, stripped, "/" + entry, "/" + stripped):
+                return
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with gitignore.open("a", encoding="utf-8") as stream:
+            stream.write(f"{prefix}{entry}\n")
+    except OSError:
+        pass
+
+
 class AgentApp:
     """Own a local SDK host. Closing it releases the host, not a durable daemon.
 
     Use ``with AgentApp(spec, state_dir=..., adapter=...)``. The sidecar retains
     frozen invocation intent; the SDK owns every execution and result.
     """
-    def __init__(self, spec: ApplicationSpec, *, state_dir, adapter=None, base_dir=None, validators=None,
-                 shared_roots=None, workspace_roots=None, workspace_registry=None,
-                 orchestrator: Orchestrator | None = None, runtime_host=None):
-        if not isinstance(spec, ApplicationSpec):
-            raise TypeError("spec must be ApplicationSpec")
-        self.spec = ApplicationSpec.from_mapping(spec.to_dict())
+    def __init__(
+        self,
+        spec: ApplicationSpec | Mapping[str, Any] | Sequence[AgentSpec | str] | None = None,
+        *,
+        model: str | None = None,
+        state_dir: str | Path = "./.dispatcher-state",
+        adapter=None,
+        base_dir=None,
+        validators=None,
+        shared_roots=None,
+        workspace_roots=None,
+        workspace_registry=None,
+        preflight: bool | None = None,
+        allow_internal_calls: bool = False,
+        orchestrator: Orchestrator | None = None,
+        runtime_host=None,
+    ):
+        resolved_spec = _coerce_agent_spec(
+            spec, model=model, allow_internal_calls=allow_internal_calls
+        )
         if validators is None:
             validators = ValidatorRegistry()
         elif isinstance(validators, dict):
@@ -992,12 +1095,38 @@ class AgentApp:
             validators = registry
         if not isinstance(validators, ValidatorRegistry):
             raise TypeError("validators must be a ValidatorRegistry or mapping of names to callables")
+        target_state_dir = Path(state_dir).absolute()
+        target_base_dir = Path(base_dir or Path.cwd()).absolute()
+
+        # Run side-effect-free preflight BEFORE creating directories, .gitignore,
+        # host locks, or SQLite stores. Default on for shorthand AgentApp(model=...)
+        # / AgentApp(); default off for explicit AgentApp(spec, ...).
+        should_preflight = (spec is None or model is not None) if preflight is None else bool(preflight)
+        if should_preflight:
+            diagnostics = run_preflight(
+                resolved_spec,
+                state_dir=target_state_dir,
+                base_dir=target_base_dir,
+                adapter=adapter,
+            )
+            if any(item.severity == "error" for item in diagnostics):
+                raise PreflightError(diagnostics)
+
+        self.spec = resolved_spec
         self.validators = validators
-        self.state_dir = Path(state_dir).absolute()
-        self.base_dir = Path(base_dir or Path.cwd()).absolute()
+        self.state_dir = target_state_dir
+        self.base_dir = target_base_dir
+        existed_before = self.state_dir.exists() or self.state_dir.is_symlink()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not existed_before and os.name != "nt":
+            try:
+                os.chmod(self.state_dir, 0o700)
+            except OSError:
+                pass
         if self.state_dir.is_symlink() or (os.name != "nt" and self.state_dir.stat().st_mode & 0o022):
             raise PermissionError("agent state directory must be host-owned and not group/world writable")
+        if not existed_before and self.state_dir.name == ".dispatcher-state":
+            _ensure_gitignore_entry(self.state_dir.parent, ".dispatcher-state/")
         self._shared_roots = validate_shared_roots(shared_roots, self.state_dir)
         if adapter is None:
             from .opencode import OpenCodeAdapter
@@ -1732,8 +1861,80 @@ class AgentApp:
             raise UnsupportedAgentConfiguration("invalid workspace identity marker")
         return {"version": "sdk-workspace-v2", "path": canonical_path, "workspace_id": ws_id}
 
-    def invoke(self, name: str, input=None, *, request_id: str | None = None,
+    @classmethod
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        model: str | None = None,
+        state_dir: str | Path = "./.dispatcher-state",
+        adapter=None,
+        base_dir: str | Path | None = None,
+        validators=None,
+        shared_roots=None,
+        workspace_roots=None,
+        workspace_registry=None,
+        preflight: bool = True,
+        allow_internal_calls: bool = False,
+        orchestrator: Orchestrator | None = None,
+        runtime_host=None,
+    ) -> AgentApp:
+        """Load an ApplicationSpec from YAML and construct an AgentApp."""
+        file_path = Path(path).absolute()
+        spec = ApplicationSpec.from_yaml(file_path)
+        return cls(
+            spec,
+            model=model,
+            state_dir=state_dir,
+            adapter=adapter,
+            base_dir=file_path.parent if base_dir is None else base_dir,
+            validators=validators,
+            shared_roots=shared_roots,
+            workspace_roots=workspace_roots,
+            workspace_registry=workspace_registry,
+            preflight=preflight,
+            allow_internal_calls=allow_internal_calls,
+            orchestrator=orchestrator,
+            runtime_host=runtime_host,
+        )
+
+    def preflight(
+        self,
+        *,
+        target_agent: str | None = None,
+        check_env: bool = True,
+        raise_on_error: bool = True,
+    ) -> list[DiagnosticItem]:
+        """Run side-effect-free preflight checks for this application."""
+        diagnostics = run_preflight(
+            self.spec,
+            state_dir=self.state_dir,
+            base_dir=self.base_dir,
+            adapter=self.adapter,
+            check_env=check_env,
+            check_state_dir=True,
+            check_lock=self._host_lock is None,
+            target_agent=target_agent,
+        )
+        if raise_on_error and any(item.severity == "error" for item in diagnostics):
+            raise PreflightError(diagnostics)
+        return diagnostics
+
+    def _resolve_invoke_target(self, name: Any, input: Any) -> tuple[str, Any]:
+        agents = self.spec.to_dict()["agents"]
+        if name is None:
+            if len(agents) == 1:
+                return next(iter(agents)), input
+            raise AgentConfigurationError("agent name is required when multiple agents are configured")
+        if input is None and len(agents) == 1 and (not isinstance(name, str) or name not in agents):
+            return next(iter(agents)), name
+        if not isinstance(name, str):
+            raise AgentConfigurationError("agent name must be a string")
+        return name, input
+
+    def invoke(self, name: Any = None, input: Any = None, *, request_id: str | None = None,
                session_key: str | None = None, resume_from: str | None = None) -> Invocation:
+        name, input = self._resolve_invoke_target(name, input)
         with self._lock:
             self._ensure_open()
             if self._read_host_tools_revision() != self._runtime_host_tools_revision:
@@ -1783,6 +1984,25 @@ class AgentApp:
             self._submit_root(row)
             self.start()
             return Invocation(self, row["invocation_id"])
+
+    def run_once(
+        self,
+        name: Any = None,
+        input: Any = None,
+        *,
+        timeout: float = 30,
+        request_id: str | None = None,
+        session_key: str | None = None,
+        resume_from: str | None = None,
+    ) -> Any:
+        """Invoke an agent once and synchronously wait for its output."""
+        return self.invoke(
+            name,
+            input,
+            request_id=request_id,
+            session_key=session_key,
+            resume_from=resume_from,
+        ).wait(timeout=timeout)
 
     def invocation(self, invocation_id: str) -> Invocation:
         self._ensure_open()
@@ -2947,14 +3167,20 @@ class AgentApp:
             if terminal in {"succeeded", "failed", "cancelled"}:
                 self._cleanup_settled_invocation_workdirs(invocation_id=row["invocation_id"])
 
+    _INVOCATION_WORKDIR_KEEP_RECENT = 64
+
     def _cleanup_settled_invocation_workdirs(
         self,
         *,
         limit: int = 32,
         invocation_id: str | None = None,
+        keep_recent: int | None = None,
     ) -> int:
         """Bounded cleanup of settled per_task state_dir/invocations/<id>/ workdirs.
 
+        Retains up to ``keep_recent`` (default ``_INVOCATION_WORKDIR_KEEP_RECENT``)
+        most recent invocation directories so callers and audit tools can inspect
+        recently finished task workspaces, while preventing unbounded disk growth.
         Only removes a directory once the invocation is terminal (succeeded,
         failed, or cancelled), not a service/instance invocation, has no active
         local resource owner, and all native/resource ownership receipts are
@@ -2969,28 +3195,35 @@ class AgentApp:
             invocations_root = invocations_dir.resolve()
         except OSError:
             return 0
+        effective_keep = self._INVOCATION_WORKDIR_KEEP_RECENT if keep_recent is None else max(0, int(keep_recent))
         candidates: list[Path] = []
-        if invocation_id is not None:
+        max_removals = max(1, int(limit))
+        if invocation_id is not None and effective_keep == 0:
             if not invocation_id or "/" in invocation_id or "\\" in invocation_id or invocation_id in {".", ".."}:
                 return 0
             candidate = invocations_dir / invocation_id
             if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
                 candidates.append(candidate)
         else:
-            scan_cap = max(1, int(limit)) * 4
+            entries: list[tuple[float, str, Path]] = []
             try:
                 with os.scandir(invocations_dir) as it:
                     for entry in it:
-                        if len(candidates) >= scan_cap:
-                            break
                         try:
                             if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                                candidates.append(Path(entry.path))
+                                st = entry.stat(follow_symlinks=False)
+                                entries.append((st.st_mtime, entry.name, Path(entry.path)))
                         except OSError:
                             continue
             except OSError:
                 return 0
-        if not candidates:
+            if effective_keep > 0 and len(entries) <= effective_keep:
+                return 0
+            entries.sort(key=lambda item: (item[0], item[1]))
+            excess = len(entries) - effective_keep if effective_keep > 0 else len(entries)
+            max_removals = min(max_removals, excess)
+            candidates = [item[2] for item in entries]
+        if not candidates or max_removals <= 0:
             return 0
         removed = 0
         try:
@@ -3002,7 +3235,7 @@ class AgentApp:
                 has_native = "agent_native_ownership" in tables
                 has_resource = "agent_resource_ownership" in tables
                 for target in candidates:
-                    if removed >= limit:
+                    if removed >= max_removals:
                         break
                     inv_id = target.name
                     with self._resources_lock:
@@ -3243,7 +3476,8 @@ class AgentApp:
                                       ("agent_send", "Send to an allowed declared Agent in this same request chain.")):
                 tools.append({"name": name, "description": description,
                     "inputSchema": {"type": "object", "properties": {"agent": {"type": "string"},
-                        "input": {}, "request_id": {"type": "string"}}, "required": ["agent", "input", "request_id"],
+                        "input": {}, "request_id": {"type": "string"}, "timeout_seconds": {"type": "number"}},
+                        "required": ["agent", "input"],
                         "additionalProperties": False}})
             tools.append({"name": "agent_wait", "description": "Wait for an admitted invocation; cyclic waits are rejected.",
                 "inputSchema": {"type": "object", "properties": {"invocation_id": {"type": "string"}},
@@ -4052,8 +4286,34 @@ class AgentApp:
             raise TimeoutError("SDK child waiters have not stopped; application still owns its resources")
         # Keep the routing/OS ownership lock until the SDK confirms cleanup.
         if self._owns_orchestrator:
-            if not self.host.stop(timeout=max(0, close_deadline - time.monotonic())):
-                raise TimeoutError("SDK host cleanup is incomplete; application still owns its resources")
+            from ..orchestrator.host import OrchestratorHostTimeoutError
+            retry_delay = 0.01
+            while True:
+                remaining = max(0.0, close_deadline - time.monotonic())
+                try:
+                    stopped = self.host.stop(timeout=remaining)
+                except OrchestratorHostTimeoutError as exc:
+                    report = getattr(exc, "report", None)
+                    if (
+                        report is not None
+                        and getattr(report, "can_continue_waiting", False)
+                        and time.monotonic() < close_deadline
+                    ):
+                        sleep_for = min(retry_delay, max(0.0, close_deadline - time.monotonic()))
+                        if sleep_for > 0:
+                            time.sleep(sleep_for)
+                        retry_delay = min(0.05, retry_delay * 2)
+                        if time.monotonic() < close_deadline:
+                            continue
+                    raise
+                if stopped:
+                    break
+                if time.monotonic() >= close_deadline:
+                    raise TimeoutError("SDK host cleanup is incomplete; application still owns its resources")
+                sleep_for = min(retry_delay, max(0.0, close_deadline - time.monotonic()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                retry_delay = min(0.05, retry_delay * 2)
         else:
             try:
                 self._before_runtime_close_once(deadline=close_deadline)

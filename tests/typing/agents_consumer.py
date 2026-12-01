@@ -9,11 +9,19 @@ from dispatcher_sdk.agents import (
     SUPPORTED_ACTIONS,
     SUPPORTED_METRICS,
     AgentApp,
+    AgentConfigurationError,
+    AgentExecutionError,
     AgentHandle,
     AgentRun,
+    AgentSpec,
     ApplicationSpec,
+    DiagnosticItem,
     Invocation,
     MountedAgents,
+    OpenCodeAdapter,
+    PreflightError,
+    run_preflight,
+    upgrade_agent_store,
 )
 from dispatcher_sdk.agents.runtime import RuntimeContext
 from dispatcher_sdk.agents.host import AgentClient
@@ -72,3 +80,48 @@ def consume_090_agents_and_supervision(
     dispatcher.mount_agents()  # type: ignore[call-arg]
     orchestrator.mount_agents()  # type: ignore[call-arg]
     print(metrics, actions, handle)
+
+
+def consume_dx_and_preflight(spec: ApplicationSpec) -> None:
+    planner = AgentSpec("planner", can_invoke=["worker"], can_send=["worker"])
+    assert_type(planner, AgentSpec)
+    internal = spec.with_internal_calls()
+    assert_type(internal, ApplicationSpec)
+
+    app_simple = AgentApp(model="openai/gpt-4o", preflight=False)
+    assert_type(app_simple, AgentApp)
+    app_seq = AgentApp([planner, "worker"], model="openai/gpt-4o", allow_internal_calls=True, preflight=False)
+    assert_type(app_seq, AgentApp)
+    app_file = AgentApp.from_file("agents.yaml", allow_internal_calls=True, preflight=False)
+    assert_type(app_file, AgentApp)
+
+    items = app_simple.preflight(raise_on_error=False)
+    assert_type(items, list[DiagnosticItem])
+    standalone_items = run_preflight(spec, state_dir="./.dispatcher-state")
+    assert_type(standalone_items, list[DiagnosticItem])
+    if standalone_items:
+        assert_type(standalone_items[0].code, str)
+        assert_type(standalone_items[0].format(), str)
+
+    preflight_exc = PreflightError(standalone_items)
+    preflight_err: AgentConfigurationError = preflight_exc
+    assert_type(preflight_exc.diagnostics, tuple[DiagnosticItem, ...])
+    assert_type(preflight_exc.errors, tuple[DiagnosticItem, ...])
+
+    inv = app_simple.invoke("summarize this")
+    assert_type(inv, Invocation)
+    result = app_simple.run_once("summarize this", timeout=15.0, request_id="req-1")
+    assert_type(app_simple.run("run-1"), AgentRun)
+
+    adapter = OpenCodeAdapter()
+    assert_type(adapter, OpenCodeAdapter)
+    upgraded = upgrade_agent_store("./.dispatcher-state", from_version=1)
+    assert_type(upgraded, dict[str, int])
+
+    try:
+        raise AgentExecutionError({"state": "failed"})
+    except AgentExecutionError as exc:
+        assert_type(exc, AgentExecutionError)
+
+    app_simple.run_once(bad_kw=1)  # type: ignore[call-arg]
+    print(result, preflight_err)
