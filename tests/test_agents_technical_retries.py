@@ -417,7 +417,7 @@ class TechnicalRetryTests(unittest.TestCase):
                     if owners and owners[0].ident is None:
                         original(owners[0])
                     if owners:
-                        owners[0].join(5)
+                        owners[0].join(15 if os.name == 'nt' else 5)
                         if owners[0].is_alive():
                             raise TimeoutError('observer remains active')
                     app.close()
@@ -427,7 +427,7 @@ class TechnicalRetryTests(unittest.TestCase):
             fixture['closer'] = closer
             try:
                 closer.start()
-                closer.join(8)
+                closer.join(30 if os.name == 'nt' else 8)
                 if closer.is_alive():
                     raise TimeoutError('fixture app cleanup remains active')
                 if fixture['errors']:

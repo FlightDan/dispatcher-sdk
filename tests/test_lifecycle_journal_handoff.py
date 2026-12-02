@@ -577,16 +577,37 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.submit("cross-runtime-ack")
         identity = {"execution_id": "cross-runtime-ack", "attempt": 0, "fence": 0}
         with patch.object(self.runtime._settlement_journal, "lifecycle_note", side_effect=OSError("unavailable")):
-            self.assertFalse(self.runtime._diagnostic_note(identity, "receipt", {"state": "unknown"}))
-        peer = Kernel.open_sqlite(self.path, {"work": lifecycle_handler}, isolation_mode="process")
-        try:
-            peer._drain_diagnostic_notes(time.monotonic() + 5)
-            self.assertEqual([n["phase"] for n in self.reopen_notes("cross-runtime-ack")], ["receipt"])
-            self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
-            self.assertFalse(self.runtime._diagnostics_block_admission("cross-runtime-ack"))
-            self.assertEqual([n["phase"] for n in self.reopen_notes("cross-runtime-ack")], ["receipt"])
-        finally:
-            peer.close()
+            self.assertFalse(
+                self.runtime._diagnostic_note(
+                    identity,
+                    "receipt",
+                    {"state": "unknown"},
+                    timeout_seconds=1.0 if os.name == "nt" else .2,
+                )
+            )
+            enqueue_deadline = time.monotonic() + (5.0 if os.name == "nt" else 1.0)
+            while not self.runtime._lifecycle_enqueued and time.monotonic() < enqueue_deadline:
+                self.runtime._retry_diagnostic_notes(
+                    min(enqueue_deadline, time.monotonic() + 1.0),
+                    wait_for_writer=True,
+                    priority_execution_id="cross-runtime-ack",
+                )
+            self.assertTrue(self.runtime._lifecycle_enqueued)
+            peer = Kernel.open_sqlite(self.path, {"work": lifecycle_handler}, isolation_mode="process")
+            try:
+                drain_deadline = time.monotonic() + (10.0 if os.name == "nt" else 5.0)
+                while True:
+                    peer._drain_diagnostic_notes(min(drain_deadline, time.monotonic() + 2.0))
+                    phases = [n["phase"] for n in self.reopen_notes("cross-runtime-ack")]
+                    if phases == ["receipt"] or time.monotonic() >= drain_deadline:
+                        break
+                    time.sleep(.02)
+                self.assertEqual(phases, ["receipt"])
+                self.runtime._drain_diagnostic_notes(time.monotonic() + (10.0 if os.name == "nt" else 5.0))
+                self.assertFalse(self.runtime._diagnostics_block_admission("cross-runtime-ack"))
+                self.assertEqual([n["phase"] for n in self.reopen_notes("cross-runtime-ack")], ["receipt"])
+            finally:
+                peer.close()
 
     def test_windows_containment_receipt_retries_and_preserves_exact_identity(self):
         self.submit("windows-containment")

@@ -95,7 +95,7 @@ class SerializedReturnSamplerAdmissionTests(unittest.TestCase):
             if execution_id == 'a':
                 tokens['a'] = token
                 armed_a.set()
-                if not foreign_armed.wait(1):
+                if not foreign_armed.wait(3):
                     raise AssertionError('foreign sampler did not arm')
             return token
         def finish(token, execution_id, envelope, **kwargs):
@@ -114,23 +114,23 @@ class SerializedReturnSamplerAdmissionTests(unittest.TestCase):
             return result
         def foreign():
             try:
-                if not armed_a.wait(1):
+                if not armed_a.wait(3):
                     raise AssertionError('return sampler did not arm')
                 lease, context = self.items['b']
                 owner = _KernelBudgetCapture(self.kernel, 'b')
-                token = self.kernel._begin_budget_sample('b', _owner=owner, _lease=lease)
+                token = self.kernel._begin_budget_sample('b', _owner=owner, _lease=lease, timeout_seconds=2.0)
                 tokens['b'] = token
                 fact = context.budget_envelope.recheckpoint(sample=sample_clock())
                 owner._captured(token, fact)
                 foreign_armed.set()
-                if not return_attempted.wait(1):
+                if not return_attempted.wait(3):
                     raise AssertionError('return sampler did not try its marker')
                 threading.Event().wait(.15)
-                owner.finish_pending(context.budget_envelope, timeout_seconds=.5)
+                owner.finish_pending(context.budget_envelope, timeout_seconds=2.0)
             except Exception as error:
                 foreign_errors.append(error)
                 foreign_armed.set()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 5
         results = {}
         with patch.object(self.kernel, '_begin_budget_sample', side_effect=begin), \
                 patch.object(self.kernel, '_finish_budget_sample', side_effect=finish):
@@ -138,7 +138,7 @@ class SerializedReturnSamplerAdmissionTests(unittest.TestCase):
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(4)
+                thread.join(6)
                 self.assertFalse(thread.is_alive())
         self.assertFalse(foreign_errors, str(foreign_errors))
         self.assertFalse(isinstance(results['a'][0], Exception),

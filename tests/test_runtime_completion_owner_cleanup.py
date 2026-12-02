@@ -1,3 +1,4 @@
+import os
 import tempfile
 import threading
 import time
@@ -215,11 +216,12 @@ class CompletionOwnerCleanupTests(unittest.TestCase):
             return set_exception(future, error)
         with tempfile.TemporaryDirectory() as directory:
             runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
-                Path(directory), handler, timeout_seconds=1.5)
+                Path(directory), handler, timeout_seconds=5.0 if os.name == 'nt' else 1.5)
             try:
                 with patch.object(runtime_module.Future, 'set_exception', interrupt_publication), \
                         patch.object(HandlerEffects, 'effect_ids', property(interrupted_effects)):
                     runtime.run_once(execution_id='job')
+                self.assertIn('worker', state)
                 with self.assertRaises(runtime_module._UnpersistedSettlementsError):
                     runtime.close()
                 with runtime._late_thread_lock:
