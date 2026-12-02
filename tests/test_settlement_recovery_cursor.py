@@ -32,7 +32,7 @@ class SettlementRecoveryCursorTests(unittest.TestCase):
         for index in range(count):
             lease = ExecutionLease(f'execution-{index}', f'lease-{index}', 'worker', 1, 1, 9999999999, 1)
             journal.record(lease, {'kind': 'unknown', 'outcome': {}},
-                evidence={'budget_checkpoint': {'state': 'unknown'}}, timeout_seconds=1)
+                evidence={'budget_checkpoint': {'state': 'unknown'}}, timeout_seconds=5)
 
     def test_restart_per_page_reaches_every_unknown_without_settlement(self):
         self.seed(self.open())

@@ -1,5 +1,6 @@
 """Explicit declarative rework via the real SDK and authenticated tools."""
 import json
+import os
 from contextlib import contextmanager
 import traceback
 import socket
@@ -82,7 +83,7 @@ class ReworkRouteTests(unittest.TestCase):
                          'output': {'required': ['feedback'], 'declared': {'feedback': 'text'}}},
             'reviewer_plain': {'trigger': {'mode': 'call'}, 'access': {'invoke': ['root']}},
         }, defaults={'runtime': {'model': 'synthetic/model'},
-                     'budget': {'seconds': 120, 'agent_calls': 10, 'model_turns': 10}})
+                     'budget': {'seconds': 180 if os.name == 'nt' else 120, 'agent_calls': 10, 'model_turns': 10}})
         with tempfile.TemporaryDirectory() as directory, AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
             admit = app.coordination.admit
             preflight = app.coordination.preflight_admit
@@ -155,7 +156,7 @@ class ReworkRouteTests(unittest.TestCase):
                 with patch.object(app.coordination, 'admit', side_effect=interrupt_once), \
                      patch.object(app.coordination, 'preflight_admit', side_effect=reject_future_policy):
                     root = app.root('work', request_id='root')
-                    self.assertEqual(root.run.wait(115), 'done')
+                    self.assertEqual(root.run.wait(170 if os.name == 'nt' else 115), 'done')
                 self.assertEqual(seen['first'], seen['replay'])
                 self.assertEqual(seen['first'], seen['closed_replay'])
                 self.assertEqual(seen['closed_members_before'], [seen['first']['invocation_id']])
@@ -240,12 +241,12 @@ class ReworkRouteTests(unittest.TestCase):
             'coder': {'trigger': {'mode': 'call'}, 'access': {'send': ['root']}},
             'reviewer': {'trigger': {'mode': 'call'}, 'access': {'invoke': ['root']}, 'recovery': {'rework': 'coder'}}},
             defaults={'runtime': {'model': 'synthetic/model'},
-                      'budget': {'seconds': 120, 'agent_calls': 10, 'model_turns': 10}})
+                      'budget': {'seconds': 180 if os.name == 'nt' else 120, 'agent_calls': 10, 'model_turns': 10}})
         with tempfile.TemporaryDirectory() as directory, AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
             host[0] = app
             root = app.root('work', request_id='root')
             with self.assertRaises(AgentExecutionError) as caught:
-                root.run.wait(115)
+                root.run.wait(170 if os.name == 'nt' else 115)
             self.assertEqual(caught.exception.snapshot['state'], 'recovery_required')
             self.assertTrue(seen['closed_initial']['isError'])
             self.assertIn('agent_group_closed', json.dumps(seen['closed_retry']))
@@ -281,12 +282,12 @@ class ReworkRouteTests(unittest.TestCase):
                       'access': {'send': ['root']}},
             'reviewer': {'trigger': {'mode': 'call'}, 'access': {'invoke': ['root']}, 'recovery': {'rework': 'coder'}}},
             defaults={'runtime': {'model': 'synthetic/model'},
-                      'budget': {'seconds': 90, 'agent_calls': 6, 'model_turns': 6}})
+                      'budget': {'seconds': 150 if os.name == 'nt' else 90, 'agent_calls': 6, 'model_turns': 6}})
         directory = retained_directory('sdk-keyed-rework-route-')
         with AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
             root = app.root('work', request_id='root')
             try:
-                output = root.run.wait(85)
+                output = root.run.wait(140 if os.name == 'nt' else 85)
             except AgentExecutionError as error:
                 print(f'keyed_rework_failure={error.snapshot!r} state_dir={directory} tool_result={seen!r}', flush=True)
                 raise

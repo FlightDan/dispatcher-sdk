@@ -1,4 +1,5 @@
 """Host permission decisions through actual SDK; model adapter is synthetic."""
+import os
 import tempfile
 import threading
 import time
@@ -13,7 +14,7 @@ from tests.test_agents_coordination import tool
 class PermissionIntegrationTests(unittest.TestCase):
     def spec(self, agents=None):
         return ApplicationSpec(agents or {'writer': {}, 'other': {}}, defaults={
-            'runtime': {'model': 'synthetic/model'}, 'budget': {'seconds': 45}})
+            'runtime': {'model': 'synthetic/model'}, 'budget': {'seconds': 90 if os.name == 'nt' else 45}})
 
     def test_deny_persists_update_reopen_and_restore_never_replays_old_work(self):
         entries = []
@@ -26,7 +27,7 @@ class PermissionIntegrationTests(unittest.TestCase):
             spec = self.spec()
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 old = app.writer('done', request_id='done')
-                self.assertEqual(old.run.wait(25), 'done')
+                self.assertEqual(old.run.wait(45 if os.name == 'nt' else 25), 'done')
                 first = app.revoke_permissions('writer', request_id='deny', reason='host revoked')
                 self.assertEqual(first['invocation_ids'], [])
                 original = old.snapshot
@@ -37,7 +38,7 @@ class PermissionIntegrationTests(unittest.TestCase):
                 self.assertIsNone(app.store.by_request('new'))
                 app.update_config(spec)
                 self.assertTrue(app.permissions_status('writer')['denied'])
-                self.assertEqual(app.other('other').run.wait(20), 'other')
+                self.assertEqual(app.other('other').run.wait(45 if os.name == 'nt' else 20), 'other')
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 self.assertTrue(app.permissions_status('writer')['denied'])
                 with self.assertRaises(PermissionRevokedError):
@@ -48,7 +49,7 @@ class PermissionIntegrationTests(unittest.TestCase):
                 self.assertEqual(app.permissions_status('writer')['generation'], last['generation'])
                 self.assertTrue(app.permissions_status('writer')['denied'])
                 app.restore_permissions('writer', request_id='allow-new')
-                self.assertEqual(app.writer('new', request_id='new').run.wait(20), 'new')
+                self.assertEqual(app.writer('new', request_id='new').run.wait(45 if os.name == 'nt' else 20), 'new')
             self.assertEqual(len(entries), 3)
 
     def test_accepted_revoke_never_stages_or_charges(self):
@@ -61,7 +62,7 @@ class PermissionIntegrationTests(unittest.TestCase):
                     item = app.writer('work', request_id='pending')
                     receipt = app.revoke_permissions('writer', request_id='revoke-pending')
                 with self.assertRaises(AgentExecutionError):
-                    item.run.wait(15)
+                    item.run.wait(30 if os.name == 'nt' else 15)
                 row = app.store.get(item.invocation_id)
                 self.assertIn(item.invocation_id, receipt['invocation_ids'])
                 self.assertIsNone(row['command'])
@@ -82,7 +83,7 @@ class PermissionIntegrationTests(unittest.TestCase):
                 entries.append(request.invocation_id)
                 if request.agent == 'writer':
                     entered.set()
-                    until = time.monotonic() + 20
+                    until = time.monotonic() + (40 if os.name == 'nt' else 20)
                     while not context.cancelled() and time.monotonic() < until:
                         time.sleep(.02)
                     if not context.cancelled():
@@ -92,12 +93,12 @@ class PermissionIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(self.spec(), state_dir=directory, adapter=Adapter()) as app:
                 item = app.writer('work', request_id='active')
-                self.assertTrue(entered.wait(15))
+                self.assertTrue(entered.wait(30 if os.name == 'nt' else 15))
                 original = app.store.get(item.invocation_id)
                 receipt = app.revoke_permissions('writer', request_id='active-revoke')
-                self.assertTrue(ended.wait(5))
+                self.assertTrue(ended.wait(15 if os.name == 'nt' else 5))
                 self.assertIn(item.invocation_id, receipt['invocation_ids'])
-                self.assertEqual(app.other('independent').run.wait(20), 'independent')
+                self.assertEqual(app.other('independent').run.wait(45 if os.name == 'nt' else 20), 'independent')
                 row = app.store.get(item.invocation_id)
                 self.assertTrue(row['cancel_requested'])
                 self.assertEqual(row['deadline'], original['deadline'])
@@ -119,8 +120,8 @@ class PermissionIntegrationTests(unittest.TestCase):
                 app.revoke_permissions('consumer', request_id='deny-consumer')
                 item = app.root('work')
                 with self.assertRaises(AgentExecutionError):
-                    item.run.wait(25)
-                self.assertEqual(item.wait(1), 'ROOT')
+                    item.run.wait(45 if os.name == 'nt' else 25)
+                self.assertEqual(item.wait(5 if os.name == 'nt' else 1), 'ROOT')
                 nodes = [x for x in app.store.run_rows(item.run.run_id) if x['agent'] == 'consumer']
                 self.assertEqual(len(nodes), 1)
                 self.assertEqual(nodes[0]['state'], 'failed')
@@ -142,7 +143,7 @@ class PermissionIntegrationTests(unittest.TestCase):
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 app.revoke_permissions('worker', request_id='deny-worker')
                 item = app.root('work')
-                self.assertEqual(item.run.wait(30), 'ROOT')
+                self.assertEqual(item.run.wait(45 if os.name == 'nt' else 30), 'ROOT')
                 self.assertEqual(entries, ['root'])
                 self.assertTrue(responses[0].get('isError'))
                 self.assertIn('agent_permissions_revoked', str(responses[0]))

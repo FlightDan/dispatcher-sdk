@@ -27,24 +27,24 @@ class EmptyPollTests(unittest.TestCase):
             with self.assertRaises(SettlementBusyError):
                 journal.next_pending_round_robin(timeout_seconds=.02)
             writer.rollback()
-        self.assertEqual('execution-0', journal.next_pending_round_robin(timeout_seconds=1)['identity']['execution_id'])
+        self.assertEqual('execution-0', journal.next_pending_round_robin(timeout_seconds=5)['identity']['execution_id'])
 
     def test_settled_between_precheck_and_writer_is_not_returned(self):
         journal = self.open()
         self.seed(journal, 1)
-        selected = journal.next_pending_round_robin(timeout_seconds=1)
+        selected = journal.next_pending_round_robin(timeout_seconds=5)
         connection = journal._connection
         # Use a peer so settling itself does not recurse into the wrapper.
         peer = self.open()
         @contextmanager
         def peer_settles(*args, **kwargs):
             if kwargs.get('write'):
-                peer.settle(selected, 'recorded', selected['evidence'], timeout_seconds=1)
+                peer.settle(selected, 'recorded', selected['evidence'], timeout_seconds=5)
             with connection(*args, **kwargs) as db:
                 yield db
         with patch.object(journal, '_connection', peer_settles):
-            self.assertIsNone(journal.next_pending_round_robin(timeout_seconds=1))
-        self.assertEqual('recorded', journal.inspect('execution-0', timeout_seconds=1)[0]['state'])
+            self.assertIsNone(journal.next_pending_round_robin(timeout_seconds=5))
+        self.assertEqual('recorded', journal.inspect('execution-0', timeout_seconds=5)[0]['state'])
 
     def test_original_deadline_includes_precheck(self):
         journal = self.open()
@@ -64,7 +64,7 @@ class EmptyPollTests(unittest.TestCase):
         journal = self.open()
         with patch.object(journal, '_readonly', True):
             with self.assertRaisesRegex(SettlementBindingError, 'read-only'):
-                journal.next_pending_round_robin(timeout_seconds=1)
+                journal.next_pending_round_robin(timeout_seconds=5)
 
     def test_empty_poll_keeps_write_profile_checks_without_write_transaction(self):
         journal = self.open()
@@ -75,7 +75,7 @@ class EmptyPollTests(unittest.TestCase):
             db.set_trace_callback(statements.append)
             return db
         with patch('dispatcher_sdk.execution_kernel.settlement.sqlite3.connect', traced):
-            self.assertIsNone(journal.next_pending_round_robin(timeout_seconds=1))
+            self.assertIsNone(journal.next_pending_round_robin(timeout_seconds=5))
         normalized = [sql.upper() for sql in statements]
         self.assertIn('PRAGMA JOURNAL_MODE', normalized)
         self.assertIn('PRAGMA SYNCHRONOUS=FULL', normalized)

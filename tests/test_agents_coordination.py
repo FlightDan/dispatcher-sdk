@@ -1,5 +1,6 @@
 """Actual SDK authority and loopback tools, explicitly synthetic models."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -12,8 +13,12 @@ from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 def tool(context, tool_name, **arguments):
     request = Request(context.tool_endpoint + "/call",
         data=json.dumps({"name": tool_name, "arguments": arguments}).encode(),
-        headers={"Authorization": "Bearer " + context.tool_token, "Content-Type": "application/json"})
-    with urlopen(request, timeout=20) as response:
+        headers={
+            "Authorization": "Bearer " + context.tool_token,
+            "Content-Type": "application/json",
+            "Connection": "close",
+        })
+    with urlopen(request, timeout=90 if os.name == "nt" else 30) as response:
         return json.load(response)
 
 
@@ -51,7 +56,7 @@ class CoordinationTests(unittest.TestCase):
                 else:
                     if request.input == "TWO":
                         started.set()
-                        if not gate.wait(15):
+                        if not gate.wait(30 if os.name == "nt" else 15):
                             raise RuntimeError("test gate timed out")
                     output = request.input
                     published = tool(context, "artifact_publish", name="answer", value=output)

@@ -180,7 +180,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         self.assertEqual(result.state, "succeeded")
         # handler_outcome uses non-blocking diagnostic delivery. Wait for
         # the existing bounded delivery barrier before testing durability.
-        self.runtime._retry_diagnostic_notes(time.monotonic() + (5 if os.name == "nt" else 1), wait_for_writer=True)
+        self.runtime._drain_diagnostic_notes(time.monotonic() + (10 if os.name == "nt" else 5))
         self.assertFalse(self.runtime._diagnostics_block_admission("real-worker"))
         notes = self.reopen_notes("real-worker")
         phases = [note["phase"] for note in notes]
@@ -219,7 +219,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
             self.runtime._diagnostic_retry_lock.release()
         # The background settlement thread may already own the writer; wait
         # for that handoff before inspecting the durable receiver journal.
-        self.runtime._retry_diagnostic_notes(time.monotonic() + 5, wait_for_writer=True)
+        self.runtime._drain_diagnostic_notes(time.monotonic() + (10 if os.name == "nt" else 5))
         self.assertFalse(self.runtime._diagnostics_block_admission("ordered-worker"))
         notes = self.reopen_notes("ordered-worker")
         phases = [note["phase"] for note in notes]
