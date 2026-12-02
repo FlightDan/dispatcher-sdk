@@ -203,9 +203,9 @@ class ManagedChildAdmissionTests(unittest.TestCase):
                                                   'message': str(error)})
 
     @staticmethod
-    def make_command(execution_id, payload=None):
+    def make_command(execution_id, payload=None, *, timeout_seconds=10):
         return ExecutionCommandV2(execution_id, execution_id, "test-registry", "test-run", None,
-            "child", 1, RetryPolicy(), 10, {} if payload is None else payload)
+            "child", 1, RetryPolicy(), timeout_seconds, {} if payload is None else payload)
 
     def capability(self, command=None, lease=None, budget=None):
         return HandlerChildren(self.kernel, command or self.command, lease or self.lease,
@@ -518,13 +518,15 @@ class ManagedChildAdmissionTests(unittest.TestCase):
 
     def test_recovered_adoption_keeps_capacity_until_running_child_settles(self):
         with SQLiteKernel(self.journal.path.parent / "adoption.sqlite3") as kernel:
-            kernel.submit(self.make_command("parent"))
+            parent_timeout = 20 if os.name == "nt" else 10
+            parent_cmd = self.make_command("parent", timeout_seconds=parent_timeout)
+            kernel.submit(parent_cmd)
             lease = kernel.claim_and_start("parent-owner")
             budget = kernel.prepare_execution_budget(lease).enter_handler(
-                20 if os.name == "nt" else 10, origin_id="execution:parent")
+                parent_timeout, origin_id="execution:parent")
             kernel.confirm_handler_entry(lease, budget)
-            kernel.submit(self.make_command("adopted"))
-            children = HandlerChildren(kernel, self.make_command("parent"), lease, budget, self.spec, journal=self.journal)
+            kernel.submit(self.make_command("adopted", timeout_seconds=parent_timeout))
+            children = HandlerChildren(kernel, parent_cmd, lease, budget, self.spec, journal=self.journal)
             row = children._enqueue(request_id="adopt", child_id="adopted", action="adopt",
                 child_command=None, envelope=children._budget("adopt", 10 if os.name == "nt" else 5))
             kernel.adopt_child("adopted", lease, budget)

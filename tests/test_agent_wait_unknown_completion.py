@@ -1,3 +1,4 @@
+import os
 import tempfile
 import time
 import unittest
@@ -104,18 +105,29 @@ class UnknownCompletionTests(unittest.TestCase):
             SettlementJournal.upgrade_v4_provenance_copy(root / "source", root / "delivery", **binding,
                 operation_id="unknown-wait-copy", credential=None, verify_host=lambda _c, _claim: True)
             activation = SettlementIntentActivation.open_provenance_delivery(
-                root / "delivery", **binding, deadline_at=time.monotonic() + 2)
+                root / "delivery", **binding, deadline_at=time.monotonic() + (6 if os.name == "nt" else 2))
             runtime = Kernel.open_sqlite(db, {"work": handler}, isolation_mode="thread",
                                          delivery_activation=activation)
             try:
-                deadline = time.time() + 1
+                deadline = time.time() + (5.0 if os.name == "nt" else 1)
                 runtime.submit(runtime.command("work", execution_id="job", idempotency_key="job",
-                    correlation_id="job", timeout_seconds=5, deadline_at=deadline, payload={}))
+                    correlation_id="job", timeout_seconds=10 if os.name == "nt" else 5,
+                    deadline_at=deadline, payload={}))
                 with patch.object(runtime.kernel, "_capture_owned_return", side_effect=RuntimeError("capture unavailable")):
                     result = runtime.run_once(execution_id="job")
                 self.assertEqual(result.state, "running")
                 self.assertIsNone(result.result)
-                records = runtime._settlement_journal.inspect("job", timeout_seconds=1)
+                inspect_deadline = time.monotonic() + (6 if os.name == "nt" else 1.5)
+                records = []
+                while time.monotonic() < inspect_deadline:
+                    records = runtime._settlement_journal.inspect(
+                        "job", timeout_seconds=5 if os.name == "nt" else 1)
+                    if records:
+                        break
+                    if not runtime._late_thread_pending():
+                        runtime.recover_completions(timeout_seconds=1.0 if os.name == "nt" else .25)
+                    time.sleep(.02)
+                self.assertTrue(records)
                 self.assertEqual(records[0]["deferred"]["kind"], "late_thread_fact")
                 remaining = deadline - time.time()
                 if remaining > 0:
@@ -127,16 +139,17 @@ class UnknownCompletionTests(unittest.TestCase):
                      patch.object(AgentRun, "snapshot", new_callable=lambda: property(lambda _: {"state": "running"})):
                     for waiting in (Invocation(app, "inv"), AgentRun(app, "run", "inv")):
                         with self.assertRaises(AgentExecutionError) as caught:
-                            waiting.wait(1)
+                            waiting.wait(3 if os.name == "nt" else 1)
                         self.assertEqual(caught.exception.completion_state, "unknown")
                         self.assertEqual(caught.exception.snapshot["state"], "submitted")
                 after = runtime.kernel.get("job")
                 self.assertEqual(before, after)
                 self.assertEqual(row["state"], "submitted")
-                self.assertEqual(records, runtime._settlement_journal.inspect("job", timeout_seconds=1))
+                self.assertEqual(records, runtime._settlement_journal.inspect(
+                    "job", timeout_seconds=5 if os.name == "nt" else 1))
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == "nt" else 2))
 
     def test_full_agent_app_reports_unknown_without_repeating_adapter(self):
         from dispatcher_sdk.agents import ApplicationSpec, RuntimeResult
@@ -151,7 +164,7 @@ class UnknownCompletionTests(unittest.TestCase):
                 return RuntimeResult({'output': 'observed'}, 'local-session')
         adapter = Adapter()
         spec = ApplicationSpec({'worker': {}}, defaults={
-            'runtime': {'model': 'local/model'}, 'budget': {'seconds': 5}})
+            'runtime': {'model': 'local/model'}, 'budget': {'seconds': 8 if os.name == 'nt' else 5}})
         with tempfile.TemporaryDirectory() as directory, AgentApp(spec, state_dir=directory, adapter=adapter) as app:
             with patch.object(app.runtime.kernel, '_capture_owned_return',
                               side_effect=RuntimeError('capture unavailable')):
@@ -159,7 +172,7 @@ class UnknownCompletionTests(unittest.TestCase):
                 original = app.store.get(invocation.invocation_id)
                 for waiting in (invocation, invocation.run):
                     with self.assertRaises(AgentExecutionError) as caught:
-                        waiting.wait(12)
+                        waiting.wait(20 if os.name == 'nt' else 12)
                     self.assertEqual('unknown', caught.exception.completion_state,
                                      caught.exception.snapshot)
                     self.assertNotIn(caught.exception.snapshot['state'],

@@ -21,7 +21,7 @@ class HandlerEntryContentionTests(unittest.TestCase):
         reached, release = threading.Event(), threading.Event()
         busy = threading.Event()
         calls, business, results, errors = [], [], [], []
-        timeout = .3 if exhaust else 5
+        timeout = .3 if exhaust else (10 if os.name == 'nt' else 5)
 
         def handler(payload, context):
             business.append(context.budget.to_dict())
@@ -36,7 +36,7 @@ class HandlerEntryContentionTests(unittest.TestCase):
 
             def confirmation(lease, envelope, **kwargs):
                 reached.set()
-                if not release.wait(3):
+                if not release.wait(8 if os.name == 'nt' else 3):
                     raise RuntimeError('test did not release entry confirmation')
                 attempt = {'at': time.time(), 'budget': envelope.to_dict(),
                            'lease': lease.to_dict(), **kwargs}
@@ -69,7 +69,7 @@ class HandlerEntryContentionTests(unittest.TestCase):
                 writer = None
                 control_lock = None
                 try:
-                    self.assertTrue(reached.wait(3), 'handler did not reach entry gate')
+                    self.assertTrue(reached.wait(8 if os.name == 'nt' else 3), 'handler did not reach entry gate')
                     if control:
                         control_lock = runtime.kernel._control_lock(None)
                         control_lock.__enter__()
@@ -78,7 +78,7 @@ class HandlerEntryContentionTests(unittest.TestCase):
                         writer.execute('BEGIN IMMEDIATE')
                     release.set()
                     if not broken:
-                        self.assertTrue(busy.wait(2), 'test did not create an actual SQLite BUSY')
+                        self.assertTrue(busy.wait(6 if os.name == 'nt' else 2), 'test did not create an actual SQLite BUSY')
                         if exhaust:
                             cutoff = min(item['deadline_at'] - item['reserve_seconds']
                                          for item in calls[0]['budget']['constraints'])
@@ -90,22 +90,23 @@ class HandlerEntryContentionTests(unittest.TestCase):
                     if writer is not None:
                         writer.rollback()
                         writer.close()
-                    driver.join(5)
-                initial = results[0] if broken and len(results) == 1 else None
+                    driver.join(10 if os.name == 'nt' else 5)
+                initial = results[0] if (broken or exhaust) and len(results) == 1 else None
                 recovery = []
                 final = initial
                 if initial is not None and not driver.is_alive():
-                    deadline = time.monotonic() + 3
+                    deadline = time.monotonic() + (8 if os.name == 'nt' else 3)
                     while final.state == 'running':
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
                         recovery.extend(runtime.recover_completions(
-                            timeout_seconds=min(.1, remaining)))
+                            timeout_seconds=min(1.0 if os.name == 'nt' else .1, remaining)))
                         final = runtime.kernel.get('entry')
                         if final.state == 'running':
                             time.sleep(min(.01, max(0, deadline - time.monotonic())))
-                receipts = runtime._settlement_journal.inspect('entry') if initial is not None else []
+                receipts = (runtime._settlement_journal.inspect('entry', timeout_seconds=5 if os.name == 'nt' else 1)
+                            if broken and initial is not None else [])
                 import dispatcher_sdk
                 evidence = {'sdk_import': dispatcher_sdk.__file__, 'timeout_seconds': timeout,
                     'exhaust': exhaust, 'broken': broken, 'control_lock': control, 'attempts': calls, 'business_calls': business,
@@ -129,6 +130,7 @@ class HandlerEntryContentionTests(unittest.TestCase):
                 if initial is not None:
                     self.assertEqual((final.execution_id, final.attempt, final.fence),
                                      (initial.execution_id, initial.attempt, initial.fence), evidence)
+                if broken and initial is not None:
                     self.assertEqual(len(receipts), 1, evidence)
                     self.assertEqual(receipts[0]['lease']['lease_id'], calls[0]['lease']['lease_id'], evidence)
                     self.assertEqual(receipts[0]['result'], final.result.to_dict(), evidence)

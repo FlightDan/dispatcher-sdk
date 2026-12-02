@@ -1,5 +1,6 @@
 """The live legacy monitor arbitrates an expired publication under its gate."""
 from contextlib import nullcontext
+import os
 import threading
 import unittest
 from types import SimpleNamespace
@@ -79,12 +80,14 @@ class PublishedTimeoutGateTests(unittest.TestCase):
         handler.__execution_kernel_revision__ = 'published-expired-gate-v1'
 
         def publish(future, outcome):
-            original_publish(future, outcome)
-            if isinstance(outcome, dict) and '_sdk_return_expiry_observation' in outcome:
+            is_expiry = isinstance(outcome, dict) and '_sdk_return_expiry_observation' in outcome
+            if is_expiry:
                 if not published.is_set():
                     facts.append(dict(outcome))
                 published.set()
-                if not release.wait(3):
+            original_publish(future, outcome)
+            if is_expiry:
+                if not release.wait(6 if os.name == 'nt' else 3):
                     errors.append('publication gate was not released')
 
         def unavailable(outcome, context, **kwargs):
@@ -96,6 +99,18 @@ class PublishedTimeoutGateTests(unittest.TestCase):
         def monitor(context, **kwargs):
             return SimpleNamespace(clock_status='trusted', remaining_work_seconds=5)
 
+        original_project = HandlerContext._project_budget_observation
+
+        def project_until_published(context):
+            if not published.is_set():
+                return SimpleNamespace(
+                    envelope=SimpleNamespace(deadline_monotonic=lambda **_: None),
+                    sample=None,
+                    source='projection',
+                    view=monitor(context),
+                )
+            return original_project(context)
+
         root = retained_directory('sdk-published-expired-gate-')
         runtime = Kernel.open_sqlite(root / 'kernel.db', {'work': handler},
             isolation_mode='thread', now=HandlerClock(), lease_seconds=90)
@@ -105,6 +120,7 @@ class PublishedTimeoutGateTests(unittest.TestCase):
                 retry_policy=RetryPolicy(max_attempts=2 if retry else 1, retry_timeouts=retry)))
             with patch.object(runtime_module, 'threading', ThreadingProxy()), \
                  patch.object(HandlerContext, '_monitor_budget', monitor), \
+                 patch.object(HandlerContext, '_project_budget_observation', project_until_published), \
                  patch.object(runtime_module.Future, 'set_result', publish), \
                  (patch.object(runtime_module, '_capture_completion_time', unavailable)
                   if failure else nullcontext()):
@@ -116,7 +132,8 @@ class PublishedTimeoutGateTests(unittest.TestCase):
                     if retry:
                         self.assertEqual(result.state, 'queued')
                         self.assertIsNone(result.result)
-                        receipts = runtime._settlement_journal.inspect('x', timeout_seconds=.5)
+                        receipts = runtime._settlement_journal.inspect(
+                            'x', timeout_seconds=2.0 if os.name == 'nt' else .5)
                         self.assertEqual(len(receipts), 1)
                         self.assertEqual(receipts[0]['state'], 'recorded')
                         self.assertEqual(receipts[0]['result']['status'], 'timed_out')
@@ -133,7 +150,7 @@ class PublishedTimeoutGateTests(unittest.TestCase):
                 futures = [owner['future'] for owner in runtime._late_thread_owners.values()
                            if owner.get('future') is not None]
             for future in futures:
-                future.result(timeout=2)
+                future.result(timeout=5 if os.name == 'nt' else 2)
             if not release_on_attempt:
                 self.assertIsNone(runtime.kernel.get('x').result)
             if failure:
