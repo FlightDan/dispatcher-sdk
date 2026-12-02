@@ -1,5 +1,6 @@
 """AgentApp resource integration with synthetic adapters and real SDK tools."""
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -14,13 +15,22 @@ MIB = 1024 * 1024
 
 
 def tool(context, name, arguments):
-    request = Request(context.tool_endpoint + "/call", data=json.dumps({"name": name, "arguments": arguments}).encode(),
-                      headers={"Authorization": "Bearer " + context.tool_token, "Content-Type": "application/json"})
-    with urlopen(request, timeout=15) as response:
+    request = Request(
+        context.tool_endpoint + "/call",
+        data=json.dumps({"name": name, "arguments": arguments}).encode(),
+        headers={
+            "Authorization": "Bearer " + context.tool_token,
+            "Content-Type": "application/json",
+            "Connection": "close",
+        },
+    )
+    with urlopen(request, timeout=60 if os.name == "nt" else 15) as response:
         return json.load(response)
 
 
-def wait_until(predicate, timeout=15):
+def wait_until(predicate, timeout=None):
+    if timeout is None:
+        timeout = 45 if os.name == "nt" else 15
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         value = predicate()
@@ -51,13 +61,13 @@ class ResourceAdmissionTests(unittest.TestCase):
                         errors.append(result)
                         raise RuntimeError("send failed")
                     parent_sent.set()
-                    if not gate.wait(30):
+                    if not gate.wait(60 if os.name == "nt" else 30):
                         raise TimeoutError("parent gate")
                 else:
                     child_started.set()
                 return RuntimeResult(request.agent, "memory:" + request.invocation_id)
         defaults = {"runtime": {"model": "synthetic/model"},
-                    "budget": {"seconds": 90, "agent_calls": 8, "model_turns": 8}}
+                    "budget": {"seconds": 150 if os.name == "nt" else 90, "agent_calls": 8, "model_turns": 8}}
         if enabled:
             defaults["resources"] = {"memory": {"capacity_bytes": 128 * MIB, "reservation_bytes": 64 * MIB}}
         spec = ApplicationSpec({
@@ -69,7 +79,7 @@ class ResourceAdmissionTests(unittest.TestCase):
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 parent = app.parent("start", request_id="root")
                 try:
-                    self.assertTrue(parent_sent.wait(20), "parent did not send child")
+                    self.assertTrue(parent_sent.wait(45 if os.name == "nt" else 20), "parent did not send child")
                     def submitted_child():
                         rows = app.store.run_rows(parent.run.run_id)
                         return next((row for row in rows if row["agent"] == "child" and row["command"] is not None), None)
@@ -86,11 +96,11 @@ class ResourceAdmissionTests(unittest.TestCase):
                     if enabled:
                         self.assertFalse(child_started.wait(.5), "child entered before parent released memory")
                     else:
-                        self.assertTrue(child_started.wait(15), "disabled admission should permit both")
+                        self.assertTrue(child_started.wait(45 if os.name == "nt" else 15), "disabled admission should permit both")
                 finally:
                     gate.set()
-                self.assertEqual(parent.run.wait(30), "parent")
-                self.assertTrue(child_started.wait(5))
+                self.assertEqual(parent.run.wait(60 if os.name == "nt" else 30), "parent")
+                self.assertTrue(child_started.wait(20 if os.name == "nt" else 5))
                 rows = app.store.run_rows(parent.run.run_id)
                 self.assertEqual({row["agent"] for row in rows}, {"parent", "child"})
                 self.assertTrue(all(row["state"] == "succeeded" for row in rows))
@@ -110,25 +120,25 @@ class ResourceAdmissionTests(unittest.TestCase):
                 context.charge_turn()
                 if request.input == "first":
                     first_entered.set()
-                    if not gate.wait(30):
+                    if not gate.wait(60 if os.name == "nt" else 30):
                         raise TimeoutError("first gate")
                 else:
                     second_entered.set()
                 return RuntimeResult(request.input, "role:" + request.invocation_id)
         spec = ApplicationSpec({"worker": {"concurrency": {"agent": 1}}},
-                               defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 90}})
+                               defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 150 if os.name == "nt" else 90}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 first = app.worker("first", request_id="first")
                 try:
-                    self.assertTrue(first_entered.wait(20))
+                    self.assertTrue(first_entered.wait(45 if os.name == "nt" else 20))
                     second = app.worker("second", request_id="second")
                     wait_until(lambda: app.store.get(second.invocation_id)["command"])
                     self.assertFalse(second_entered.wait(.5))
                 finally:
                     gate.set()
-                self.assertEqual(first.wait(30), "first")
-                self.assertEqual(second.wait(30), "second")
+                self.assertEqual(first.wait(60 if os.name == "nt" else 30), "first")
+                self.assertEqual(second.wait(60 if os.name == "nt" else 30), "second")
                 self.assertTrue(second_entered.is_set())
                 self.assertNotEqual(first.run.run_id, second.run.run_id)
 

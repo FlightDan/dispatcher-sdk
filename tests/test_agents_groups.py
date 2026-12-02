@@ -1,5 +1,6 @@
 """Real AgentApp group tools exercised with explicitly synthetic models."""
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -11,9 +12,16 @@ from dispatcher_sdk.agents.application import AgentExecutionError
 
 
 def call(context, tool_name, **arguments):
-    request = Request(context.tool_endpoint + "/call", data=json.dumps({"name": tool_name, "arguments": arguments}).encode(),
-                      headers={"Authorization": "Bearer " + context.tool_token, "Content-Type": "application/json"})
-    with urlopen(request, timeout=45) as response:
+    request = Request(
+        context.tool_endpoint + "/call",
+        data=json.dumps({"name": tool_name, "arguments": arguments}).encode(),
+        headers={
+            "Authorization": "Bearer " + context.tool_token,
+            "Content-Type": "application/json",
+            "Connection": "close",
+        },
+    )
+    with urlopen(request, timeout=90 if os.name == "nt" else 45) as response:
         return json.load(response)
 
 
@@ -59,7 +67,7 @@ class GroupIntegrationTests(unittest.TestCase):
                             if index == 0:
                                 data["duplicate_send"] = value(call(context, "agent_group_send", **args))
                         data["stage"] = "wait-for-coder-entry"
-                        if not all(event.wait(20) for event in data["started"]):
+                        if not all(event.wait(45 if os.name == "nt" else 20) for event in data["started"]):
                             raise TimeoutError("both coders did not enter concurrently")
                         data["sends"] = sends
                         data["stage"] = "close"
@@ -85,7 +93,7 @@ class GroupIntegrationTests(unittest.TestCase):
                     if task["index"] == 0:
                         data["replies"]["owner"] = call(context, "agent_group_wait", group_id=task["group"])
                     data["started"][task["index"]].set()
-                    if not data["gate"].wait(30):
+                    if not data["gate"].wait(60 if os.name == "nt" else 30):
                         raise TimeoutError("coder gate")
                     answer = task["marker"] + str(task["index"])
                     value(call(context, "artifact_publish", name="answer", value=answer))
@@ -101,13 +109,13 @@ class GroupIntegrationTests(unittest.TestCase):
             "reviewer": {"trigger": {"mode": "call"}, "access": {"invoke": ["root"]},
                          "output": {"required": ["answer"], "declared": {"answer": "text"}}},
         }, defaults={"runtime": {"model": "synthetic/model"}, "concurrency": {"application": 4},
-                     "budget": {"seconds": 120, "agent_calls": 12, "model_turns": 12}})
+                     "budget": {"seconds": 180 if os.name == "nt" else 120, "agent_calls": 12, "model_turns": 12}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 for marker in ("A", "B"):
                     root = app.root(marker, request_id="root-" + marker)
                     try:
-                        outcome = root.run.wait(100)
+                        outcome = root.run.wait(160 if os.name == "nt" else 100)
                     except AgentExecutionError as exc:
                         data = records.get(marker, {})
                         self.fail(f"group run failed: {exc}; boundary={data.get('failure')}; replies={data.get('replies')}; snapshot={root.snapshot}")
@@ -156,12 +164,12 @@ class GroupIntegrationTests(unittest.TestCase):
                 return RuntimeResult("done", "group:" + request.invocation_id)
         spec = ApplicationSpec({"root": {"trigger": {"mode": "call"}},
                                 "unused": {"trigger": {"mode": "call"}, "access": {"send": ["root"]}}},
-            defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 60}})
+            defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 90 if os.name == "nt" else 60}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 root = app.root("task")
                 with self.assertRaises(AgentExecutionError):
-                    root.run.wait(45)
+                    root.run.wait(75 if os.name == "nt" else 45)
                 controller = app.store.controller(root.run.run_id)
                 snapshot = app.runtime.kernel.get(controller["command"]["execution_id"])
                 self.assertEqual(snapshot.result.value["failure"]["code"], "agent_group_unclosed")

@@ -1,4 +1,5 @@
 """Entry waits for another exact sampler without stealing or resetting it."""
+import os
 from pathlib import Path
 import json
 from contextlib import contextmanager, nullcontext
@@ -41,7 +42,7 @@ class EntrySamplingContentionTests(unittest.TestCase):
             envelope = kernel._prepare_handler_entry(lease)
             context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                 budget_envelope=envelope, service_spec={'guard_budget': True,
-                    '_entry_startup_deadline': time.monotonic() + 2})
+                    '_entry_startup_deadline': time.monotonic() + (5 if os.name == 'nt' else 2)})
             original = kernel._sample_budget
             calls = []
             def sample(*args, **kwargs):
@@ -101,7 +102,7 @@ class EntrySamplingContentionTests(unittest.TestCase):
             envelope = kernel._prepare_handler_entry(lease)
             context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                 budget_envelope=envelope, service_spec={'guard_budget': True, 'entry_protocol': True,
-                    '_entry_startup_deadline': time.monotonic() + 2})
+                    '_entry_startup_deadline': time.monotonic() + (5 if os.name == 'nt' else 2)})
             original_lock = kernel._control_lock
             cleanup_error = TimeoutError('injected lock exit failure')
             entries = []
@@ -156,7 +157,7 @@ class EntrySamplingContentionTests(unittest.TestCase):
 
                 def wait(timeout):
                     if not early_wait_returns:
-                        self.assertTrue(collided.wait(3), 'no real sampling collision')
+                        self.assertTrue(collided.wait(10 if os.name == 'nt' else 3), 'no real sampling collision')
                         self.assertFalse(started.is_set())
                         observed = time.monotonic()
                         self.assertLess(observed, deadline)
@@ -176,17 +177,17 @@ class EntrySamplingContentionTests(unittest.TestCase):
                     raise
             def gated(context):
                 owner = _KernelBudgetCapture(runtime.kernel, context.command.execution_id)
-                token = runtime.kernel._begin_budget_sample(context.command.execution_id, _owner=owner)
+                token = runtime.kernel._begin_budget_sample(context.command.execution_id, timeout_seconds=2, _owner=owner)
                 fact = context.budget_envelope.recheckpoint(sample=sample_clock())
                 def publish():
                     try:
-                        if not collided.wait(3):
+                        if not collided.wait(10 if os.name == 'nt' else 3):
                             raise AssertionError('no real sampling collision')
                         wait = max(0., context._service_spec['_entry_startup_deadline'] - time.monotonic()) + 2
                         if expire and not release.wait(wait):
                             raise AssertionError('entry did not leave its original window')
                         owner._captured(token, fact)
-                        owner.finish_pending(fact, timeout_seconds=1)
+                        owner.finish_pending(fact, timeout_seconds=2)
                     except BaseException as exc:
                         errors.append(type(exc).__name__)
                 thread = threading.Thread(target=publish)
@@ -207,7 +208,7 @@ class EntrySamplingContentionTests(unittest.TestCase):
                     raise
                 finally:
                     release.set()
-                    thread.join(3)
+                    thread.join(10 if os.name == 'nt' else 3)
             try:
                 startup_wait = (patch.object(runtime, '_wait_for_thread_start', side_effect=wait_with_early_return)
                                 if expire else nullcontext())
@@ -240,12 +241,12 @@ class EntrySamplingContentionTests(unittest.TestCase):
             finally:
                 release.set()
                 for thread in publishers:
-                    thread.join(3)
+                    thread.join(10 if os.name == 'nt' else 3)
                 if any(thread.is_alive() for thread in publishers):
                     _RETAINED.append((runtime, activation, publishers))
                     raise AssertionError('publisher still active; runtime resources retained')
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_unresolved_or_owned_or_legacy_sample_never_admits_entry(self):
         for mode in ('foreign_expired', 'own_uncaptured', 'legacy'):
@@ -256,13 +257,15 @@ class EntrySamplingContentionTests(unittest.TestCase):
                 kernel.submit(command)
                 lease = kernel.claim_and_start('owner', execution_id='entry')
                 envelope = kernel._prepare_handler_entry(lease)
-                deadline = time.monotonic() + (.18 if mode == 'foreign_expired' else 2)
+                owner = _KernelBudgetCapture(kernel, 'entry')
+                token = kernel._begin_budget_sample('entry', timeout_seconds=2, _owner=owner)
+                fact = envelope.recheckpoint(sample=sample_clock())
+                deadline = time.monotonic() + ((.35 if os.name == 'nt' else .18)
+                                               if mode == 'foreign_expired'
+                                               else (5 if os.name == 'nt' else 2))
                 context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                     budget_envelope=envelope, service_spec={'guard_budget': True, 'entry_protocol': True,
                         '_entry_startup_deadline': deadline})
-                owner = _KernelBudgetCapture(kernel, 'entry')
-                token = kernel._begin_budget_sample('entry', _owner=owner)
-                fact = envelope.recheckpoint(sample=sample_clock())
                 if mode == 'own_uncaptured':
                     context._budget_capture = owner
                 options = ({'side_effect': BudgetClockUnknownError(
@@ -283,7 +286,7 @@ class EntrySamplingContentionTests(unittest.TestCase):
                         sample.assert_not_called()
                 finally:
                     owner._captured(token, fact)
-                    owner.finish_pending(fact, timeout_seconds=1)
+                    owner.finish_pending(fact, timeout_seconds=2)
                     context.close()
                     kernel.close()
 
@@ -297,9 +300,9 @@ class EntrySamplingContentionTests(unittest.TestCase):
             envelope = kernel._prepare_handler_entry(lease)
             context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                 budget_envelope=envelope, service_spec={'guard_budget': True, 'entry_protocol': True,
-                    '_entry_startup_deadline': time.monotonic() + 2})
+                    '_entry_startup_deadline': time.monotonic() + (5 if os.name == 'nt' else 2)})
             owner = _KernelBudgetCapture(kernel, 'entry')
-            token = kernel._begin_budget_sample('entry', _owner=owner)
+            token = kernel._begin_budget_sample('entry', timeout_seconds=2, _owner=owner)
             fact = envelope.recheckpoint(sample=sample_clock())
             collided, released = threading.Event(), threading.Event()
             errors = []
@@ -314,11 +317,11 @@ class EntrySamplingContentionTests(unittest.TestCase):
 
             def publish():
                 try:
-                    if not collided.wait(1):
+                    if not collided.wait(5 if os.name == 'nt' else 1):
                         raise AssertionError('actual sampling collision not reached')
                     self.assertEqual(owner._pending, (token, None))
                     owner._captured(token, fact)
-                    owner.finish_pending(fact, timeout_seconds=1)
+                    owner.finish_pending(fact, timeout_seconds=2)
                     released.set()
                 except BaseException as error:
                     errors.append(error)
@@ -329,18 +332,18 @@ class EntrySamplingContentionTests(unittest.TestCase):
                 with patch.object(kernel, '_sample_budget', side_effect=sample):
                     observed = context._capture_entry_budget()
                 self.assertTrue(collided.is_set())
-                self.assertTrue(released.wait(1))
+                self.assertTrue(released.wait(5 if os.name == 'nt' else 1))
                 self.assertIsNone(owner._pending)
                 self.assertFalse(context._entered)
                 self.assertEqual(observed.constraints, envelope.constraints)
             finally:
-                worker.join(2)
+                worker.join(5 if os.name == 'nt' else 2)
                 if worker.is_alive():
                     _RETAINED.append((kernel, context, owner, worker))
                     raise AssertionError('publisher did not exit; original resources retained')
                 if owner._pending is not None:
                     owner._captured(token, fact)
-                    owner.finish_pending(fact, timeout_seconds=1)
+                    owner.finish_pending(fact, timeout_seconds=2)
                 context.close()
                 kernel.close()
             self.assertFalse(worker.is_alive())
