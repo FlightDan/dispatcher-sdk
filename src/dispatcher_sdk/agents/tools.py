@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .opencode import OpenCodePrelaunchError
 
 _MAX_BODY = 1024 * 1024
-_IO_TIMEOUT = 2.0
+_IO_TIMEOUT = 10.0 if os.name == "nt" else 2.0
 _CLEANUP_TIMEOUT = 3.0 if os.name == "nt" else 1.0
 _STDLIB_SOCKET_ACCEPT = socket.socket.accept
 

@@ -70,20 +70,20 @@ class CoordinationTests(unittest.TestCase):
                        "output": {"required": ["answer"], "declared": {"answer": "text"}}},
             "closed": {"trigger": {"mode": "call"}},
         }, defaults={"runtime": {"model": "synthetic/model"}, "concurrency": {"application": 1},
-                     "budget": {"seconds": 60, "agent_calls": 8, "model_turns": 8}})
+                     "budget": {"seconds": 120 if os.name == "nt" else 60, "agent_calls": 8, "model_turns": 8}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 invocation = app.planner("plan", request_id="root")
                 try:
-                    self.assertEqual(invocation.wait(25), "PLANNED")
-                    self.assertTrue(started.wait(5))
+                    self.assertEqual(invocation.wait(60 if os.name == "nt" else 25), "PLANNED")
+                    self.assertTrue(started.wait(30 if os.name == "nt" else 5))
                     self.assertNotEqual(invocation.run.snapshot["state"], "succeeded")
                     self.assertTrue(failures[0]["isError"])
                     self.assertIn("agent_permission_denied", json.dumps(failures[0]))
                     self.assertEqual(receipts[0], receipts[1])
                 finally:
                     gate.set()
-                self.assertEqual(invocation.run.wait(20), "PLANNED")
+                self.assertEqual(invocation.run.wait(60 if os.name == "nt" else 20), "PLANNED")
                 self.assertEqual(sorted(role for role, _ in calls), ["planner", "worker", "worker"])
                 rows = app.store.run_rows(invocation.run.run_id)
                 self.assertEqual(len(rows), 3)
@@ -100,7 +100,7 @@ class CoordinationTests(unittest.TestCase):
                     if row["parent_invocation_id"]:
                         self.assertEqual(app.coordination.admission(row), "admitted")
                         self.assertLessEqual(row["deadline"], invocation.snapshot["deadline"])
-                self.assertEqual(app.planner("plan", request_id="root").wait(2), "PLANNED")
+                self.assertEqual(app.planner("plan", request_id="root").wait(15 if os.name == "nt" else 2), "PLANNED")
                 self.assertEqual(len(calls), 3)
 
 

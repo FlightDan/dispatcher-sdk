@@ -29,13 +29,13 @@ class LifecycleReceiptTests(unittest.TestCase):
             phase = '界' * 256
             sequence = kernel.lifecycle_append('producer', 'event', phase, {'ok': True})
             receipt = journal.lifecycle_note(identity, phase, {'ok': True}, store_id=store,
-                                             outbox_sequence=sequence)
+                                             outbox_sequence=sequence, timeout_seconds=5)
             self.assertEqual(receipt['phase'], phase)
             self.assertTrue(journal.lifecycle_receipt_committed(identity, phase, {'ok': True},
-                store_id=store, outbox_sequence=sequence))
+                store_id=store, outbox_sequence=sequence, timeout_seconds=5))
             with self.assertRaises(ValueError):
                 journal.lifecycle_note(identity, phase + '界', {'ok': True}, store_id=store,
-                                       outbox_sequence=sequence)
+                                       outbox_sequence=sequence, timeout_seconds=5)
             kernel.close()
 
     def test_unavailable_kernel_proof_fails_closed_and_releases_journal(self):
@@ -63,20 +63,20 @@ class LifecycleReceiptTests(unittest.TestCase):
             kernel.submit(make_command('job'))
             kernel.lifecycle_reserve('job', 0, 0, 'p', slots=1)
             kernel.lifecycle_append('p', 'event', 'phase', {'x': 1})
-            journal.note(identity, 'phase', {'x': 1}, note_id='collision')
+            journal.note(identity, 'phase', {'x': 1}, note_id='collision', timeout_seconds=5)
             with patch('dispatcher_sdk.execution_kernel.settlement.uuid4', side_effect=['collision', 'new-id']):
-                first = journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1)
+                first = journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1, timeout_seconds=5)
             self.assertEqual(first['note_id'], 'new-id')
             self.assertTrue(journal.lifecycle_receipt_committed(identity, 'phase', {'x': 1},
-                store_id=store, outbox_sequence=1))
+                store_id=store, outbox_sequence=1, timeout_seconds=5))
             self.assertFalse(journal.lifecycle_receipt_committed(identity, 'phase', {'x': 1},
-                store_id=store, outbox_sequence=2))
+                store_id=store, outbox_sequence=2, timeout_seconds=5))
             self.assertFalse(journal.lifecycle_receipt_committed(identity, 'phase', {'x': 2},
-                store_id=store, outbox_sequence=1))
-            self.assertEqual(journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1), first)
+                store_id=store, outbox_sequence=1, timeout_seconds=5))
+            self.assertEqual(journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1, timeout_seconds=5), first)
             with self.assertRaises(SettlementConflictError):
-                journal.lifecycle_note(identity, 'phase', {'x': 2}, store_id=store, outbox_sequence=1)
-            self.assertEqual(len(journal.inspect_notes('job')['notes']), 2)
+                journal.lifecycle_note(identity, 'phase', {'x': 2}, store_id=store, outbox_sequence=1, timeout_seconds=5)
+            self.assertEqual(len(journal.inspect_notes('job', timeout_seconds=5)['notes']), 2)
 
     def test_retired_pruning_and_late_replay(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -89,24 +89,24 @@ class LifecycleReceiptTests(unittest.TestCase):
             kernel.lifecycle_reserve('job', 0, 0, 'p', slots=2)
             kernel.lifecycle_append('p', 'e1', 'phase', {'x': 1})
             kernel.lifecycle_append('p', 'e2', 'phase', {'x': 2})
-            journal.note(identity, 'legacy', {'keep': True}, note_id='legacy')
-            journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1)
-            journal.lifecycle_note(identity, 'phase', {'x': 2}, store_id=store, outbox_sequence=2)
+            journal.note(identity, 'legacy', {'keep': True}, note_id='legacy', timeout_seconds=5)
+            journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1, timeout_seconds=5)
+            journal.lifecycle_note(identity, 'phase', {'x': 2}, store_id=store, outbox_sequence=2, timeout_seconds=5)
             with self.assertRaises(SettlementConflictError):
-                journal.lifecycle_note({'execution_id': 'forged', 'attempt': 0, 'fence': 0}, 'phase', {'x': 1}, store_id=store, outbox_sequence=1)
+                journal.lifecycle_note({'execution_id': 'forged', 'attempt': 0, 'fence': 0}, 'phase', {'x': 1}, store_id=store, outbox_sequence=1, timeout_seconds=5)
             with self.assertRaises(SettlementConflictError):
-                journal.prune_lifecycle_notes('job', 0, 0, store_id=store)
+                journal.prune_lifecycle_notes('job', 0, 0, store_id=store, timeout_seconds=5)
             kernel.lifecycle_ack(1, 'e1')
             kernel.lifecycle_ack(2, 'e2')
             kernel.lifecycle_finish('p')
             kernel.lifecycle_retire_generation('job', 0, 0)
-            self.assertEqual(journal.prune_lifecycle_notes('job', 0, 0, store_id=store, limit=1), {'pruned': 1, 'more': True})
+            self.assertEqual(journal.prune_lifecycle_notes('job', 0, 0, store_id=store, limit=1, timeout_seconds=5), {'pruned': 1, 'more': True})
             with self.assertRaises(SettlementConflictError):
-                journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1)
-            self.assertEqual(journal.prune_lifecycle_notes('job', 0, 0, store_id=store), {'pruned': 1, 'more': False})
+                journal.lifecycle_note(identity, 'phase', {'x': 1}, store_id=store, outbox_sequence=1, timeout_seconds=5)
+            self.assertEqual(journal.prune_lifecycle_notes('job', 0, 0, store_id=store, timeout_seconds=5), {'pruned': 1, 'more': False})
             with self.assertRaises(SettlementConflictError):
-                journal.lifecycle_note({'execution_id': 'forged', 'attempt': 1, 'fence': 1}, 'phase', {'x': 1}, store_id=store, outbox_sequence=1)
-            self.assertEqual([n['note_id'] for n in journal.inspect_notes('job')['notes']], ['legacy'])
+                journal.lifecycle_note({'execution_id': 'forged', 'attempt': 1, 'fence': 1}, 'phase', {'x': 1}, store_id=store, outbox_sequence=1, timeout_seconds=5)
+            self.assertEqual([n['note_id'] for n in journal.inspect_notes('job', timeout_seconds=5)['notes']], ['legacy'])
             kernel.close()
 
     def test_legacy_committed_note_with_lost_ack_requires_reconciliation(self):
@@ -138,7 +138,7 @@ class LifecycleReceiptTests(unittest.TestCase):
                 db.execute("INSERT INTO kernel_schema_meta VALUES('execution_kernel',11)")
             journal = SettlementJournal(Path(directory) / 'journal', source_id='source', kernel_path=path)
             identity = {'execution_id': 'job', 'attempt': 0, 'fence': 0}
-            legacy = journal.note(identity, 'phase', {'v': 1}, note_id='legacy-id')
+            legacy = journal.note(identity, 'phase', {'v': 1}, note_id='legacy-id', timeout_seconds=5)
             with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db, db:
                 upgrade_kernel_schema_v11_to_v12(db)
                 upgrade_kernel_schema_v12_to_v13(db)
@@ -152,9 +152,9 @@ class LifecycleReceiptTests(unittest.TestCase):
                 self.assertEqual([], db.execute('SELECT * FROM kernel_completion_delivery_authority').fetchall())
             with self.assertRaises(SettlementConflictError):
                 journal.lifecycle_note(identity, 'phase', {'v': 1}, store_id=store,
-                                       outbox_sequence=sequence, legacy_note_id='legacy-id')
+                                       outbox_sequence=sequence, legacy_note_id='legacy-id', timeout_seconds=5)
             with self.assertRaises(SettlementConflictError):
-                journal.lifecycle_note(identity, 'phase', {'v': 1}, store_id=store, outbox_sequence=sequence)
+                journal.lifecycle_note(identity, 'phase', {'v': 1}, store_id=store, outbox_sequence=sequence, timeout_seconds=5)
             claim_values = []
             def attest(credential, claim):
                 claim_values.append(claim)
@@ -162,30 +162,30 @@ class LifecycleReceiptTests(unittest.TestCase):
             with self.assertRaises(SettlementBindingError):
                 journal.reconcile_legacy_lifecycle_receipt(identity, 'phase', {'v': 1},
                     store_id=store, outbox_sequence=sequence, legacy_note_id='legacy-id',
-                    note_sequence=legacy['sequence'], credential='denied', verify_host=attest)
+                    note_sequence=legacy['sequence'], credential='denied', verify_host=attest, timeout_seconds=5)
             self.assertFalse(journal.lifecycle_receipt_committed(identity, 'phase', {'v': 1},
-                store_id=store, outbox_sequence=sequence))
+                store_id=store, outbox_sequence=sequence, timeout_seconds=5))
             with self.assertRaises(SettlementConflictError):
                 journal.reconcile_legacy_lifecycle_receipt(identity, 'phase', {'v': 2},
                     store_id=store, outbox_sequence=sequence, legacy_note_id='legacy-id',
-                    note_sequence=legacy['sequence'], credential='authorized', verify_host=attest)
+                    note_sequence=legacy['sequence'], credential='authorized', verify_host=attest, timeout_seconds=5)
             self.assertEqual(journal.reconcile_legacy_lifecycle_receipt(identity, 'phase', {'v': 1},
                 store_id=store, outbox_sequence=sequence, legacy_note_id='legacy-id',
-                note_sequence=legacy['sequence'], credential='authorized', verify_host=attest), legacy)
+                note_sequence=legacy['sequence'], credential='authorized', verify_host=attest, timeout_seconds=5), legacy)
             self.assertTrue(journal.lifecycle_receipt_committed(identity, 'phase', {'v': 1},
-                store_id=store, outbox_sequence=sequence))
+                store_id=store, outbox_sequence=sequence, timeout_seconds=5))
             self.assertEqual(journal.lifecycle_note(identity, 'phase', {'v': 1}, store_id=store,
-                outbox_sequence=sequence, legacy_note_id='legacy-id'), legacy)
+                outbox_sequence=sequence, legacy_note_id='legacy-id', timeout_seconds=5), legacy)
             self.assertEqual(claim_values[-1]['event_id'], 'legacy-id')
             self.assertEqual(claim_values[-1]['kernel_path'], str(path.resolve()))
             self.assertEqual(claim_values[-1]['settlement_path'], str((Path(directory) / 'journal').resolve()))
             fresh = journal.lifecycle_note(identity, 'phase', {'v': 2}, store_id=store,
-                                           outbox_sequence=second, legacy_note_id='fresh-legacy-id')
+                                           outbox_sequence=second, legacy_note_id='fresh-legacy-id', timeout_seconds=5)
             self.assertEqual(journal.lifecycle_note(identity, 'phase', {'v': 2}, store_id=store,
-                                                    outbox_sequence=second, legacy_note_id='fresh-legacy-id'), fresh)
+                                                    outbox_sequence=second, legacy_note_id='fresh-legacy-id', timeout_seconds=5), fresh)
             kernel = SQLiteKernel(path)
             self.assertEqual(kernel.lifecycle_peek()['event_id'], 'legacy-id')
-            self.assertEqual([n['note_id'] for n in journal.inspect_notes('job')['notes']], ['legacy-id', 'fresh-legacy-id'])
+            self.assertEqual([n['note_id'] for n in journal.inspect_notes('job', timeout_seconds=5)['notes']], ['legacy-id', 'fresh-legacy-id'])
             kernel.close()
 
     def test_inflight_receiver_cannot_recreate_pruned_receipt(self):
@@ -319,17 +319,17 @@ class LifecycleReceiptTests(unittest.TestCase):
                     db.execute(statement.replace('CHECK(version=2)', 'CHECK(version=3)'))
                 db.execute('INSERT INTO settlement_meta VALUES(1,3,?,?)', ('source', str(kernel.resolve())))
                 db.execute('INSERT INTO settlement_recovery_cursor VALUES(1,NULL)')
-            old = SettlementJournal.open_existing(source, source_id='source', kernel_path=kernel)
+            old = SettlementJournal.open_existing(source, source_id='source', kernel_path=kernel, timeout_seconds=5)
             identity = {'execution_id': 'job', 'attempt': 0, 'fence': 0}
-            old.note(identity, 'old', {}, note_id='old-id')
+            old.note(identity, 'old', {}, note_id='old-id', timeout_seconds=5)
             with self.assertRaises(SettlementBindingError):
                 old.lifecycle_note(identity, 'phase', {}, store_id=store, outbox_sequence=1,
                                    timeout_seconds=5)
-            new = SettlementJournal.upgrade_v3_copy(source, destination, source_id='source', kernel_path=kernel)
+            new = SettlementJournal.upgrade_v3_copy(source, destination, source_id='source', kernel_path=kernel, timeout_seconds=5)
             new.lifecycle_note(identity, 'phase', {}, store_id=store, outbox_sequence=1,
                                timeout_seconds=5)
-            self.assertEqual(len(new.inspect_notes('job')['notes']), 2)
-            self.assertEqual(len(old.inspect_notes('job')['notes']), 1)
+            self.assertEqual(len(new.inspect_notes('job', timeout_seconds=5)['notes']), 2)
+            self.assertEqual(len(old.inspect_notes('job', timeout_seconds=5)['notes']), 1)
 
 
 if __name__ == '__main__':

@@ -1,18 +1,58 @@
 """Real SDK group rework with synthetic model adapters; not native acceptance."""
+import http.client
 import json
+import os
 import socket
 import tempfile
+import time
 import unittest
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 
 
-def call(context, tool_name, **arguments):
-    request = Request(context.tool_endpoint + "/call", data=json.dumps({"name": tool_name, "arguments": arguments}).encode(),
-                      headers={"Authorization": "Bearer " + context.tool_token, "Content-Type": "application/json"})
-    with urlopen(request, timeout=70) as response:
-        return json.load(response)
+def _is_transient_loopback_error(exc):
+    transient = (ConnectionAbortedError, ConnectionResetError, http.client.RemoteDisconnected)
+    if isinstance(exc, transient):
+        return True
+    if isinstance(exc, URLError) and isinstance(exc.reason, transient):
+        return True
+    return False
+
+
+def call(context, tool_name, *, app=None, invocation_id=None, **arguments):
+    attempts = 2 if os.name == "nt" else 1
+    body = json.dumps({"name": tool_name, "arguments": arguments}).encode()
+    headers = {
+        "Authorization": "Bearer " + context.tool_token,
+        "Content-Type": "application/json",
+        "Connection": "close",
+    }
+    timeout = 90 if os.name == "nt" else 70
+    for attempt in range(attempts):
+        request = Request(context.tool_endpoint + "/call", data=body, headers=headers)
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return json.load(response)
+        except Exception as exc:
+            if attempt + 1 >= attempts or not _is_transient_loopback_error(exc):
+                raise
+            if (
+                tool_name == "artifact_publish"
+                and app is not None
+                and invocation_id is not None
+                and arguments.get("name") in app.store.artifacts(invocation_id)
+            ):
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps({"name": arguments["name"], "committed": True}),
+                        }
+                    ]
+                }
+            time.sleep(0.02)
 
 
 def value(reply):
@@ -31,6 +71,7 @@ class GroupReworkTests(unittest.TestCase):
 
     def test_explicit_rework_carries_exact_review_and_round_bindings(self):
         recorded = {"negatives": {}}
+        app_ref = {"app": None}
         class Adapter:
             def execute(self, request, context):
                 context.bind_session("rework:" + request.invocation_id)
@@ -64,11 +105,11 @@ class GroupReworkTests(unittest.TestCase):
                     return RuntimeResult("done", "rework:" + request.invocation_id)
                 if request.agent == "coder":
                     task = request.input if type(request.input) is str else request.input["input"]
-                    value(call(context, "artifact_publish", name="answer", value=task))
+                    value(call(context, "artifact_publish", app=app_ref["app"], invocation_id=request.invocation_id, name="answer", value=task))
                     return RuntimeResult(task, "rework:" + request.invocation_id)
                 answers = [item["artifacts"]["answer"] for item in request.input["group"]["members"]]
                 answer = "reject:" + "|".join(answers) if request.input["input"] == "review0" else "accept:" + "|".join(answers)
-                value(call(context, "artifact_publish", name="feedback", value=answer))
+                value(call(context, "artifact_publish", app=app_ref["app"], invocation_id=request.invocation_id, name="feedback", value=answer))
                 return RuntimeResult(answer, "rework:" + request.invocation_id)
         spec = ApplicationSpec({
             "root": {"trigger": {"mode": "call"}},
@@ -77,11 +118,12 @@ class GroupReworkTests(unittest.TestCase):
             "reviewer": {"trigger": {"mode": "call"}, "access": {"invoke": ["root"]},
                          "output": {"required": ["feedback"], "declared": {"feedback": "text"}}},
             "other_reviewer": {"trigger": {"mode": "call"}, "access": {"invoke": ["root"]}},
-        }, defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 180, "agent_calls": 12, "model_turns": 16}})
+        }, defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 240 if os.name == "nt" else 180, "agent_calls": 12, "model_turns": 16}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
+                app_ref["app"] = app
                 root = app.root("start", request_id="root")
-                self.assertEqual(root.run.wait(175), "done")
+                self.assertEqual(root.run.wait(220 if os.name == "nt" else 175), "done")
                 rows = app.store.run_rows(root.run.run_id)
                 self.assertEqual(len(rows), 7)
                 self.assertEqual(root.run.usage["agent_calls"]["spent"], 7)

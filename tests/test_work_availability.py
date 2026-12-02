@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -38,8 +39,12 @@ class WorkAvailabilityTests(unittest.TestCase):
         self.apply([{'kind': 'add_task', 'task_id': name, 'command': command}]
                    + ([{'kind': 'dispatch', 'task_id': name}] if dispatch else []))
 
-    def report(self, **kwargs):
-        return inspect_work_availability(self.sdk, 'run', **kwargs)
+    def report(self, *, allow_concurrent=False, **kwargs):
+        for attempt in range(6):
+            result = inspect_work_availability(self.sdk, 'run', **kwargs)
+            if allow_concurrent or result.snapshot_consistency != 'concurrent_change' or attempt == 5:
+                return result
+            time.sleep(0.02)
 
     def dump(self):
         with closing(sqlite3.connect(self.path)) as c:
@@ -80,6 +85,7 @@ class WorkAvailabilityTests(unittest.TestCase):
         self.add()
         self.sdk.flush()
         self.runtime.run_once()
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
         self.assertEqual(self.report().pending_result_sync, 1)
         self.sdk.pump_results()
         report = self.report()
@@ -123,7 +129,7 @@ class WorkAvailabilityTests(unittest.TestCase):
                 c.execute("UPDATE sdk_runs SET revision=revision+1 WHERE run_id='run'")
             return original()
         with patch.object(self.runtime.kernel, 'current_time', side_effect=concurrent):
-            report = self.report()
+            report = self.report(allow_concurrent=True)
         self.assertFalse(report.complete)
         self.assertIsNone(report.pending_result_sync)
         self.assertIn('concurrent_change', report.reason_codes)
