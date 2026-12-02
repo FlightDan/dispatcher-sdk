@@ -78,6 +78,7 @@ class HybridOrchestratorAgentsTests(unittest.TestCase):
                 isolation_mode="process",
                 worker_count=4,
                 durability="tiered",
+                shutdown_timeout=30.0,
                 observation_options=ObservationOptions(flush_interval=0.1, process_freshness=2.0),
             ) as dispatcher:
                 mounted = dispatcher.mount_agents(spec, state_dir=agent_state, adapter=HybridAdapter())

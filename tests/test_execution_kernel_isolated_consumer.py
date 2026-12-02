@@ -324,6 +324,10 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                     sys.stderr.flush()
                     suite = unittest.defaultTestLoader.discover("tests")
                     discovered = suite.countTestCases()
+                    skip_perf = os.environ.get("SDK_CI_SKIP_PERF_TESTS") == "1"
+                    if skip_perf:
+                        from tests._suite_shards import filter_ci_suite
+                        suite = filter_ci_suite(suite)
                     shard = os.environ.get("SDK_INSTALLED_SUITE_SHARD")
                     if shard:
                         from tests._suite_shards import partition_suite
@@ -331,7 +335,8 @@ class IsolatedExecutionKernelConsumerTests(unittest.TestCase):
                     if suite.countTestCases() == 0:
                         raise RuntimeError("installed test discovery returned no tests")
                     progress("suite_started", pid=os.getpid(),
-                             discovered_test_count=discovered, shard=shard,
+                             discovered_test_count=discovered,
+                             ci_skip_perf_tests=skip_perf, shard=shard,
                              test_count=suite.countTestCases(), wall_time=time.time())
                     result = unittest.TextTestRunner(verbosity=2,
                         resultclass=lambda *args, **kwargs: RetainedResult(

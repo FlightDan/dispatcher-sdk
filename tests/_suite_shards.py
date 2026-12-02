@@ -1,7 +1,9 @@
 """Duration-balanced module sharding for the installed SDK test suite."""
 from __future__ import annotations
 
+import argparse
 import os
+from pathlib import Path
 import re
 import unittest
 
@@ -9,6 +11,99 @@ import unittest
 _SHARD_SPEC_RE = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 DEFAULT_PER_CASE_SECONDS: tuple[float, float] = (0.30, 0.50)
 PRIMARY_SHARD_HEAD_START_SECONDS: tuple[float, float] = (65.0, 85.0)
+
+# Timing, high-contention, pressure, and sub-second race modules skipped in
+# shared cloud CI when SDK_CI_SKIP_PERF_TESTS=1, while still included in
+# default local unittest runs and runnable via `python -m tests._suite_shards --run-perf`.
+LOCAL_PERF_AND_CONTENTION_MODULES: frozenset[str] = frozenset({
+    "test_agent_app_callback_shutdown_barrier",
+    "test_agent_app_close_deadline_contention",
+    "test_agent_app_close_late_deadline",
+    "test_agent_app_close_sqlite_writer_barrier",
+    "test_agent_app_host_admission_race",
+    "test_agent_app_late_close_thread_exit",
+    "test_agent_app_quiescent_unknown_shutdown",
+    "test_agent_app_shutdown_resource_barrier",
+    "test_agent_dependency_close_barrier",
+    "test_agent_file_bridge_path_race",
+    "test_agent_negative_observer_finalization",
+    "test_agent_proxy_backpressure_e2e",
+    "test_agent_pump_progress",
+    "test_agent_root_pending_handoff",
+    "test_agent_store_caller_deadline",
+    "test_agent_wait_dependency_deadline",
+    "test_agent_wait_kernel_deadline",
+    "test_agent_wait_unknown_completion",
+    "test_agents_absolute_deadline",
+    "test_agents_app_shutdown",
+    "test_agents_host_competition",
+    "test_agents_technical_retries",
+    "test_agents_workspace_contention",
+    "test_bounded_kernel_control",
+    "test_budget_capture_close_lifetime",
+    "test_caller_control_deadline",
+    "test_child_call_concurrency",
+    "test_child_clock_checkpoint",
+    "test_child_expired_clock_guard",
+    "test_child_result_clock_cleanup",
+    "test_child_storage_contention",
+    "test_child_wait_backoff",
+    "test_command_absolute_deadline",
+    "test_completion_clock",
+    "test_completion_late_commit_receipt",
+    "test_completion_return_late_decision",
+    "test_entry_capture_ack_race",
+    "test_entry_sampling_contention",
+    "test_guarded_admission_cutoff_race",
+    "test_handler_entry_contention",
+    "test_host_launcher_deadline",
+    "test_host_start_failure_owner_race",
+    "test_host_stop_deadline_handoffs",
+    "test_legacy_live_invocation_timeout",
+    "test_legacy_published_timeout_gate",
+    "test_legacy_thread_return_arbitration",
+    "test_lifecycle_journal_handoff",
+    "test_managed_stall_notice_recovery",
+    "test_managed_stall_supervisor",
+    "test_managed_unsubmitted_timeout",
+    "test_monitor_effect_gate_contention",
+    "test_monitor_timeout_authority",
+    "test_native_admission_deadline",
+    "test_observability_pressure",
+    "test_orchestrator_caller_deadline",
+    "test_owned_return_control_lock_retry",
+    "test_parent_budget_floor",
+    "test_pending_settlement_contention",
+    "test_preentry_monitor_timeout",
+    "test_recovery_pending_fair_pagination",
+    "test_result_serialization_deadline",
+    "test_return_expiry_observation",
+    "test_runtime_child_admission_deadline",
+    "test_runtime_completion_late_handoff_receipt_order",
+    "test_runtime_completion_owner_cleanup",
+    "test_runtime_cross_execution_completion_guard",
+    "test_runtime_deadline_envelopes",
+    "test_runtime_handler_return_before_effect_collection",
+    "test_runtime_host_close_barrier",
+    "test_runtime_host_start_stop_races",
+    "test_runtime_legacy_clock_order",
+    "test_runtime_monitor_timeout_recovery",
+    "test_runtime_owned_completion_contention",
+    "test_runtime_pending_handoff_ownership",
+    "test_runtime_published_outcome_monitor_race",
+    "test_runtime_unknown_completion_monitor_order",
+    "test_serialized_return_sampler_admission",
+    "test_sliding_window_lifecycle",
+    "test_sqlite_contention",
+    "test_stall_supervisor_start_failure",
+    "test_strict_control_deadline",
+    "test_thread_collection_capacity",
+    "test_thread_preentry_monitor_timeout",
+    "test_thread_preentry_refusal_gating",
+    "test_thread_return_fence",
+    "test_wal_concurrency_and_readonly_budget",
+    "test_windows_budget_floor",
+})
 
 # Measured average seconds per test case (linux_x64, windows_x64) from 0.8.2 CI
 # artifacts (15509175233 and 15510796989). Unknown/new modules fall back to
@@ -645,3 +740,57 @@ def partition_suite(
     shard_index, total_shards = parsed
     shard_suites, _, _ = plan_shards(suite, total_shards, os_name=os_name)
     return shard_suites[shard_index - 1]
+
+
+def filter_ci_suite(suite: unittest.TestSuite) -> unittest.TestSuite:
+    """Exclude performance/contention modules that belong to dedicated local runs."""
+    kept: list[unittest.TestSuite | unittest.TestCase] = []
+    for item in suite:
+        mods = {_leaf_module(leaf) for leaf in _iter_leaves(item)}
+        if mods and mods <= LOCAL_PERF_AND_CONTENTION_MODULES:
+            continue
+        kept.append(item)
+    return unittest.TestSuite(kept)
+
+
+def select_perf_suite(suite: unittest.TestSuite) -> unittest.TestSuite:
+    """Select only the performance/contention modules for dedicated local runs."""
+    selected: list[unittest.TestSuite | unittest.TestCase] = []
+    for item in suite:
+        mods = {_leaf_module(leaf) for leaf in _iter_leaves(item)}
+        if mods and mods <= LOCAL_PERF_AND_CONTENTION_MODULES:
+            selected.append(item)
+    return unittest.TestSuite(selected)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Inspect or run the local performance/contention SDK test tier."
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--list-perf",
+        action="store_true",
+        help="Print sorted module names skipped in CI under SDK_CI_SKIP_PERF_TESTS=1.",
+    )
+    group.add_argument(
+        "--run-perf",
+        action="store_true",
+        help="Run only the local performance/contention test modules.",
+    )
+    args = parser.parse_args(argv)
+    if args.list_perf:
+        for name in sorted(LOCAL_PERF_AND_CONTENTION_MODULES):
+            print(name)
+        return 0
+    tests_dir = Path(__file__).resolve().parent
+    discovered = unittest.defaultTestLoader.discover(str(tests_dir))
+    perf_suite = select_perf_suite(discovered)
+    if perf_suite.countTestCases() == 0:
+        raise RuntimeError("performance/contention test discovery returned no tests")
+    result = unittest.TextTestRunner(verbosity=2).run(perf_suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

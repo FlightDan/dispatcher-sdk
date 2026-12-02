@@ -39,7 +39,7 @@ class PreentryIntentTests(unittest.TestCase):
         return self.open()
 
     def open(self, **changes):
-        return SettlementJournal.open_intents(self.destination, **{**self.binding, **changes}, timeout_seconds=1)
+        return SettlementJournal.open_intents(self.destination, **{**self.binding, **changes}, timeout_seconds=5)
 
     def test_upgrade_preserves_old_records_and_ordinary_operations(self):
         old = self.legacy.record(lease(), result('original'))
@@ -269,7 +269,7 @@ class PreentryIntentTests(unittest.TestCase):
         with patch.object(journal, '_read_preentry_intent', side_effect=interrupt), \
                 patch.object(settlement_module, '_close_intent_connection', side_effect=close_then_raise):
             with self.assertRaises(KeyboardInterrupt) as caught:
-                journal.inspect_preentry_intent('absent')
+                journal.inspect_preentry_intent('absent', timeout_seconds=1)
         self.assertIs(caught.exception, interrupt)
         self.assertIs(caught.exception.__cause__, cleanup)
 

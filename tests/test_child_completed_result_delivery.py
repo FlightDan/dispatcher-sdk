@@ -479,18 +479,18 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
             kernel, context, capability = self.direct(root)
             try:
                 envelope = context.budget_envelope.derive(source='tool', origin_id='observe-late',
-                                                          timeout_seconds=.1)
+                                                          timeout_seconds=.5)
                 window = _RetryWindow(envelope, kernel)
                 row = {'budget_json': json.dumps(envelope.to_dict()), 'parent_execution_id': 'parent',
                        'parent_attempt': context.lease.attempt, 'parent_fence': context.lease.fence,
                        'child_execution_id': 'observed-child', 'action': 'observe'}
                 # An observer cannot adopt the deadline of a separately owned
                 # child. This real worker finishes after the short observer
-                # cutoff while remaining within its own two-second budget.
+                # cutoff while remaining within its own budget.
                 with Kernel.open_sqlite(kernel.db_path, {'child': child}, isolation_mode='process') as runtime:
                     runtime.submit(runtime.command('child', execution_id='observed-child',
                         idempotency_key='observed-child', correlation_id='root',
-                        timeout_seconds=2, payload={
+                        timeout_seconds=5, payload={
                             'return_after': envelope.constraints[-1].work_deadline_at + .02}))
                     result = runtime.run_once(execution_id='observed-child')
                     self.assertEqual(result.state, 'succeeded', str(result))

@@ -61,7 +61,10 @@ class ManagedRuntimeCleanupTests(unittest.TestCase):
                         expected_control_epoch=1,
                     )
                     self.assertEqual(sdk.flush(), 1)
-                    self.assertEqual(future.result(timeout=10).state, "cancelled")
+                    settled = future.result(timeout=10)
+                    if settled.state == "running":
+                        settled = runtime.kernel.get(command.execution_id)
+                    self.assertEqual(settled.state, "cancelled")
                 proof = sdk._confirm_managed_cleanup_from_runtime(
                     "run", command.execution_id, control_epoch=pause["control_epoch"],
                 )

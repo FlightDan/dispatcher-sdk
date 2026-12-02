@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
+import io
 from pathlib import Path
 import unittest
 
 from tests._suite_shards import (
+    LOCAL_PERF_AND_CONTENTION_MODULES,
     _iter_leaves,
     _leaf_module,
+    filter_ci_suite,
+    main as shard_cli_main,
     parse_shard_spec,
     partition_suite,
     plan_shards,
+    select_perf_suite,
 )
 
 
@@ -127,6 +133,59 @@ class SuiteShardTests(unittest.TestCase):
                     combined.update(t.id() for t in leaves)
                 self.assertEqual(combined, full_counter)
                 self.assertLessEqual(max(loads) - min(loads), 30.0, loads)
+
+    def test_ci_perf_filter_partitions_cleanly_and_balances_shards(self):
+        tests_dir = Path(__file__).resolve().parent
+        existing_modules = {path.stem for path in tests_dir.glob("test_*.py")}
+        missing = LOCAL_PERF_AND_CONTENTION_MODULES - existing_modules
+        self.assertEqual(missing, frozenset(), f"Unknown modules in perf list: {sorted(missing)}")
+
+        excluded = {
+            "test_packaging",
+            "test_execution_kernel_isolated_consumer",
+            "test_isolated_consumer_diagnostics",
+        }
+        discovered = unittest.TestLoader().discover(str(tests_dir))
+        installed_items = []
+        for item in discovered:
+            leaves = _iter_leaves(item)
+            mods = {_leaf_module(leaf) for leaf in leaves}
+            if mods and mods <= excluded:
+                continue
+            installed_items.append(item)
+        full = unittest.TestSuite(installed_items)
+
+        ci_suite = filter_ci_suite(full)
+        perf_suite = select_perf_suite(full)
+        ci_ids = Counter(t.id() for t in _iter_leaves(ci_suite))
+        perf_ids = Counter(t.id() for t in _iter_leaves(perf_suite))
+        full_ids = Counter(t.id() for t in _iter_leaves(full))
+
+        self.assertFalse(ci_ids.keys() & perf_ids.keys())
+        self.assertEqual(ci_ids + perf_ids, full_ids)
+        self.assertGreaterEqual(len(list(ci_suite)), 400)
+        self.assertEqual(len(list(perf_suite)), len(LOCAL_PERF_AND_CONTENTION_MODULES))
+
+        for total_shards, os_name in ((2, "posix"), (4, "nt")):
+            with self.subTest(total_shards=total_shards, os_name=os_name):
+                shards, loads, head_start = plan_shards(ci_suite, total_shards, os_name=os_name)
+                self.assertGreater(head_start, 0.0)
+                self.assertEqual(len(shards), total_shards)
+                combined = Counter()
+                for idx in range(1, total_shards + 1):
+                    selected = partition_suite(ci_suite, f"{idx}/{total_shards}", os_name=os_name)
+                    self.assertGreater(selected.countTestCases(), 0)
+                    combined.update(t.id() for t in _iter_leaves(selected))
+                self.assertEqual(combined, ci_ids)
+                self.assertLessEqual(max(loads) - min(loads), 30.0, loads)
+
+    def test_cli_list_perf_prints_all_local_perf_modules(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = shard_cli_main(["--list-perf"])
+        self.assertEqual(rc, 0)
+        lines = [line.strip() for line in buffer.getvalue().splitlines() if line.strip()]
+        self.assertEqual(lines, sorted(LOCAL_PERF_AND_CONTENTION_MODULES))
 
 
 if __name__ == "__main__":

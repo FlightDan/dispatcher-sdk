@@ -105,6 +105,53 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           architecture: ${{ matrix.python_arch }}
+      - name: Configure fast temporary storage and Defender exclusions (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pyTmp = Join-Path $env:RUNNER_TEMP "sdk-pytmp"
+          $evidence = Join-Path $env:RUNNER_TEMP "sdk-execution-acceptance"
+          New-Item -ItemType Directory -Force -Path $pyTmp, $evidence | Out-Null
+          try {
+            $pyExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+            $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $pyTmp, $evidence)
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            if ($pyExe) {
+              Add-MpPreference -ExclusionProcess @($pyExe, "python.exe") -ErrorAction Stop
+            }
+            Write-Host "Configured Windows Defender exclusions for $env:RUNNER_TEMP and $pyExe"
+          } catch {
+            Write-Host "Windows Defender exclusion skipped: $($_.Exception.Message)"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "TMP=$pyTmp"
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "TEMP=$pyTmp"
+      - name: Configure tmpfs temporary storage (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          py_tmp="${RUNNER_TEMP}/sdk-pytmp"
+          evidence="${RUNNER_TEMP}/sdk-execution-acceptance"
+          mkdir -p "$py_tmp" "$evidence"
+          if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo -n mount -t tmpfs -o size=3g,exec,mode=1777 tmpfs "$py_tmp" || true
+            sudo -n mount -t tmpfs -o size=3g,exec,mode=1777 tmpfs "$evidence" || true
+          fi
+          probe="${py_tmp}/.exec_probe.sh"
+          printf '#!/bin/sh\nexit 0\n' > "$probe"
+          chmod +x "$probe"
+          if "$probe" 2>/dev/null; then
+            rm -f "$probe"
+            {
+              echo "TMPDIR=${py_tmp}"
+              echo "TMP=${py_tmp}"
+              echo "TEMP=${py_tmp}"
+            } >> "$GITHUB_ENV"
+            df -Th "$py_tmp" "$evidence" || true
+          else
+            rm -f "$probe"
+            echo "Keeping default TMPDIR (exec probe did not pass on ${py_tmp})"
+          fi
       - name: Configure acceptance evidence directory
         shell: python
         run: |
@@ -148,6 +195,7 @@ jobs:
       - name: Run SDK tests, source rebuild and isolated wheel consumers
         env:
           SDK_INSTALLED_SUITE_SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+          SDK_CI_SKIP_PERF_TESTS: '1'
         run: python -m unittest -v tests.test_packaging tests.test_execution_kernel_isolated_consumer
       - name: Check documentation and README examples
         if: matrix.shard == 1

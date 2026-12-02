@@ -9,9 +9,14 @@ The workflow uses the repository's temporary GitHub token.
 2. Fix known defects, complete independent review and necessary local validation,
    then push the final candidate. Keep all sixteen platform/Python environments.
    Across its duration-balanced shards (two shards per Linux environment and
-   four shards per Windows environment), each environment executes the complete
-   installed suite once, plus packaging, public/native acceptance, typing, docs,
-   examples and six independent restart consumers.
+   four shards per Windows environment), each CI environment executes the
+   functional/contract installed suite (`SDK_CI_SKIP_PERF_TESTS=1`), plus
+   packaging, public/native acceptance, typing, docs, examples and six
+   independent restart consumers. Timing, high-contention and pressure
+   regression modules (`LOCAL_PERF_AND_CONTENTION_MODULES` in
+   `tests/_suite_shards.py`) remain enabled in default local `unittest` runs
+   (when `SDK_CI_SKIP_PERF_TESTS` is unset) and can be run directly on dedicated
+   local hardware via `python -m tests._suite_shards --run-perf`.
 3. Review the entire matrix's original logs, applicable skips and retained
    evidence. The Ubuntu x64 Python 3.12 primary shard exports its actual sdist
    and rebuilt, installed wheel as `candidate-packages-RUN_ID-attempt-RUN_ATTEMPT`
