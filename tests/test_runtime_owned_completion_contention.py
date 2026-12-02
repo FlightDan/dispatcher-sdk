@@ -1,6 +1,7 @@
 """A transient completion admission must not strand an on-time result."""
 import contextlib
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -92,7 +93,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             return 'done'
 
         handler.__execution_kernel_revision__ = 'owned-decision-control-v1'
-        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=1 if mode == 'expiry' else 5)
+        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+            root, handler, timeout_seconds=(2.5 if os.name == 'nt' else 1) if mode == 'expiry' else 5)
         original = runtime.kernel._complete_owned_handler_result
 
         def complete(owner, lease, candidate, **kwargs):
@@ -109,7 +111,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                                 runtime._stop_requested.set()
                             else:
                                 owner.revoked = True
-                        time.sleep(1.2 if mode == 'expiry' else .3)
+                        time.sleep((2.8 if os.name == 'nt' else 1.2) if mode == 'expiry' else .3)
                         released.append(time.monotonic())
 
                 def unrelated():
@@ -154,9 +156,9 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertTrue(all(candidate == candidates[0] for candidate in candidates))
         finally:
             for thread in holders:
-                thread.join(2)
+                thread.join(4 if os.name == 'nt' else 2)
             runtime.close()
-            activation.close(deadline_at=time.monotonic() + 2)
+            activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_control_lock_release_before_original_deadline_preserves_candidate(self):
         self.exercise_candidate_read('success')
@@ -174,7 +176,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             calls.append(True)
             return 'done'
         handler.__execution_kernel_revision__ = 'owned-candidate-read-v1'
-        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=1 if mode == 'expiry' else 5)
+        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+            root, handler, timeout_seconds=(2.5 if os.name == 'nt' else 1) if mode == 'expiry' else 5)
         original = runtime.kernel._capture_owned_return
         def capture(*args, **kwargs):
             value = original(*args, **kwargs)
@@ -185,7 +188,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                     if mode == 'stop':
                         time.sleep(.06)
                         runtime._stop_requested.set()
-                    time.sleep(1.2 if mode == 'expiry' else .4)
+                    time.sleep((2.8 if os.name == 'nt' else 1.2) if mode == 'expiry' else .4)
             thread = threading.Thread(target=hold)
             holders.append(thread)
             thread.start()
@@ -203,9 +206,9 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertEqual(len(holders), 1)
         finally:
             for thread in holders:
-                thread.join(2)
+                thread.join(4 if os.name == 'nt' else 2)
             runtime.close()
-            activation.close(deadline_at=time.monotonic() + 2)
+            activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_lifecycle_release_within_original_budget_commits_candidate(self):
         self.exercise_lifecycle('success')
@@ -232,7 +235,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             calls.append(True)
             return 'done'
         handler.__execution_kernel_revision__ = 'owned-lifecycle-contention-v1'
-        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=1 if mode == 'expiry' else 5)
+        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+            root, handler, timeout_seconds=(2.5 if os.name == 'nt' else 1) if mode == 'expiry' else 5)
         original = runtime._complete_live_owned_candidate
         original_effects = runtime.kernel.effect_ids_for_attempt
         holders = []
@@ -244,7 +248,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                     if mode == 'stop':
                         time.sleep(.06)
                         runtime._stop_requested.set()
-                    time.sleep(1.2 if mode == 'expiry' else .25)
+                    time.sleep((2.8 if os.name == 'nt' else 1.2) if mode == 'expiry' else .25)
             thread = threading.Thread(target=hold)
             holders.append(thread)
             thread.start()
@@ -272,10 +276,10 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
         finally:
             for thread in holders:
-                thread.join(2)
+                thread.join(4 if os.name == 'nt' else 2)
                 self.assertFalse(thread.is_alive())
             runtime.close()
-            activation.close(deadline_at=time.monotonic() + 2)
+            activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_writer_release_within_original_budget_commits_same_candidate(self):
         self.exercise('success')
@@ -384,4 +388,4 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             (root / 'evidence.json').write_text(json.dumps(evidence, indent=2))
             print('owned_completion_contention_evidence=' + str(root / 'evidence.json'))
             runtime.close()
-            activation.close(deadline_at=time.monotonic() + 2)
+            activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))

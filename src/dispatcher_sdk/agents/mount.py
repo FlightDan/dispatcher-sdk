@@ -129,6 +129,7 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                 run_rows = (inv,)
             progressed = False
             needs_reconcile = False
+            needs_flush = False
             for row in run_rows:
                 if row.get("state") in _TERMINAL:
                     continue
@@ -140,16 +141,21 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                     snap = runtime.kernel.get(exec_id)
                 except Exception:
                     snap = None
-                if snap is not None and snap.state == "queued":
+                if snap is None:
+                    needs_flush = True
+                elif snap.state == "queued":
                     try:
                         if runtime.run_once(execution_id=exec_id) is not None:
                             progressed = True
                     except Exception:
                         pass
-                elif snap is not None and (
-                    snap.result is not None or snap.state in {"cancelled", "recovery_required"}
-                ):
+                elif snap.result is not None or snap.state in {"cancelled", "recovery_required"}:
                     needs_reconcile = True
+            if not hostless and needs_flush:
+                try:
+                    app.orchestrator.flush()
+                except Exception:
+                    pass
             if hostless:
                 try:
                     app.orchestrator.sync()
@@ -165,7 +171,11 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                 except Exception:
                     pass
                 continue
-            elif inv.get("command") is None or needs_reconcile:
+            elif (
+                inv.get("command") is None
+                or inv.get("state") in {"accepted", "staged", "admission_pending"}
+                or needs_reconcile
+            ):
                 try:
                     app._reconcile_one(invocation.invocation_id)
                 except Exception:

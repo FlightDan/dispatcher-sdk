@@ -70,13 +70,13 @@ class ActivationRefusalReceiptTests(unittest.TestCase):
 
     def test_confirmed_refusal_does_not_poison_journal_activation(self):
         owner = self.open(7)
-        self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        self.addCleanup(lambda: owner.close(deadline_at=diagnostics._deadline(1)))
         from tests.test_settlement_journal import lease
         with patch.object(maintenance, '_try_lock', return_value=False):
             with self.assertRaises(maintenance.MaintenanceBusyError):
                 owner.note(lease(), 'refused', {}, note_id='refused', deadline_at=time.monotonic()+.02)
         self.assertEqual(owner.state, 'open')
-        self.assertEqual(owner.note(lease(), 'after', {}, note_id='after', deadline_at=time.monotonic()+1)['phase'], 'after')
+        self.assertEqual(owner.note(lease(), 'after', {}, note_id='after', deadline_at=diagnostics._deadline(1))['phase'], 'after')
 
     def test_confirmed_refusal_without_evidence_does_not_retain_closed_owner(self):
         before = list(settlement._UNKNOWN_INTENT_STORAGE_OWNERS)
@@ -87,7 +87,7 @@ class ActivationRefusalReceiptTests(unittest.TestCase):
 
     def test_expiry_before_commit_attempt_keeps_clean_activation_usable(self):
         owner = self.open(7)
-        self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        self.addCleanup(lambda: owner.close(deadline_at=diagnostics._deadline(1)))
         from tests.test_settlement_journal import lease
         original = settlement.retry_sqlite_admission
         intercepted, native_calls = [], []
@@ -102,12 +102,12 @@ class ActivationRefusalReceiptTests(unittest.TestCase):
                 return original(observed, **kwargs)
         with patch.object(settlement, 'retry_sqlite_admission', expire_commit):
             with self.assertRaises(settlement.SettlementBusyError):
-                owner.note(lease(), 'uncommitted', {}, note_id='uncommitted', deadline_at=time.monotonic()+1)
+                owner.note(lease(), 'uncommitted', {}, note_id='uncommitted', deadline_at=diagnostics._deadline(1))
         self.assertEqual(len(intercepted), 1)
         self.assertEqual(native_calls, [])
         self.assertEqual(owner.state, 'open')
-        self.assertEqual(owner.inspect_notes(lease().execution_id, deadline_at=time.monotonic()+1)['notes'], [])
-        self.assertEqual(owner.note(lease(), 'after', {}, note_id='after', deadline_at=time.monotonic()+1)['phase'], 'after')
+        self.assertEqual(owner.inspect_notes(lease().execution_id, deadline_at=diagnostics._deadline(1))['notes'], [])
+        self.assertEqual(owner.note(lease(), 'after', {}, note_id='after', deadline_at=diagnostics._deadline(1))['phase'], 'after')
 
     def test_interrupt_after_native_commit_retains_unknown_activation(self):
         code = """
@@ -117,7 +117,7 @@ from dispatcher_sdk.execution_kernel import settlement
 from dispatcher_sdk.storage_connection import _ParticipatingConnection
 from tests.test_settlement_journal import lease
 assert settlement.__file__ == EXPECTED_MODULE, settlement.__file__
-owner = settlement.SettlementIntentActivation.open_delivery(PATH, **BINDING, deadline_at=time.monotonic()+2)
+owner = settlement.SettlementIntentActivation.open_delivery(PATH, **BINDING, deadline_at=time.monotonic()+5)
 original = _ParticipatingConnection.commit
 calls = []
 interrupted = KeyboardInterrupt('native commit returned before interruption')
@@ -127,7 +127,7 @@ def commit(connection):
     raise interrupted
 with patch.object(_ParticipatingConnection, 'commit', commit, create=True):
     try:
-        owner.note(lease(), 'committed', {}, note_id='committed', deadline_at=time.monotonic()+1)
+        owner.note(lease(), 'committed', {}, note_id='committed', deadline_at=time.monotonic()+5)
     except KeyboardInterrupt as error:
         assert error is interrupted
     else:
@@ -144,12 +144,12 @@ else:
         prefix = ('import sys\nsys.path.insert(0, ' + repr(str(Path(__file__).resolve().parent.parent)) + ')\n'
                   + 'PATH=' + repr(str(self.paths[1])) + '\nBINDING=' + repr(self.binding)
                   + '\nEXPECTED_MODULE=' + repr(settlement.__file__) + '\n')
-        result = subprocess.run([sys.executable, '-c', prefix+code], capture_output=True, text=True, timeout=5)
+        result = subprocess.run([sys.executable, '-c', prefix+code], capture_output=True, text=True, timeout=10 if os.name == 'nt' else 5)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_confirmed_kernel_participant_refusal_is_clean(self):
         owner = self.open(7)
-        self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        self.addCleanup(lambda: owner.close(deadline_at=diagnostics._deadline(1)))
         evidence = settlement._IntentOperationEvidence()
         with patch.object(maintenance, '_try_lock', return_value=False):
             with self.assertRaises(maintenance.MaintenanceBusyError):

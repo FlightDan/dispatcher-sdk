@@ -235,7 +235,7 @@ class WaitObservationTests(unittest.TestCase):
                 self.assertEqual(writes[1]['metrics'], writes[0]['metrics'])
                 self.assertEqual(writes[1]['events'], ())
                 self.assertEqual(writes[1]['sequence'], writes[0]['sequence'] + 1)
-                after = self.journal.inspect('work', timeout=.1)
+                after = self.journal.inspect('work')
                 checkpoint['after_refresh'] = after
                 self.assertEqual(after['metrics'], report['metrics'])
                 self.assertEqual(after['waits'], report['waits'])

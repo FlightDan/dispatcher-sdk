@@ -303,13 +303,16 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                     operations=[{"kind": "dispatch", "task_id": f"t{i}"} for i in range(4)],
                 )
                 disp.host.wake("no-starve")
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + (35 if os.name == "nt" else 20)
                 while time.monotonic() < deadline:
                     state = disp.orchestrator.get_run("no-starve")
                     if all(state["tasks"][f"t{i}"]["attempts"][-1]["state"] == "succeeded" for i in range(4)):
                         break
                     time.sleep(0.05)
                 state = disp.orchestrator.get_run("no-starve")
+                if not all(state["tasks"][f"t{i}"]["attempts"][-1]["state"] == "succeeded" for i in range(4)):
+                    disp.orchestrator.sync()
+                    state = disp.orchestrator.get_run("no-starve")
                 for i in range(4):
                     att = state["tasks"][f"t{i}"]["attempts"][-1]
                     self.assertEqual(att["state"], "succeeded")

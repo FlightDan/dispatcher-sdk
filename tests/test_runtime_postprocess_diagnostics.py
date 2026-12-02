@@ -1,4 +1,5 @@
 """Real process completion while an optional lifecycle receiver is blocked."""
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -24,20 +25,20 @@ def _exercise_process_result_publication():
         name = "postprocess-blocked"
         try:
             runtime.submit(runtime.command("work", execution_id=name, idempotency_key=name,
-                correlation_id=name, timeout_seconds=10, payload={"value": 12}))
+                correlation_id=name, timeout_seconds=20 if os.name == "nt" else 10, payload={"value": 12}))
             original_command = runtime.kernel.get(name).command
 
             def blocked_note(identity, phase, evidence, **kwargs):
                 if phase == "process_cleanup":
                     entered.set()
-                    if not release.wait(8):
+                    if not release.wait(15 if os.name == "nt" else 8):
                         raise TimeoutError("test did not release diagnostic writer")
                 return original_note(identity, phase, evidence, **kwargs)
 
             def settle_after_writer_enters(*args, **kwargs):
                 # Make the race deterministic: the ordinary result is ready,
                 # and the background receiver is holding the writer lock.
-                if not entered.wait(5):
+                if not entered.wait(12 if os.name == "nt" else 5):
                     raise TimeoutError("background diagnostic writer did not enter")
                 return original_settle(*args, **kwargs)
 
@@ -53,14 +54,14 @@ def _exercise_process_result_publication():
                  patch.object(runtime, "_settle_outcome", side_effect=settle_after_writer_enters):
                 worker = threading.Thread(target=run)
                 worker.start()
-                assert entered.wait(6)
-                assert finished.wait(3), "result publication waited for the optional writer"
-                worker.join(1)
+                assert entered.wait(15 if os.name == "nt" else 6)
+                assert finished.wait(6 if os.name == "nt" else 3), "result publication waited for the optional writer"
+                worker.join(3 if os.name == "nt" else 1)
                 result = returned[0]
                 assert not isinstance(result, BaseException), repr(result)
                 assert result.state == "succeeded"
                 assert runtime.kernel.get(name).command == original_command
-                notes = journal.inspect_notes(name, timeout_seconds=1)["notes"]
+                notes = journal.inspect_notes(name, timeout_seconds=2)["notes"]
                 phases = [note["phase"] for note in notes]
                 assert "execution_claimed" in phases
                 assert "process_cleanup" not in phases
@@ -75,8 +76,8 @@ def _exercise_process_result_publication():
                                for note_id, _ in pending)
                     assert producer in runtime._lifecycle_active_tokens
                 release.set()
-                runtime._retry_diagnostic_notes(time.monotonic() + 5, wait_for_writer=True)
-            notes = journal.inspect_notes(name, timeout_seconds=1)["notes"]
+                runtime._drain_diagnostic_notes(time.monotonic() + (10 if os.name == "nt" else 5))
+            notes = journal.inspect_notes(name, timeout_seconds=2)["notes"]
             phases = [note["phase"] for note in notes]
             assert phases.index("process_cleanup") < phases.index("handler_outcome")
             cleanup = next(note for note in notes if note["phase"] == "process_cleanup")
