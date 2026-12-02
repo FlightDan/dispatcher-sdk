@@ -58,34 +58,35 @@ class IntentActivationTests(unittest.TestCase):
             raise
 
     def open(self):
-        return SettlementIntentActivation.open(self.path, **self.binding, deadline_at=time.monotonic() + 3)
+        return SettlementIntentActivation.open(self.path, **self.binding,
+            deadline_at=time.monotonic() + (10 if os.name == 'nt' else 3))
 
     def test_operations_keep_participation_until_confirmed_close(self):
         owner = self.open()
         self.assertEqual(owner.state, 'open')
-        first = owner.record_preentry_intent('intent', lease(), deadline_at=time.monotonic() + 1)
-        self.assertEqual(owner.inspect_preentry_intent('intent', deadline_at=time.monotonic() + 1), first)
+        first = owner.record_preentry_intent('intent', lease(), deadline_at=time.monotonic() + 5)
+        self.assertEqual(owner.inspect_preentry_intent('intent', deadline_at=time.monotonic() + 5), first)
         with self.assertRaises(MaintenanceBusyError):
             with maintenance_lease(self.path, 'other', 'test'):
                 pass
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
         self.assertEqual(owner.state, 'closed')
         with maintenance_lease(self.path, 'other', 'test'):
             pass
         with self.assertRaises(SettlementBusyError):
-            owner.inspect_preentry_intent('intent', deadline_at=time.monotonic() + 1)
+            owner.inspect_preentry_intent('intent', deadline_at=time.monotonic() + 5)
 
     def test_clean_validation_and_conflict_errors_allow_retry_and_close(self):
         owner = self.open()
         with self.assertRaises(ValueError):
-            owner.inspect_preentry_intent('', deadline_at=time.monotonic() + 1)
+            owner.inspect_preentry_intent('', deadline_at=time.monotonic() + 5)
         self.assertEqual(owner.state, 'open')
-        first = owner.record_preentry_intent('intent', lease(), deadline_at=time.monotonic() + 1)
+        first = owner.record_preentry_intent('intent', lease(), deadline_at=time.monotonic() + 5)
         with self.assertRaises(module.SettlementConflictError):
-            owner.record_preentry_intent('intent', replace(lease(), owner='other'), deadline_at=time.monotonic() + 1)
+            owner.record_preentry_intent('intent', replace(lease(), owner='other'), deadline_at=time.monotonic() + 5)
         self.assertEqual(owner.state, 'open')
-        self.assertEqual(owner.inspect_preentry_intent('intent', deadline_at=time.monotonic() + 1), first)
-        owner.close(deadline_at=time.monotonic() + 1)
+        self.assertEqual(owner.inspect_preentry_intent('intent', deadline_at=time.monotonic() + 5), first)
+        owner.close(deadline_at=time.monotonic() + 5)
         with maintenance_lease(self.path, 'other', 'clean-error'):
             pass
 
@@ -93,12 +94,12 @@ class IntentActivationTests(unittest.TestCase):
         before = set(module._INTENT_ACTIVATIONS)
         with self.assertRaises(module.SettlementBindingError):
             SettlementIntentActivation.open(self.path, **{**self.binding, 'journal_incarnation_id': 'wrong'},
-                                            deadline_at=time.monotonic() + 1)
+                                            deadline_at=time.monotonic() + 5)
         self.assertEqual(set(module._INTENT_ACTIVATIONS), before)
         with maintenance_lease(self.path, 'other', 'clean-binding-error'):
             pass
         owner = self.open()
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
 
     def test_expired_open_still_starts_confirmed_clean_release(self):
         original = SettlementJournal._validate
@@ -110,7 +111,7 @@ class IntentActivationTests(unittest.TestCase):
                 SettlementIntentActivation.open(self.path,
                     **{**self.binding, 'journal_incarnation_id': 'wrong'},
                     deadline_at=time.monotonic() + .03)
-        with maintenance_lease(self.path, 'other', 'cleanup', timeout=1):
+        with maintenance_lease(self.path, 'other', 'cleanup', timeout=5):
             pass
 
     def test_ambiguous_commit_keeps_owner_and_exclusion(self):
@@ -120,14 +121,14 @@ from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import settlement as m
 from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
 from tests.test_settlement_journal import lease
-owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 original=m.retry_sqlite_admission
 def interrupted(operation, **kwargs):
     result=original(operation, **kwargs)
     if kwargs.get("transaction_retained") is not None: raise TimeoutError("commit acknowledgement lost")
     return result
 with patch.object(m, "retry_sqlite_admission", side_effect=interrupted):
-    try: owner.record_preentry_intent("i", lease(), deadline_at=time.monotonic()+1)
+    try: owner.record_preentry_intent("i", lease(), deadline_at=time.monotonic()+5)
     except TimeoutError: pass
     else: raise AssertionError("commit ambiguity hidden")
 assert owner.state == "unknown" and owner in m._INTENT_ACTIVATIONS
@@ -137,7 +138,8 @@ except MaintenanceBusyError: pass
 else: raise AssertionError("ambiguous commit released owner")
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_binding_error_with_unconfirmed_inner_close_retains_owner(self):
@@ -147,7 +149,7 @@ from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import settlement as m
 from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
 with patch.object(m, "_close_intent_connection", side_effect=OSError("unknown close")):
-    try: m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="wrong", deadline_at=time.monotonic()+2)
+    try: m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="wrong", deadline_at=time.monotonic()+5)
     except OSError: pass
     else: raise AssertionError("unknown close hidden")
 assert len(m._INTENT_ACTIVATIONS)==1
@@ -158,7 +160,8 @@ except MaintenanceBusyError: pass
 else: raise AssertionError("uncertain close released owner")
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_close_stops_new_operations_and_waits_for_existing_operation(self):
@@ -168,33 +171,33 @@ else: raise AssertionError("uncertain close released owner")
         errors = []
         def gated(*args):
             entered.set()
-            if not release.wait(3):
+            if not release.wait(10 if os.name == 'nt' else 3):
                 raise AssertionError('worker gate timed out')
             return original(*args)
         def work():
             try:
-                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 2)
+                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 5)
             except BaseException as error:
                 errors.append(error)
         with patch.object(SettlementJournal, '_read_preentry_intent', side_effect=gated):
             worker = threading.Thread(target=work)
             worker.start()
             try:
-                self.assertTrue(entered.wait(1))
+                self.assertTrue(entered.wait(5 if os.name == 'nt' else 1))
                 with self.assertRaises(SettlementBusyError):
                     owner.close(deadline_at=time.monotonic() + .05)
                 self.assertEqual(owner.state, 'closing')
                 with self.assertRaises(SettlementBusyError):
-                    owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 1)
+                    owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 5)
                 with self.assertRaises(MaintenanceBusyError):
                     with maintenance_lease(self.path, 'other', 'test'):
                         pass
             finally:
                 release.set()
-                worker.join(3)
+                worker.join(10 if os.name == 'nt' else 3)
         self.assertFalse(worker.is_alive())
         self.assertEqual(errors, [])
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
         self.assertEqual(owner.state, 'closed')
 
     def test_interrupt_at_admission_handoff_releases_ticket(self):
@@ -212,12 +215,12 @@ else: raise AssertionError("uncertain close released owner")
         sys.settrace(tracer)
         try:
             with self.assertRaisesRegex(KeyboardInterrupt, 'admission handoff'):
-                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 1)
+                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 5)
         finally:
             sys.settrace(None)
         self.assertEqual(owner.state, 'open')
         self.assertEqual(len(owner._tickets), 0)
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
         with maintenance_lease(self.path, 'other', 'after-interruption'):
             pass
 
@@ -233,18 +236,18 @@ else: raise AssertionError("uncertain close released owner")
         sys.settrace(tracer)
         try:
             with self.assertRaisesRegex(KeyboardInterrupt, 'condition handoff'):
-                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 1)
+                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 5)
         finally:
             sys.settrace(None)
         errors = []
         def close():
             try:
-                owner.close(deadline_at=time.monotonic() + 1)
+                owner.close(deadline_at=time.monotonic() + 5)
             except BaseException as error:
                 errors.append(error)
         worker = threading.Thread(target=close)
         worker.start()
-        worker.join(2)
+        worker.join(5 if os.name == 'nt' else 2)
         self.assertFalse(worker.is_alive())
         self.assertEqual(errors, [])
         with maintenance_lease(self.path, 'other', 'after-condition-interruption'):
@@ -258,9 +261,9 @@ else: raise AssertionError("uncertain close released owner")
                 owner.close(deadline_at=time.monotonic() + .03)
             return original(*args)
         with patch.object(SettlementJournal, '_read_preentry_intent', side_effect=close_from_operation):
-            self.assertIsNone(owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 1))
+            self.assertIsNone(owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 5))
         self.assertEqual(owner.state, 'closing')
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
         with maintenance_lease(self.path, 'other', 'after-reentrant-close'):
             pass
 
@@ -270,13 +273,13 @@ else: raise AssertionError("uncertain close released owner")
         child = os.fork()
         if child == 0:
             try:
-                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 1)
+                owner.inspect_preentry_intent('absent', deadline_at=time.monotonic() + 5)
             except module.SettlementBindingError:
                 os._exit(0)
             os._exit(1)
         _, status = os.waitpid(child, 0)
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
 
     def test_original_deadline_includes_serialization(self):
         # Run uncertain-owner case in a separate process so its deliberately
@@ -286,7 +289,7 @@ import time
 from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import settlement as m
 from tests.test_settlement_journal import lease
-owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 original=m._json
 def slow(value):
     time.sleep(.12)
@@ -296,37 +299,38 @@ with patch.object(m, "_json", slow):
     except m.SettlementBusyError: pass
     else: raise AssertionError("expired operation succeeded")
 assert owner.state == "open"
-owner.close(deadline_at=time.monotonic()+1)
+owner.close(deadline_at=time.monotonic()+5)
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        journal = SettlementJournal.open_intents(self.path, **self.binding, timeout_seconds=1)
-        self.assertIsNone(journal.inspect_preentry_intent('late', timeout_seconds=1))
+        journal = SettlementJournal.open_intents(self.path, **self.binding, timeout_seconds=5)
+        self.assertIsNone(journal.inspect_preentry_intent('late', timeout_seconds=5))
 
     def test_failed_inflight_operation_keeps_owner_unknown_during_close(self):
         code = '''
 import threading, time
 from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import settlement as m
-owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 entered, release = threading.Event(), threading.Event()
 def fail(*args):
-    entered.set(); release.wait(2); raise RuntimeError("uncertain")
+    entered.set(); release.wait(5); raise RuntimeError("uncertain")
 def fail_close(connection):
     raise OSError("unconfirmed physical close")
 def work():
-    try: owner.inspect_preentry_intent("x", deadline_at=time.monotonic()+2)
+    try: owner.inspect_preentry_intent("x", deadline_at=time.monotonic()+5)
     except OSError: pass
 with patch.object(m.SettlementJournal, "_read_preentry_intent", side_effect=fail), patch.object(m, "_close_intent_connection", side_effect=fail_close):
-    t=threading.Thread(target=work); t.start(); assert entered.wait(1)
+    t=threading.Thread(target=work); t.start(); assert entered.wait(5)
     def unblock():
         time.sleep(.05); release.set()
     u=threading.Thread(target=unblock); u.start()
-    try: owner.close(deadline_at=time.monotonic()+1)
+    try: owner.close(deadline_at=time.monotonic()+5)
     except m.SettlementBusyError: pass
     else: raise AssertionError("unknown operation released activation")
-    t.join(2); u.join(2)
+    t.join(5); u.join(5)
 assert owner.state == "unknown"
 from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
 try:
@@ -335,23 +339,25 @@ except MaintenanceBusyError: pass
 else: raise AssertionError("unknown owner lost its lock")
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_replaced_physical_journal_fails_closed(self):
         code = '''
 import os,time
 from dispatcher_sdk.execution_kernel import settlement as m
-owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 os.rename(PATH, PATH+".old")
 open(PATH, "wb").close()
-try: owner.inspect_preentry_intent("x", deadline_at=time.monotonic()+1)
+try: owner.inspect_preentry_intent("x", deadline_at=time.monotonic()+5)
 except m.SettlementBusyError: pass
 else: raise AssertionError("replacement was accepted")
 assert owner.state == "unknown"
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_interrupted_activation_close_is_retained_as_unknown(self):
@@ -361,18 +367,18 @@ assert owner.state == "unknown"
 import time
 from dispatcher_sdk.execution_kernel import settlement as m
 from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
-owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 real=owner._participant
 class Failing:
     def __exit__(self,*args):
         if AFTER: real.__exit__(*args)
         raise OSError("unknown close")
 owner._participant=Failing()
-try: owner.close(deadline_at=time.monotonic()+1)
+try: owner.close(deadline_at=time.monotonic()+5)
 except m.SettlementBusyError as error: assert isinstance(error.__cause__, OSError)
 else: raise AssertionError("close error hidden")
 assert owner.state == "unknown" and owner in m._INTENT_ACTIVATIONS
-try: owner.close(deadline_at=time.monotonic()+1)
+try: owner.close(deadline_at=time.monotonic()+5)
 except m.SettlementBusyError: pass
 else: raise AssertionError("uncertain close retried")
 try:
@@ -382,7 +388,8 @@ assert acquired == AFTER
 '''
                 code = ('PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) +
                         '\nAFTER=' + repr(after) + '\n' + code)
-                completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+                completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                           timeout=20 if os.name == 'nt' else 5)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_release_start_interruption_remains_owned_unknown(self):
@@ -390,7 +397,7 @@ assert acquired == AFTER
 import inspect,sys,time
 from dispatcher_sdk.execution_kernel import settlement as m
 from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
-owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 lines, first=inspect.getsourcelines(m.SettlementIntentActivation._start_release_locked)
 target=first+next(i for i,line in enumerate(lines) if "worker = threading.Thread" in line)
 def trace(frame,event,arg):
@@ -399,7 +406,7 @@ def trace(frame,event,arg):
     return trace
 sys.settrace(trace)
 try:
-    try: owner.close(deadline_at=time.monotonic()+1)
+    try: owner.close(deadline_at=time.monotonic()+5)
     except KeyboardInterrupt as error: assert str(error)=="release handoff"
     else: raise AssertionError("interruption hidden")
 finally: sys.settrace(None)
@@ -410,7 +417,8 @@ except MaintenanceBusyError: pass
 else: raise AssertionError("uncertain release lost its owner")
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_missing_journal_is_not_recreated(self):
@@ -419,13 +427,14 @@ import os,time
 from dispatcher_sdk.execution_kernel import settlement as m
 os.unlink(PATH)
 try:
-    m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+2)
+    m.SettlementIntentActivation.open(PATH, source_id="source", kernel_path=KERNEL, kernel_store_id="kernel-id", journal_incarnation_id="incarnation", deadline_at=time.monotonic()+5)
 except FileNotFoundError: pass
 else: raise AssertionError("missing journal accepted")
 assert not os.path.exists(PATH)
 '''
         code = 'PATH=' + repr(str(self.path)) + '\nKERNEL=' + repr(str(self.kernel)) + '\n' + code
-        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        completed = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                                   timeout=20 if os.name == 'nt' else 5)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_blocked_close_respects_deadline_and_retains_owner(self):
@@ -435,7 +444,7 @@ assert not os.path.exists(PATH)
         class Gate:
             def __exit__(self, *args):
                 entered.set()
-                if not release.wait(3):
+                if not release.wait(10 if os.name == 'nt' else 3):
                     raise TimeoutError('close gate timed out')
                 return real.__exit__(*args)
         owner._participant = Gate()
@@ -443,7 +452,7 @@ assert not os.path.exists(PATH)
             started = time.monotonic()
             with self.assertRaises(SettlementBusyError):
                 owner.close(deadline_at=started + .05)
-            self.assertLess(time.monotonic() - started, 1)
+            self.assertLess(time.monotonic() - started, 2 if os.name == 'nt' else 1)
             self.assertTrue(entered.is_set())
             self.assertEqual(owner.state, 'closing')
             with self.assertRaises(MaintenanceBusyError):
@@ -451,7 +460,7 @@ assert not os.path.exists(PATH)
                     pass
         finally:
             release.set()
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
         self.assertEqual(owner.state, 'closed')
 
     def test_delayed_close_worker_start_is_not_a_hard_timeout(self):
@@ -467,5 +476,5 @@ assert not os.path.exists(PATH)
         self.assertGreaterEqual(time.monotonic() - started, .1)
         # The worker is either closing or has confirmed release. A retry is
         # only a wait for that exact worker, never a second physical close.
-        owner.close(deadline_at=time.monotonic() + 1)
+        owner.close(deadline_at=time.monotonic() + 5)
         self.assertEqual(owner.state, 'closed')

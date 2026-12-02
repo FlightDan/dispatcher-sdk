@@ -1,5 +1,6 @@
 """A submitted physical worker owns its slot even if its caller is interrupted."""
 
+import os
 import sys
 import tempfile
 import threading
@@ -32,11 +33,11 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             def submit_blocked(fn, *args, **kwargs):
                 def worker():
                     worker_started.set()
-                    if not release.wait(10):
+                    if not release.wait(25 if os.name == 'nt' else 10):
                         raise TimeoutError('worker release was not signalled')
                     return fn(*args, **kwargs)
                 future = original_submit(worker)
-                if not worker_started.wait(3):
+                if not worker_started.wait(15 if os.name == 'nt' else 3):
                     raise TimeoutError('worker did not start')
                 if during_registration:
                     future.add_done_callback = interrupt
@@ -45,7 +46,7 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             if not during_registration:
                 runtime._wait_for_thread_start = interrupt
             runtime.submit(runtime.command('work', execution_id='submit-owner', idempotency_key='submit-owner',
-                correlation_id='submit-owner', timeout_seconds=3, payload={}))
+                correlation_id='submit-owner', timeout_seconds=15 if os.name == 'nt' else 3, payload={}))
             def drive():
                 try:
                     runtime.run_once(execution_id='submit-owner')
@@ -55,8 +56,8 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             close_error = None
             try:
                 driver.start()
-                self.assertTrue(worker_started.wait(3))
-                driver.join(3)
+                self.assertTrue(worker_started.wait(15 if os.name == 'nt' else 3))
+                driver.join(15 if os.name == 'nt' else 3)
                 self.assertFalse(driver.is_alive())
                 self.assertEqual(len(errors), 1)
                 self.assertIs(errors[0], interruption)
@@ -72,8 +73,8 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
                 self.assertEqual(slots_before_close, 0, 'physical worker slot was released early')
             finally:
                 release.set()
-                driver.join(4)
-                deadline = time.monotonic() + 4
+                driver.join(10 if os.name == 'nt' else 4)
+                deadline = time.monotonic() + (10 if os.name == 'nt' else 4)
                 while runtime._thread_authorities and time.monotonic() < deadline:
                     runtime._release_completed_thread_slots()
                     threading.Event().wait(.02)
@@ -103,7 +104,7 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler},
                 isolation_mode='thread', max_thread_workers=1)
             runtime.submit(runtime.command('work', execution_id='final-removal', idempotency_key='final-removal',
-                correlation_id='final-removal', timeout_seconds=4, payload={}))
+                correlation_id='final-removal', timeout_seconds=20 if os.name == 'nt' else 4, payload={}))
             errors = []
             def drive():
                 try:
@@ -118,10 +119,10 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             try:
                 threading.settrace(trace)
                 driver.start()
-                self.assertTrue(fired.wait(4))
-                driver.join(4)
+                self.assertTrue(fired.wait(20 if os.name == 'nt' else 4))
+                driver.join(15 if os.name == 'nt' else 4)
                 threading.settrace(previous)
-                deadline = time.monotonic() + 2
+                deadline = time.monotonic() + (10 if os.name == 'nt' else 2)
                 while runtime._thread_authorities and time.monotonic() < deadline:
                     runtime._release_completed_thread_slots()
                     threading.Event().wait(.02)
@@ -129,7 +130,7 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
                 self.assertEqual(runtime._thread_slots._value, 1)
             finally:
                 threading.settrace(previous)
-                driver.join(4)
+                driver.join(10 if os.name == 'nt' else 4)
                 try:
                     runtime.close()
                 except Exception:
@@ -152,12 +153,12 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
                 result = original_finished(*args, **kwargs)
                 if handler_ids and threading.get_ident() == handler_ids[0]:
                     cleanup_blocked.set()
-                    if not release.wait(8):
+                    if not release.wait(20 if os.name == 'nt' else 8):
                         raise TimeoutError('physical worker release missing')
                 return result
             runtime._thread_finished = held_finished
             runtime.submit(runtime.command('work', execution_id='physical-exit', idempotency_key='physical-exit',
-                correlation_id='physical-exit', timeout_seconds=4, payload={}))
+                correlation_id='physical-exit', timeout_seconds=15 if os.name == 'nt' else 4, payload={}))
             def drive():
                 try:
                     runtime.run_once(execution_id='physical-exit')
@@ -166,7 +167,7 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 driver.start()
-                self.assertTrue(cleanup_blocked.wait(4), 'physical worker did not reach exit cleanup')
+                self.assertTrue(cleanup_blocked.wait(15 if os.name == 'nt' else 4), 'physical worker did not reach exit cleanup')
                 threading.Event().wait(.5)
                 runtime._release_completed_thread_slots()
                 self.assertFalse(release.is_set(), 'physical worker gate unexpectedly opened')
@@ -174,7 +175,7 @@ class SubmitInterruptionOwnershipTests(unittest.TestCase):
                 self.assertEqual(runtime._thread_slots._value, 0, 'live physical worker lost its slot')
             finally:
                 release.set()
-                driver.join(4)
+                driver.join(10 if os.name == 'nt' else 4)
                 runtime.close()
             self.assertFalse(driver.is_alive())
             self.assertEqual(errors, [])

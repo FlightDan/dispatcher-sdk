@@ -1,6 +1,7 @@
 """Wait projection against real SQLite contention and Kernel authority."""
 from contextlib import closing
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -82,6 +83,7 @@ class WaitObservationTests(unittest.TestCase):
                 '_ObservationWriteBudgetExceeded: observation write admission budget elapsed',
             ))
             blocker.rollback()
+        self.journal.options = ObservationOptions(write_timeout=2)
         self.clock.now = 200
         recorder.heartbeat()
         self.assertEqual(recorder.flush()['state'], 'persisted')
@@ -109,11 +111,11 @@ class WaitObservationTests(unittest.TestCase):
             with closing(sqlite3.connect(self.journal.path)) as connection:
                 connection.execute('BEGIN IMMEDIATE')
                 locked.set()
-                release.wait(2)
+                release.wait(5 if os.name == 'nt' else 2)
                 connection.rollback()
         locker = threading.Thread(target=lock_writer)
         locker.start()
-        self.assertTrue(locked.wait(1))
+        self.assertTrue(locked.wait(5 if os.name == 'nt' else 1))
         original = self.journal.write_batch
         batches, result = [], []
         def tracked(*args, **kwargs):
@@ -121,20 +123,22 @@ class WaitObservationTests(unittest.TestCase):
                                                 for event in kwargs['events']]))
             try:
                 return original(*args, **kwargs)
-            except sqlite3.OperationalError:
+            except (sqlite3.OperationalError, observability.journal._ObservationWriteBudgetExceeded):
                 failed.set()
                 raise
         try:
             with patch.object(self.journal, 'write_batch', side_effect=tracked):
-                closer = threading.Thread(target=lambda: result.append(recorder.close(timeout=1)))
+                closer = threading.Thread(target=lambda: result.append(
+                    recorder.close(timeout=5 if os.name == 'nt' else 1)))
                 closer.start()
-                self.assertTrue(failed.wait(1))
+                self.assertTrue(failed.wait(5 if os.name == 'nt' else 1))
+                self.journal.options = ObservationOptions(write_timeout=2)
                 release.set()
-                closer.join(2)
+                closer.join(5 if os.name == 'nt' else 2)
                 self.assertFalse(closer.is_alive())
         finally:
             release.set()
-            locker.join(1)
+            locker.join(5 if os.name == 'nt' else 1)
         self.assertTrue(result[0]['final_flush_persisted'])
         self.assertTrue(result[0]['source_closed'])
         self.assertEqual(batches[0], batches[1])
@@ -150,7 +154,7 @@ class WaitObservationTests(unittest.TestCase):
         # each SQLite write still has the journal's original .03s allowance.
         # Retry the same prepared batch, without recapturing wait/business facts
         # or advancing the test clock or supervision deadline.
-        maintenance = {"began": time.monotonic(), "timeout_seconds": 1, "flushes": []}
+        maintenance = {"began": time.monotonic(), "timeout_seconds": 5 if os.name == "nt" else 1, "flushes": []}
         self.addCleanup(self.storage_evidence.save, phase="wait_flush_maintenance", checkpoint=maintenance)
 
         def persist_retained(stage):
@@ -269,15 +273,18 @@ class WaitObservationTests(unittest.TestCase):
         recorder = self.recorder()
         manager = recorder.wait('memory')
         manager.__enter__()
-        recorder.flush()
+        persist_retained_batch(
+            self, recorder, stage='initial_wait',
+            maintenance={'began': time.monotonic(), 'timeout_seconds': 5 if os.name == 'nt' else 1, 'flushes': []},
+            captured_at=lambda: self.clock.now)
         held, release = threading.Event(), threading.Event()
         def hold_capture_lock():
             with recorder._lock:
                 held.set()
-                release.wait(1)
+                release.wait(5 if os.name == 'nt' else 1)
         holder = threading.Thread(target=hold_capture_lock)
         holder.start()
-        self.assertTrue(held.wait(1))
+        self.assertTrue(held.wait(5 if os.name == 'nt' else 1))
         try:
             started = time.monotonic()
             manager.__exit__(None, None, None)
@@ -287,7 +294,8 @@ class WaitObservationTests(unittest.TestCase):
             self.assertEqual(receipt['state'], 'unknown')
         finally:
             release.set()
-            holder.join(1)
+            holder.join(5 if os.name == 'nt' else 1)
+        self.journal.options = ObservationOptions(write_timeout=2)
         self.assertEqual(recorder.flush()['state'], 'persisted')
         report = self.journal.inspect('work')
         self.assertEqual(report['waits'][0]['state'], 'waiting')

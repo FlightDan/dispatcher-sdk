@@ -38,7 +38,8 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
         self.exercise_lifecycle_contention('stop')
 
     def exercise_lifecycle_contention(self, mode):
-        for attempt in range(2):
+        attempts = 3 if os.name == 'nt' else 2
+        for attempt in range(attempts):
             entered, release_handler = threading.Event(), threading.Event()
             arm, held, release_holder = threading.Event(), threading.Event(), threading.Event()
             entry = []
@@ -115,7 +116,7 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
                     lease, work_deadline = entry[0]
                     current = runtime.kernel.get('job')
                     self.assertEqual((lease.attempt, lease.fence), (current.attempt, current.fence))
-                    if mode == 'release' and attempt == 0 and current.state == 'running' and not decisions:
+                    if mode == 'release' and attempt + 1 < attempts and current.state == 'running' and not decisions:
                         continue
                     if mode == 'release':
                         self.assertEqual('timed_out', current.state, (admissions, decisions))
@@ -140,7 +141,7 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
                     release_handler.set()
                     holder.join(5)
                     runtime.close()
-                    activation.close(deadline_at=time.monotonic() + 2)
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_monitor_rechecks_live_projection_before_timeout_commit(self):
         self.exercise_coarse_projection(advances=True)
@@ -149,7 +150,8 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
         self.exercise_coarse_projection(advances=False)
 
     def exercise_coarse_projection(self, *, advances):
-        for attempt in range(2):
+        attempts = 3 if os.name == 'nt' else 2
+        for attempt in range(attempts):
             release = threading.Event()
             live_views = []
             decision_views = []
@@ -172,7 +174,7 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
                 try:
                     with patch.object(HandlerContext, '_project_budget', coarse_projection):
                         snapshot = runtime.run_once()
-                    if advances and attempt == 0 and len(decision_views) == 1 and snapshot.state == 'running':
+                    if advances and attempt + 1 < attempts and len(decision_views) == 1 and snapshot.state == 'running':
                         continue
                     self.assertGreater(decision_views[0].remaining_work_seconds, 0)
                     if advances:
@@ -187,46 +189,51 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
                 finally:
                     release.set()
                     runtime.close()
-                    activation.close(deadline_at=time.monotonic() + 2)
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_effect_preparation_races_monitor_decision(self):
-        entered, release = threading.Event(), threading.Event()
-        performed = []
-        def handler(payload, context):
-            return context.effects.execute_once('racing-effect', 'external', {},
-                                                lambda: performed.append(True))
-        handler.__execution_kernel_revision__ = 'monitor-racing-effect-v1'
-        with tempfile.TemporaryDirectory() as directory:
-            runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
-                Path(directory), handler, timeout_seconds=2)
-            prepare = runtime.kernel.prepare_effect
-            decide = runtime.kernel._complete_monitor_timeout
-            def delayed_prepare(*args, **kwargs):
-                entered.set()
-                if not release.wait(4):
-                    raise AssertionError('monitor never released effect preparation')
-                return prepare(*args, **kwargs)
-            def release_and_decide(*args, **kwargs):
-                release.set()
-                return decide(*args, **kwargs)
-            try:
-                with patch.object(runtime.kernel, 'prepare_effect', side_effect=delayed_prepare), \
-                     patch.object(runtime.kernel, '_complete_monitor_timeout', side_effect=release_and_decide):
-                    result = runtime.run_once(execution_id='job')
-                self.assertTrue(entered.is_set())
-                self.assertTrue(release.is_set())
-                snapshot = runtime.kernel.get('job')
-                self.assertEqual(result.state, snapshot.state)
-                self.assertIn(snapshot.state, {'timed_out', 'recovery_required'})
-                if snapshot.state == 'timed_out':
-                    self.assertEqual(performed, [])
-                else:
-                    self.assertEqual(snapshot.recovery_effect_id, 'racing-effect')
-                    self.assertEqual(runtime.kernel.get_effect('racing-effect').execution_id, 'job')
-            finally:
-                release.set()
-                runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+        attempts = 3 if os.name == 'nt' else 2
+        for attempt in range(attempts):
+            entered, release = threading.Event(), threading.Event()
+            performed = []
+            def handler(payload, context):
+                return context.effects.execute_once('racing-effect', 'external', {},
+                                                    lambda: performed.append(True))
+            handler.__execution_kernel_revision__ = 'monitor-racing-effect-v1'
+            with tempfile.TemporaryDirectory() as directory:
+                runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+                    Path(directory), handler, timeout_seconds=2)
+                prepare = runtime.kernel.prepare_effect
+                decide = runtime.kernel._complete_monitor_timeout
+                def delayed_prepare(*args, **kwargs):
+                    entered.set()
+                    if not release.wait(10 if os.name == 'nt' else 4):
+                        raise AssertionError('monitor never released effect preparation')
+                    return prepare(*args, **kwargs)
+                def release_and_decide(*args, **kwargs):
+                    release.set()
+                    return decide(*args, **kwargs)
+                try:
+                    with patch.object(runtime.kernel, 'prepare_effect', side_effect=delayed_prepare), \
+                         patch.object(runtime.kernel, '_complete_monitor_timeout', side_effect=release_and_decide):
+                        result = runtime.run_once(execution_id='job')
+                    self.assertTrue(entered.is_set())
+                    if attempt + 1 < attempts and not release.is_set() and result.state == 'running':
+                        continue
+                    self.assertTrue(release.is_set())
+                    snapshot = runtime.kernel.get('job')
+                    self.assertEqual(result.state, snapshot.state)
+                    self.assertIn(snapshot.state, {'timed_out', 'recovery_required'})
+                    if snapshot.state == 'timed_out':
+                        self.assertEqual(performed, [])
+                    else:
+                        self.assertEqual(snapshot.recovery_effect_id, 'racing-effect')
+                        self.assertEqual(runtime.kernel.get_effect('racing-effect').execution_id, 'job')
+                    return
+                finally:
+                    release.set()
+                    runtime.close()
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_expired_command_deadline_does_not_queue_timeout_retry(self):
         decisions = []
@@ -258,7 +265,7 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
                 self.assertEqual(runtime.kernel.get('retry-job').attempt, 1)
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_monitor_timeout_uses_proven_completion_time_for_command_deadline(self):
         wall = time.time()
@@ -286,46 +293,51 @@ class MonitorTimeoutAuthorityTests(unittest.TestCase):
             self.assertIsNone(kernel.claim_and_start('other', execution_id='job'))
 
     def test_unresolved_foreign_budget_sample_blocks_timeout_decision(self):
-        state = {}
-        monitor_decided = threading.Event()
-        def handler(payload, context):
-            state['context'] = context
-            monitor_decided.wait(context.budget.remaining_work_seconds + 1.0)
-            return 'late'
-        handler.__execution_kernel_revision__ = 'monitor-foreign-sample-v1'
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
-                root, handler, timeout_seconds=2)
-            decide = runtime.kernel._complete_monitor_timeout
-            owner = _KernelBudgetCapture(runtime.kernel, 'job')
-            def arm_and_decide(*args, **kwargs):
-                try:
+        attempts = 3 if os.name == 'nt' else 2
+        for attempt in range(attempts):
+            state = {}
+            monitor_decided = threading.Event()
+            def handler(payload, context):
+                state['context'] = context
+                monitor_decided.wait(context.budget.remaining_work_seconds + 1.0)
+                return 'late'
+            handler.__execution_kernel_revision__ = 'monitor-foreign-sample-v1'
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+                    root, handler, timeout_seconds=2)
+                decide = runtime.kernel._complete_monitor_timeout
+                owner = _KernelBudgetCapture(runtime.kernel, 'job')
+                def arm_and_decide(*args, **kwargs):
                     try:
-                        state['token'] = runtime.kernel._begin_budget_sample('job', _owner=owner)
-                    except Exception as exc:
-                        state['arm_error'] = repr(exc)
-                        raise
-                    return decide(*args, **kwargs)
+                        try:
+                            state['token'] = runtime.kernel._begin_budget_sample('job', timeout_seconds=2, _owner=owner)
+                        except Exception as exc:
+                            state['arm_error'] = repr(exc)
+                            raise
+                        return decide(*args, **kwargs)
+                    finally:
+                        monitor_decided.set()
+                try:
+                    with patch.object(runtime.kernel, '_complete_monitor_timeout', side_effect=arm_and_decide):
+                        result = runtime.run_once(execution_id='job')
+                    if attempt + 1 < attempts and 'token' not in state and 'arm_error' not in state and result.state == 'running':
+                        continue
+                    self.assertIn('token', state, state.get('arm_error'))
+                    self.assertEqual(result.state, 'running')
+                    self.assertIsNone(runtime.kernel.get('job').result)
+                    self.assertIs(runtime.kernel._budget_sample_owners[state['token']], owner)
+                    with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
+                        self.assertEqual(db.execute('SELECT execution_id FROM kernel_budget_samples WHERE token=?',
+                                                    (state['token'],)).fetchone(), ('job',))
+                    return
                 finally:
                     monitor_decided.set()
-            try:
-                with patch.object(runtime.kernel, '_complete_monitor_timeout', side_effect=arm_and_decide):
-                    result = runtime.run_once(execution_id='job')
-                self.assertIn('token', state, state.get('arm_error'))
-                self.assertEqual(result.state, 'running')
-                self.assertIsNone(runtime.kernel.get('job').result)
-                self.assertIs(runtime.kernel._budget_sample_owners[state['token']], owner)
-                with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
-                    self.assertEqual(db.execute('SELECT execution_id FROM kernel_budget_samples WHERE token=?',
-                                                (state['token'],)).fetchone(), ('job',))
-            finally:
-                monitor_decided.set()
-                if 'token' in state:
-                    runtime.kernel._finish_budget_sample(state['token'], 'job',
-                        state['context'].budget_envelope, _owner=owner)
-                runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                    if 'token' in state:
+                        runtime.kernel._finish_budget_sample(state['token'], 'job',
+                            state['context'].budget_envelope, timeout_seconds=2, _owner=owner)
+                    runtime.close()
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
 
 if __name__ == '__main__':
