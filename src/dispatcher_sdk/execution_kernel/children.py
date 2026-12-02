@@ -1854,8 +1854,15 @@ class ChildService:
             elif row["action"] == "adopt":
                 snapshot = control(lambda: self.runtime.kernel.get(row["child_execution_id"]))
                 if not submitted or snapshot.state == "queued":
-                    _retry(window, lambda: self.runtime.adopt_child(row["child_execution_id"],
-                        parent_lease=lease, budget_envelope=window.envelope, timeout_seconds=window.timeout()))
+                    try:
+                        _retry(window, lambda: self.runtime.adopt_child(row["child_execution_id"],
+                            parent_lease=lease, budget_envelope=window.envelope, timeout_seconds=window.timeout()))
+                    except CASConflictError as exc:
+                        if not submitted or str(exc) != "only a queued child may acquire inherited limits":
+                            raise
+                        current = control(lambda: self.runtime.kernel.get(row["child_execution_id"]))
+                        if current.state == "queued":
+                            raise
                 submitted = True
             def mark_running():
                 with self.store.transaction() as (connection, now):

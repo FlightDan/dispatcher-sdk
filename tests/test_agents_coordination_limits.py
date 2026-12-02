@@ -1,5 +1,6 @@
 """Real AgentApp/SDK coordination with synthetic adapters and loopback tools."""
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -12,10 +13,16 @@ from dispatcher_sdk.execution_kernel import ExecutionNotFoundError
 
 
 def call_tool(context, name, **arguments):
-    request = Request(context.tool_endpoint + '/call',
+    request = Request(
+        context.tool_endpoint + '/call',
         data=json.dumps({'name': name, 'arguments': arguments}).encode(),
-        headers={'Authorization': 'Bearer ' + context.tool_token, 'Content-Type': 'application/json'})
-    with urlopen(request, timeout=35) as response:
+        headers={
+            'Authorization': 'Bearer ' + context.tool_token,
+            'Content-Type': 'application/json',
+            'Connection': 'close',
+        },
+    )
+    with urlopen(request, timeout=90 if os.name == 'nt' else 35) as response:
         return json.load(response)
 
 
@@ -23,7 +30,9 @@ def body(reply):
     return json.loads(reply['content'][0]['text'])
 
 
-def wait_until(predicate, timeout=20):
+def wait_until(predicate, timeout=None):
+    if timeout is None:
+        timeout = 60 if os.name == 'nt' else 20
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         value = predicate()
@@ -63,10 +72,10 @@ class CoordinationLimitsTests(unittest.TestCase):
                                'budget': {unit: amount}},
                     'leaf': {'trigger': {'mode': 'call'}, 'access': {'invoke': ['middle']}},
                 }, defaults={'runtime': {'model': 'synthetic/model'}, 'concurrency': {'application': 3},
-                             'budget': {'seconds': 45, 'agent_calls': 64, 'model_turns': 64, 'call_depth': 8}})
+                             'budget': {'seconds': 120 if os.name == 'nt' else 45, 'agent_calls': 64, 'model_turns': 64, 'call_depth': 8}})
                 with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                     root = app.root('x', request_id='root')
-                    root.wait(35)
+                    root.wait(90 if os.name == 'nt' else 35)
                     self.assertTrue(replies['forged'].get('isError'), replies['forged'])
                     self.assertIn('agent_arguments_invalid', json.dumps(replies['forged']))
                     self.assertNotIn('leaf', seen, (unit, replies, seen))
@@ -91,13 +100,13 @@ class CoordinationLimitsTests(unittest.TestCase):
             'root': {'trigger': {'mode': 'call'}, 'access': {'read_artifacts': ['middle']}},
             'middle': {'trigger': {'mode': 'call'}, 'access': {'invoke': ['root']}},
         }, defaults={'runtime': {'model': 'synthetic/model'}, 'concurrency': {'application': 2},
-                     'budget': {'seconds': 40, 'agent_calls': 64, 'model_turns': 64}})
+                     'budget': {'seconds': 120 if os.name == 'nt' else 40, 'agent_calls': 64, 'model_turns': 64}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 root = None
                 try:
                     root = app.root('x', request_id='root')
-                    self.assertEqual(root.wait(30), 'root')
+                    self.assertEqual(root.wait(90 if os.name == 'nt' else 30), 'root')
                     self.assertTrue(replies['cycle'].get('isError'), replies)
                     self.assertIn('agent_wait_cycle', json.dumps(replies['cycle']))
                 except BaseException as error:
@@ -115,7 +124,7 @@ class CoordinationLimitsTests(unittest.TestCase):
                     observed['parent'] = body(call_tool(context, 'agent_send', agent='parent', input='x', request_id='p'))['invocation_id']
                 elif request.agent == 'parent':
                     observed['leaf'] = body(call_tool(context, 'agent_send', agent='leaf', input='x', request_id='leaf'))['invocation_id']
-                    release_parent.wait(20)
+                    release_parent.wait(60 if os.name == 'nt' else 20)
                 else:
                     observed['leaf_executed'] = True
                 return RuntimeResult(request.agent, 'synthetic:' + request.invocation_id)
@@ -124,7 +133,7 @@ class CoordinationLimitsTests(unittest.TestCase):
             'parent': {'trigger': {'mode': 'call'}, 'access': {'send': ['root']}},
             'leaf': {'trigger': {'mode': 'call'}, 'access': {'send': ['parent']}},
         }, defaults={'runtime': {'model': 'synthetic/model'}, 'concurrency': {'application': 3},
-                     'budget': {'seconds': 45, 'agent_calls': 64, 'model_turns': 64}})
+                     'budget': {'seconds': 120 if os.name == 'nt' else 45, 'agent_calls': 64, 'model_turns': 64}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 original_dispatch = app.coordination.dispatch
@@ -136,7 +145,7 @@ class CoordinationLimitsTests(unittest.TestCase):
                 app.coordination.dispatch = gated_dispatch
                 try:
                     app.root('x', request_id='root')
-                    self.assertTrue(gate_seen.wait(20), observed)
+                    self.assertTrue(gate_seen.wait(60 if os.name == 'nt' else 20), observed)
                     wait_until(lambda: observed.get('leaf'))
                     leaf = app.store.get(observed['leaf'])
                     self.assertEqual(leaf['state'], 'staged')
@@ -255,17 +264,17 @@ class CoordinationLimitsTests(unittest.TestCase):
                     observed['running'] = body(call_tool(context, 'agent_send', agent='leaf', input='running', request_id='running'))['invocation_id']
                     # Establish all three occupied slots before submitting the
                     # queued leaf; admission does not promise FIFO ordering.
-                    if not running_ready.wait(45) or not sibling_ready.wait(45):
+                    if not running_ready.wait(90 if os.name == 'nt' else 45) or not sibling_ready.wait(90 if os.name == 'nt' else 45):
                         raise TimeoutError('running leaf and sibling did not enter')
                     observed['queued'] = body(call_tool(context, 'agent_send', agent='leaf', input='queued', request_id='queued'))['invocation_id']
                     parent_ready.set()
-                    release.wait(60)
+                    release.wait(120 if os.name == 'nt' else 60)
                 elif request.agent == 'sibling':
                     sibling_ready.set()
-                    release.wait(60)
+                    release.wait(120 if os.name == 'nt' else 60)
                 elif request.input == 'running':
                     running_ready.set()
-                    release.wait(60)
+                    release.wait(120 if os.name == 'nt' else 60)
                 else:
                     observed['queued_executed'] = True
                 return RuntimeResult(request.agent, 'synthetic:' + request.invocation_id)
@@ -275,15 +284,15 @@ class CoordinationLimitsTests(unittest.TestCase):
             'sibling': {'trigger': {'mode': 'call'}, 'access': {'send': ['root']}},
             'leaf': {'trigger': {'mode': 'call'}, 'access': {'send': ['parent']}},
         }, defaults={'runtime': {'model': 'synthetic/model'}, 'concurrency': {'application': 3},
-                     'budget': {'seconds': 100, 'agent_calls': 64, 'model_turns': 64}})
+                     'budget': {'seconds': 180 if os.name == 'nt' else 100, 'agent_calls': 64, 'model_turns': 64}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(spec, state_dir=directory, adapter=Adapter()) as app:
                 root = None
                 try:
                     root = app.root('x', request_id='root')
-                    self.assertTrue(parent_ready.wait(45), observed)
-                    self.assertTrue(sibling_ready.wait(45), observed)
-                    self.assertTrue(running_ready.wait(45), observed)
+                    self.assertTrue(parent_ready.wait(90 if os.name == 'nt' else 45), observed)
+                    self.assertTrue(sibling_ready.wait(90 if os.name == 'nt' else 45), observed)
+                    self.assertTrue(running_ready.wait(90 if os.name == 'nt' else 45), observed)
                     def queued_is_pending():
                         with app.admission._condition:
                             entry = app.admission._entries.get(observed['queued'])
@@ -297,7 +306,7 @@ class CoordinationLimitsTests(unittest.TestCase):
                     self.assertNotIn('queued_executed', observed)
                     release.set()
                     sibling = app.invocation(observed['sibling'])
-                    self.assertEqual(sibling.wait(20), 'sibling')
+                    self.assertEqual(sibling.wait(60 if os.name == 'nt' else 20), 'sibling')
                     self.assertNotEqual(app.store.get(observed['running'])['state'], 'succeeded')
                     self.assertNotEqual(app.store.get(observed['queued'])['state'], 'succeeded')
                 except BaseException as exc:

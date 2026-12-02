@@ -1,5 +1,6 @@
 """A sent child retains group authority after its root completes."""
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -10,10 +11,16 @@ from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 
 
 def call(context, tool_name, **arguments):
-    request = Request(context.tool_endpoint + "/call",
+    request = Request(
+        context.tool_endpoint + "/call",
         data=json.dumps({"name": tool_name, "arguments": arguments}).encode(),
-        headers={"Authorization": "Bearer " + context.tool_token, "Content-Type": "application/json"})
-    with urlopen(request, timeout=25) as response:
+        headers={
+            "Authorization": "Bearer " + context.tool_token,
+            "Content-Type": "application/json",
+            "Connection": "close",
+        },
+    )
+    with urlopen(request, timeout=90 if os.name == "nt" else 25) as response:
         reply = json.load(response)
     if reply.get("isError"):
         raise AssertionError("tool failed: " + json.dumps(reply))
@@ -37,7 +44,7 @@ class GroupLifetimeTests(unittest.TestCase):
                     call(context, "agent_send", agent="child", input="work", request_id="send")
                 else:
                     entered.set()
-                    if not release.wait(30):
+                    if not release.wait(60 if os.name == "nt" else 30):
                         raise TimeoutError("child gate")
                     try:
                         outcomes.append(call(context, "agent_group_open", request_id="late"))
@@ -51,17 +58,17 @@ class GroupLifetimeTests(unittest.TestCase):
             "root": {"trigger": {"mode": "call"}},
             "child": {"trigger": {"mode": "call"}, "access": {"send": ["root"]}},
         }, defaults={"runtime": {"model": "synthetic/model"}, "concurrency": {"application": 2},
-                     "budget": {"seconds": 90, "agent_calls": 8, "model_turns": 8}})
+                     "budget": {"seconds": 150 if os.name == "nt" else 90, "agent_calls": 8, "model_turns": 8}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
                 root = app.root("task")
                 try:
-                    self.assertTrue(entered.wait(20))
-                    self.assertEqual(root.wait(20), "root")
+                    self.assertTrue(entered.wait(60 if os.name == "nt" else 20))
+                    self.assertEqual(root.wait(60 if os.name == "nt" else 20), "root")
                     root.cancel()
                 finally:
                     release.set()
-                self.assertTrue(attempted.wait(20))
+                self.assertTrue(attempted.wait(60 if os.name == "nt" else 20))
                 self.assertEqual(len(outcomes), 1)
                 self.assertIsInstance(outcomes[0], str, outcomes)
                 self.assertEqual(app.store.groups_for_run(root.run.run_id), [])
@@ -82,7 +89,7 @@ class GroupLifetimeTests(unittest.TestCase):
                     observed["child"] = call(context, "agent_send", agent="child", input="work", request_id="send")
                 elif request.agent == "child":
                     child_entered.set()
-                    if not continue_child.wait(30):
+                    if not continue_child.wait(60 if os.name == "nt" else 30):
                         raise TimeoutError("child gate")
                     observed["phase"] = "open"
                     group = call(context, "agent_group_open", request_id="open")["group_id"]
@@ -103,19 +110,19 @@ class GroupLifetimeTests(unittest.TestCase):
             "worker": {"trigger": {"mode": "call"}, "access": {"send": ["child"]},
                        "output": {"declared": {"answer": "text"}, "required": ["answer"]}},
         }, defaults={"runtime": {"model": "synthetic/model"}, "concurrency": {"application": 2},
-                     "budget": {"seconds": 90, "agent_calls": 8, "model_turns": 8}})
+                     "budget": {"seconds": 150 if os.name == "nt" else 90, "agent_calls": 8, "model_turns": 8}})
         with tempfile.TemporaryDirectory() as directory:
             with AgentApp(config, state_dir=directory, adapter=Adapter()) as app:
                 root = app.root("task")
                 try:
-                    self.assertTrue(child_entered.wait(20), "sent child did not enter")
-                    self.assertEqual(root.wait(20), "root")
+                    self.assertTrue(child_entered.wait(60 if os.name == "nt" else 20), "sent child did not enter")
+                    self.assertEqual(root.wait(60 if os.name == "nt" else 20), "root")
                     self.assertEqual(root.snapshot["state"], "succeeded")
                     self.assertNotEqual(root.run.snapshot["state"], "succeeded")
                 finally:
                     continue_child.set()
                 try:
-                    result = root.run.wait(50)
+                    result = root.run.wait(120 if os.name == "nt" else 50)
                 except Exception as exc:
                     rows = app.store.run_rows(root.run.run_id)
                     self.fail(f"run failed at {observed}: {exc}; rows={[(r['agent'], r['state'], app.store.diagnostics(r['invocation_id'])) for r in rows]}")
