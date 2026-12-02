@@ -5742,7 +5742,11 @@ class InProcessRuntime:
                     result.update(started_at=entered["started_at"], budget_envelope=context.budget_envelope.to_dict())
                 result.update(completion_time)
                 with (nullcontext() if gate_held else completion_gate):
-                    if (self._delivery_activation is not None and result.get('kind') == 'ok'
+                    if (self._delivery_activation is not None
+                            and (result.get('kind') == 'ok'
+                                 or (failure_observed and captured_return is not None
+                                     and result.get('kind') == 'error'
+                                     and not result.get('control_error')))
                             and active.is_set() and not self._stop_requested.is_set()):
                         # A handler may catch a tool failure and still return.
                         # Its return cannot authorize success for an unresolved

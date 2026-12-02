@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sqlite3
 import threading
 import time
 
@@ -27,6 +28,8 @@ from .sqlite import SQLiteKernel
 
 _BASE_SQLITE_VERIFY = SQLiteKernel.verify
 _BASE_SQLITE_VERIFY_READONLY = getattr(SQLiteKernel, "_verify_active_lease_readonly", None)
+_BASE_SQLITE_COMMIT_EFFECT = SQLiteKernel.commit_effect
+_BASE_SQLITE_MARK_INDETERMINATE = SQLiteKernel.mark_effect_indeterminate
 
 if TYPE_CHECKING:
     from ..observability import ExecutionActivity
@@ -109,9 +112,68 @@ class HandlerEffects:
             and kernel.db_path != ":memory:"
             and not self._lease.execution_id.startswith("managed:")
         ):
-            kernel._verify_active_lease_readonly(self._lease)
-            return
+            try:
+                kernel._verify_active_lease_readonly(self._lease)
+                return
+            except (sqlite3.OperationalError, _ControlAdmissionTimeout) as exc:
+                if not (
+                    (isinstance(exc, _ControlAdmissionTimeout) or is_sqlite_contention(exc))
+                    and self._is_active()
+                ):
+                    raise
         kernel.verify(self._lease)
+
+    def _commit_claimed_effect(
+        self, effect_id: str, response: Any, claim_id: str
+    ) -> Any:
+        kernel = self._kernel
+        unpatched = (
+            type(kernel) is SQLiteKernel
+            and SQLiteKernel.commit_effect is _BASE_SQLITE_COMMIT_EFFECT
+            and "commit_effect" not in vars(kernel)
+        )
+        if not unpatched:
+            return kernel.commit_effect(effect_id, response, self._lease, claim_id)
+        deadline = time.monotonic() + (2.0 if os.name == "nt" else 0.5)
+        while True:
+            try:
+                return kernel.commit_effect(effect_id, response, self._lease, claim_id)
+            except (sqlite3.OperationalError, _ControlAdmissionTimeout) as exc:
+                if (
+                    not (isinstance(exc, _ControlAdmissionTimeout) or is_sqlite_contention(exc))
+                    or not self._is_active()
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+
+    def _mark_claimed_effect_indeterminate(
+        self, effect_id: str, details: Any, claim_id: str
+    ) -> Any:
+        kernel = self._kernel
+        unpatched = (
+            type(kernel) is SQLiteKernel
+            and SQLiteKernel.mark_effect_indeterminate is _BASE_SQLITE_MARK_INDETERMINATE
+            and "mark_effect_indeterminate" not in vars(kernel)
+        )
+        if not unpatched:
+            return kernel.mark_effect_indeterminate(
+                effect_id, details, self._lease, claim_id
+            )
+        deadline = time.monotonic() + (2.0 if os.name == "nt" else 0.5)
+        while True:
+            try:
+                return kernel.mark_effect_indeterminate(
+                    effect_id, details, self._lease, claim_id
+                )
+            except (sqlite3.OperationalError, _ControlAdmissionTimeout) as exc:
+                if (
+                    not (isinstance(exc, _ControlAdmissionTimeout) or is_sqlite_contention(exc))
+                    or not self._is_active()
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
 
     def is_active(self) -> bool:
         """Return whether this handler still owns the live execution fence."""
@@ -150,16 +212,15 @@ class HandlerEffects:
             return record.response
         claim = self._kernel.claim_effect(self._lease, effect_id)
         assert claim.claim_id is not None
-        self._verify_active_between_steps()
         try:
+            self._verify_active_between_steps()
             response = perform()
         except BaseException as exc:
             try:
                 self._verify_active()
-                self._kernel.mark_effect_indeterminate(
+                self._mark_claimed_effect_indeterminate(
                     effect_id,
                     _effect_failure_details(exc),
-                    self._lease,
                     claim.claim_id,
                 )
             except StaleFenceError:
@@ -167,21 +228,20 @@ class HandlerEffects:
             raise EffectRecoveryRequiredError(
                 effect_id, "effect call raised with an uncertain external outcome"
             ) from exc
-        self._verify_active_between_steps()
         try:
-            committed = self._kernel.commit_effect(
-                effect_id, response, self._lease, claim.claim_id
+            self._verify_active_between_steps()
+            committed = self._commit_claimed_effect(
+                effect_id, response, claim.claim_id
             )
         except BaseException as exc:
             try:
                 self._verify_active()
-                self._kernel.mark_effect_indeterminate(
+                self._mark_claimed_effect_indeterminate(
                     effect_id,
                     {
                         "code": "effect_commit_failed",
                         "message": "effect returned but its durable commit failed",
                     },
-                    self._lease,
                     claim.claim_id,
                 )
             except BaseException:

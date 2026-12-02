@@ -2280,14 +2280,25 @@ def _supervisor_entry(
                 parent_sender.close()
 
 
-def _kill_supervisor(process: multiprocessing.Process, *, wait_for_receipt: bool = False) -> bool:
+def _kill_supervisor(
+    process: multiprocessing.Process,
+    *,
+    wait_for_receipt: bool = False,
+    receipt_grace_seconds: float = _CLEANUP_GRACE_SECONDS,
+) -> bool:
     # Keep the Linux subreaper alive while its worker is being killed.  A
     # worker can be inside clone/exec when cancellation arrives; killing the
     # supervisor immediately would let a just-created, detached descendant be
     # reparented outside the containment tree.
-    until = time.monotonic() + _CLEANUP_GRACE_SECONDS
+    began = time.monotonic()
+    descendant_until = began + _CLEANUP_GRACE_SECONDS
+    receipt_until = began + (
+        max(_CLEANUP_GRACE_SECONDS, receipt_grace_seconds)
+        if wait_for_receipt
+        else _CLEANUP_GRACE_SECONDS
+    )
     quiet_since: Optional[float] = None
-    while process.is_alive() and time.monotonic() < until:
+    while process.is_alive():
         _kill_descendants(process.pid)
         descendants = _descendant_process_ids(process.pid)
         now = time.monotonic()
@@ -2296,8 +2307,12 @@ def _kill_supervisor(process: multiprocessing.Process, *, wait_for_receipt: bool
                 quiet_since = now
             elif not wait_for_receipt and now - quiet_since >= _TREE_QUIET_SECONDS:
                 break
+            if now >= receipt_until:
+                break
         else:
             quiet_since = None
+            if now >= descendant_until:
+                break
         process.join(0.002)
     # is_alive() can reap the supervisor. Its numeric PID is no longer an
     # identity after that point and must not be used to look up or kill a group.
@@ -2340,9 +2355,18 @@ class ProcessSupervisorHandle:
             # explicit containment packet and bounded finish-only ACK.
             return _kill_supervisor(self._process, wait_for_receipt=True)
 
-    def terminate(self, *, wait_for_receipt: bool = False) -> bool:
+    def terminate(
+        self,
+        *,
+        wait_for_receipt: bool = False,
+        receipt_grace_seconds: float = _CLEANUP_GRACE_SECONDS,
+    ) -> bool:
         with self._lock:
-            return _kill_supervisor(self._process, wait_for_receipt=wait_for_receipt)
+            return _kill_supervisor(
+                self._process,
+                wait_for_receipt=wait_for_receipt,
+                receipt_grace_seconds=receipt_grace_seconds,
+            )
 
 
 def invoke_process_handler(
@@ -2573,8 +2597,15 @@ def invoke_process_handler(
         # A clock publication failure can bypass the normal deadline packet
         # wait. Revoke descendants immediately, but leave the subreaper its
         # bounded opportunity to report actual containment before killing it.
-        reaped = handle.terminate(wait_for_receipt=(tracker.capture_error is not None
-            or type(terminal) is dict and terminal.get('cleanup_confirmed') is True))
+        need_timeout_receipt = (work_wait_expired or startup_wait_expired) and terminal is None
+        reaped = handle.terminate(
+            wait_for_receipt=(
+                need_timeout_receipt
+                or tracker.capture_error is not None
+                or type(terminal) is dict and terminal.get('cleanup_confirmed') is True
+            ),
+            receipt_grace_seconds=(2.5 if need_timeout_receipt else _CLEANUP_GRACE_SECONDS),
+        )
         # Containment may have produced the original packet while the
         # guarded clock write failed. Preserve ready terminal facts once.
         recover_acceptance = (tracker.capture_error is not None and
@@ -2600,6 +2631,10 @@ def invoke_process_handler(
                     and available.get("kind") in (
                     "handler_completed", "handler_entry_failed", "handler_timed_out",
                     "handler_failed", "handler_start_failed")):
+                terminal = available
+            elif (need_timeout_receipt and terminal is None
+                    and type(available) is dict
+                    and available.get("kind") == "handler_timed_out"):
                 terminal = available
         receiver.close()
         if reaped and on_finished is not None:

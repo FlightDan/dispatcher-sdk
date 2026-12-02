@@ -3368,7 +3368,7 @@ class AgentApp:
             effect = self.runtime.kernel.get_effect(identity['effect_id'])
         except KeyError:
             return False
-        return (effect.state == 'indeterminate'
+        return (effect.state in {'indeterminate', 'prepared', 'performing'}
                 and effect.effect_id == identity['effect_id']
                 and effect.execution_id == identity['execution_id']
                 and effect.lease_id == identity['lease_id']

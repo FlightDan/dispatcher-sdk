@@ -429,18 +429,39 @@ class SQLiteBase:
                                         break
                                 finally:
                                     old_lock.release()
-                conn = _connect_readonly(path, timeout=0, check_same_thread=False)
+        if entry is None:
+            open_expired = _ControlAdmissionTimeout("Kernel control admission budget elapsed")
+            open_deadline = time.monotonic() + 30.0 if deadline is None else deadline
+
+            def _open_configured_reader() -> sqlite3.Connection:
+                candidate = _connect_readonly(path, timeout=0, check_same_thread=False)
                 try:
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA query_only=ON")
-                    conn.execute("PRAGMA trusted_schema=OFF")
+                    candidate.row_factory = sqlite3.Row
+                    candidate.execute("PRAGMA query_only=ON")
+                    candidate.execute("PRAGMA trusted_schema=OFF")
+                    return candidate
                 except BaseException:
-                    conn.close()
+                    candidate.close()
                     raise
-                entry = (conn, threading.RLock())
-                self._readonly_connections[ident] = entry
-                self._readonly_depths[ident] = 0
-                self._readonly_threads[ident] = weakref.ref(threading.current_thread())
+
+            new_conn = retry_sqlite_admission(
+                _open_configured_reader,
+                deadline=open_deadline,
+                expired=open_expired,
+            )
+            with self._readonly_pool_lock:
+                if self._connection_closed:
+                    new_conn.close()
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                existing = self._readonly_connections.get(ident)
+                if existing is None:
+                    entry = (new_conn, threading.RLock())
+                    self._readonly_connections[ident] = entry
+                    self._readonly_depths[ident] = 0
+                    self._readonly_threads[ident] = weakref.ref(threading.current_thread())
+                else:
+                    new_conn.close()
+                    entry = existing
         conn, reader_lock = entry
         wait_timeout = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
         acquired = reader_lock.acquire() if wait_timeout < 0 else reader_lock.acquire(timeout=wait_timeout)

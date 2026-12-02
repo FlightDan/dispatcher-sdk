@@ -909,6 +909,145 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                 diags = app.store.diagnostics(row["invocation_id"])
                 self.assertTrue(any(d.get("marker") == "keep" for d in diags))
 
+    def test_execute_once_between_steps_contention_never_strands_performing_effect(self):
+        import types
+        from dispatcher_sdk.execution_kernel import (
+            EffectRecoveryRequiredError,
+            ExecutionCommandV2,
+            RetryPolicy,
+        )
+        from dispatcher_sdk.execution_kernel import _sqlite_base as sqlite_base_mod
+        from dispatcher_sdk.execution_kernel.context import HandlerEffects
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "effect_contention.db"
+
+            # 1) _readonly_connection retries transient PRAGMA contention even under
+            #    Windows close_on_exit semantics (simulated via module-level os proxy).
+            kernel = SQLiteKernel(db_path)
+            try:
+                orig_connect = sqlite_base_mod._connect_readonly
+                failed_once = [False]
+
+                class _FlakyPragmaConn:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                    def __setattr__(self, name, value):
+                        if name == "_inner":
+                            object.__setattr__(self, name, value)
+                        else:
+                            setattr(self._inner, name, value)
+
+                    def execute(self, sql, *args, **kwargs):
+                        if sql == "PRAGMA query_only=ON" and not failed_once[0]:
+                            failed_once[0] = True
+                            raise sqlite3.OperationalError("database is locked")
+                        return self._inner.execute(sql, *args, **kwargs)
+
+                def flaky_connect(*args, **kwargs):
+                    return _FlakyPragmaConn(orig_connect(*args, **kwargs))
+
+                nt_os_proxy = types.SimpleNamespace(**vars(os))
+                nt_os_proxy.name = "nt"
+                with patch.object(sqlite_base_mod, "os", nt_os_proxy), \
+                        patch.object(sqlite_base_mod, "_connect_readonly", side_effect=flaky_connect):
+                    now = kernel.current_time()
+                    self.assertIsInstance(now, float)
+                self.assertTrue(failed_once[0])
+                self.assertEqual(len(kernel._readonly_connections), 0)
+
+                # 2) Non-fence error in _verify_active_between_steps after claim_effect
+                #    or after perform() must mark the effect indeterminate and raise
+                #    EffectRecoveryRequiredError rather than stranding 'performing'.
+                cmd = ExecutionCommandV2(
+                    execution_id="exec-step-err",
+                    idempotency_key="idem-step-err",
+                    handler_id="h",
+                    handler_contract_version=1,
+                    registry_revision="rev-1",
+                    payload={},
+                    timeout_seconds=10.0,
+                    retry_policy=RetryPolicy(max_attempts=1),
+                    correlation_id="corr-step-err",
+                    causation_id=None,
+                )
+                kernel.submit(cmd)
+                lease = kernel.claim_and_start("w1", execution_id="exec-step-err")
+                assert lease is not None
+
+                effects_pre = HandlerEffects(kernel, lease, lambda: True)
+                with patch.object(
+                    effects_pre,
+                    "_verify_active_between_steps",
+                    side_effect=RuntimeError("transient pre-perform failure"),
+                ):
+                    with self.assertRaises(EffectRecoveryRequiredError):
+                        effects_pre.execute_once("eff-pre", "tool.a", {"x": 1}, lambda: {"ok": True})
+                self.assertEqual(kernel.get_effect("eff-pre").state, "indeterminate")
+
+                effects_post = HandlerEffects(kernel, lease, lambda: True)
+                step_calls = [0]
+
+                def fail_after_perform():
+                    step_calls[0] += 1
+                    if step_calls[0] == 2:
+                        raise RuntimeError("transient post-perform failure")
+
+                with patch.object(
+                    effects_post,
+                    "_verify_active_between_steps",
+                    side_effect=fail_after_perform,
+                ):
+                    with self.assertRaises(EffectRecoveryRequiredError):
+                        effects_post.execute_once("eff-post", "tool.b", {"x": 2}, lambda: {"ok": True})
+                self.assertEqual(step_calls[0], 2)
+                self.assertEqual(kernel.get_effect("eff-post").state, "indeterminate")
+            finally:
+                kernel.close()
+
+            # 3) Under managed_delivery=True, an ordinary handler error with an
+            #    unfinished 'performing' effect must park in 'recovery_required'
+            #    instead of stranding in 'running'.
+            def handler_with_performing_effect(payload, context):
+                context._kernel.prepare_effect(
+                    context.lease,
+                    effect_id="eff-stranded",
+                    name="tool.raw",
+                    request={"k": 1},
+                )
+                context._kernel.claim_effect(context.lease, "eff-stranded")
+                raise RuntimeError("handler boom with performing effect")
+
+            handler_with_performing_effect.__execution_kernel_revision__ = "rev-performing-v1"
+            runtime_db = Path(tmp) / "managed_performing.db"
+            runtime = InProcessRuntime(
+                str(runtime_db),
+                {"work": handler_with_performing_effect},
+                isolation_mode="thread",
+                managed_delivery=True,
+            )
+            try:
+                runtime.submit(
+                    runtime.command(
+                        "work",
+                        execution_id="exec-performing-err",
+                        idempotency_key="idem-performing-err",
+                        correlation_id="corr-performing-err",
+                        timeout_seconds=10.0,
+                        payload={},
+                    )
+                )
+                snap = runtime.run_once(execution_id="exec-performing-err")
+                self.assertIsNotNone(snap)
+                self.assertEqual(snap.state, "recovery_required")
+                self.assertEqual(runtime.kernel.get_effect("eff-stranded").state, "indeterminate")
+            finally:
+                runtime.close()
+
 
 if __name__ == "__main__":
     unittest.main()

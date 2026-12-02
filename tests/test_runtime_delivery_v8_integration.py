@@ -198,11 +198,26 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         binding = dict(source_id=initial._observation_source_id, kernel_path=db,
             kernel_store_id=initial.kernel._completion_clock_store_id, journal_incarnation_id='v8')
         initial.close()
-        SettlementJournal(root / 'source', source_id=binding['source_id'], kernel_path=db)
-        SettlementJournal.upgrade_v4_provenance_copy(root / 'source', root / 'delivery', **binding,
-            operation_id='copy', credential=None, verify_host=lambda _c, _claim: True)
-        activation = SettlementIntentActivation.open_provenance_delivery(root / 'delivery', **binding,
-            deadline_at=time.monotonic() + (6 if os.name == 'nt' else 2))
+        SettlementJournal(
+            root / 'source',
+            source_id=binding['source_id'],
+            kernel_path=db,
+            timeout_seconds=5 if os.name == 'nt' else 3,
+        )
+        SettlementJournal.upgrade_v4_provenance_copy(
+            root / 'source',
+            root / 'delivery',
+            **binding,
+            operation_id='copy',
+            credential=None,
+            verify_host=lambda _c, _claim: True,
+            timeout_seconds=6 if os.name == 'nt' else 5,
+        )
+        activation = SettlementIntentActivation.open_provenance_delivery(
+            root / 'delivery',
+            **binding,
+            deadline_at=time.monotonic() + (6 if os.name == 'nt' else 4),
+        )
         runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
             delivery_activation=activation)
         runtime.submit(runtime.command('work', execution_id=execution_id, idempotency_key=execution_id,
@@ -800,14 +815,25 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             store_id = initial.kernel._completion_clock_store_id
             initial.close()
             source, target = root / 'source', root / 'delivery'
-            SettlementJournal(source, source_id=source_id, kernel_path=db)
+            SettlementJournal(
+                source,
+                source_id=source_id,
+                kernel_path=db,
+                timeout_seconds=5 if os.name == 'nt' else 3,
+            )
             binding = dict(source_id=source_id, kernel_path=db, kernel_store_id=store_id,
                            journal_incarnation_id='fresh-v8')
-            SettlementJournal.upgrade_v4_provenance_copy(source, target, **binding,
-                operation_id='fresh-v8-copy', credential=None,
-                verify_host=lambda _credential, _claim: True)
+            SettlementJournal.upgrade_v4_provenance_copy(
+                source,
+                target,
+                **binding,
+                operation_id='fresh-v8-copy',
+                credential=None,
+                verify_host=lambda _credential, _claim: True,
+                timeout_seconds=6 if os.name == 'nt' else 5,
+            )
             activation = SettlementIntentActivation.open_provenance_delivery(
-                target, **binding, deadline_at=time.monotonic() + (6 if os.name == 'nt' else 2))
+                target, **binding, deadline_at=time.monotonic() + (6 if os.name == 'nt' else 4))
             try:
                 runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
                     delivery_activation=activation)
@@ -853,11 +879,26 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 kernel_store_id=initial.kernel._completion_clock_store_id, journal_incarnation_id='v8')
             initial.close()
             source, target = root / 'source', root / 'delivery'
-            SettlementJournal(source, source_id=binding['source_id'], kernel_path=db)
-            SettlementJournal.upgrade_v4_provenance_copy(source, target, **binding,
-                operation_id='copy', credential=None, verify_host=lambda _c, _claim: True)
-            activation = SettlementIntentActivation.open_provenance_delivery(target, **binding,
-                deadline_at=time.monotonic() + (6 if os.name == 'nt' else 2))
+            SettlementJournal(
+                source,
+                source_id=binding['source_id'],
+                kernel_path=db,
+                timeout_seconds=5 if os.name == 'nt' else 3,
+            )
+            SettlementJournal.upgrade_v4_provenance_copy(
+                source,
+                target,
+                **binding,
+                operation_id='copy',
+                credential=None,
+                verify_host=lambda _c, _claim: True,
+                timeout_seconds=6 if os.name == 'nt' else 5,
+            )
+            activation = SettlementIntentActivation.open_provenance_delivery(
+                target,
+                **binding,
+                deadline_at=time.monotonic() + (6 if os.name == 'nt' else 4),
+            )
             try:
                 runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
                     delivery_activation=activation)

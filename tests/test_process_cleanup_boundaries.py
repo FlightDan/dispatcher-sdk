@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from dispatcher_sdk.execution_kernel import ExecutionCommandV2, Kernel, RetryPolicy
+from dispatcher_sdk.execution_kernel import ExecutionCommandV2, Kernel, RetryPolicy, SQLiteKernel
 from dispatcher_sdk.execution_kernel import _process_runtime as process_runtime
 
 
@@ -167,6 +167,38 @@ def cleanup_boundary_handler(payload, context):
 cleanup_boundary_handler.__execution_kernel_revision__ = "process-cleanup-boundaries-v1"
 
 
+def _delayed_timeout_receipt_supervisor(
+    db_path, handler, command, lease, now, sender, durability, budget_envelope, *rest
+):
+    try:
+        deadline = time.monotonic() + 0.05
+        process_runtime._send_packet(
+            sender,
+            {
+                "kind": "handler_started",
+                "started_at": time.time(),
+                "deadline_monotonic": deadline,
+                "hard_deadline_monotonic": deadline,
+                "budget_envelope": budget_envelope.to_dict(),
+            },
+        )
+        # Exceed the 0.05s work deadline plus _CLEANUP_GRACE_SECONDS (1.0s)
+        # with zero descendants, simulating a reaped supervisor stalled in
+        # post-containment fsync before sending its timeout receipt.
+        time.sleep(1.30)
+        process_runtime._send_packet(
+            sender,
+            {
+                "kind": "handler_timed_out",
+                "effect_ids": [],
+                "cleanup_confirmed": True,
+                "timeout_phase": "work",
+            },
+        )
+    finally:
+        sender.close()
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and Path("/proc/self/task").is_dir(),
                      "requires Linux subreaper process containment")
 class ProcessCleanupBoundaryTests(unittest.TestCase):
@@ -293,6 +325,48 @@ class ProcessCleanupBoundaryTests(unittest.TestCase):
                     runtime.close()
                     if driver.is_alive():
                         driver.join(5)
+
+    def test_timeout_receipt_preserved_when_reaped_supervisor_stalls_above_cleanup_grace(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = str(Path(root, "kernel.sqlite3"))
+            kernel = SQLiteKernel(path)
+            command = ExecutionCommandV2(
+                execution_id="delayed-timeout-receipt",
+                idempotency_key="delayed-timeout-receipt",
+                registry_revision="process-cleanup-boundaries-v1",
+                correlation_id="delayed-timeout-receipt",
+                causation_id=None,
+                handler_id="tree",
+                handler_contract_version=1,
+                retry_policy=RetryPolicy(),
+                timeout_seconds=0.5,
+                payload={},
+            )
+            kernel.submit(command)
+            lease = kernel.claim_and_start("owner", execution_id="delayed-timeout-receipt", lease_seconds=30)
+            assert lease is not None
+            envelope = kernel.prepare_execution_budget(lease)
+            kernel.close()
+
+            handles = []
+            cleanup_confirmed = []
+            with patch.object(process_runtime, "_supervisor_entry", _delayed_timeout_receipt_supervisor):
+                outcome = process_runtime.invoke_process_handler(
+                    db_path=path,
+                    handler=None,
+                    command=command,
+                    lease=lease,
+                    now=None,
+                    start_timeout=5.0,
+                    budget_envelope=envelope,
+                    on_started=lambda handle: handles.append(handle) or True,
+                    on_cleanup_confirmed=lambda: cleanup_confirmed.append(True),
+                )
+
+            self.assertEqual(outcome["kind"], "timeout")
+            self.assertEqual(cleanup_confirmed, [True])
+            self.assertEqual(len(handles), 1)
+            self.assertEqual(handles[0]._process.exitcode, 0)
 
 
 if __name__ == "__main__":
