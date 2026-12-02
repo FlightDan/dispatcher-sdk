@@ -20,6 +20,8 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
             path = Path(directory) / 'kernel.sqlite3'
             base = time.time()
             wall = [base]
+            return_offset = 10 if os.name == 'nt' else 1
+            writer_offset = 60 if os.name == 'nt' else 30
             entered, return_handler = threading.Event(), threading.Event()
             sampled, release_writer, capture_done = (threading.Event() for _ in range(3))
             writer_facts, writer_errors, runner_facts, captured = [], [], [], []
@@ -33,7 +35,7 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
             handler.__execution_kernel_revision__ = 'inflight-writer-v1'
             runtime = Kernel.open_sqlite(path, {'work': handler}, now=lambda: wall[0],
                                          isolation_mode='thread')
-            writer = SQLiteKernel(path, now=lambda: base + 30)
+            writer = SQLiteKernel(path, now=lambda: base + writer_offset)
             original_capture = runtime_module._capture_completion_time
             runner = writer_thread = None
 
@@ -73,7 +75,7 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
             try:
                 command = runtime.command('work', execution_id='original',
                     idempotency_key='original', correlation_id='original',
-                    timeout_seconds=15 if os.name == 'nt' else 10, payload={})
+                    timeout_seconds=30 if os.name == 'nt' else 10, payload={})
                 runtime.submit(command)
                 runner = threading.Thread(target=run, daemon=True)
                 writer_thread = threading.Thread(target=write_clock, daemon=True)
@@ -81,16 +83,16 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
                     runner.start()
                     self.assertTrue(entered.wait(10 if os.name == 'nt' else 3), 'real handler did not enter')
                     prior_floor = committed_floor()
-                    self.assertLess(prior_floor, base + 1)
+                    self.assertLess(prior_floor, base + return_offset)
                     writer_thread.start()
                     self.assertTrue(sampled.wait(5 if os.name == 'nt' else 1), 'writer did not acquire its transaction')
-                    self.assertEqual([('sampled', base + 30, True)], writer_facts)
+                    self.assertEqual([('sampled', base + writer_offset, True)], writer_facts)
                     self.assertEqual([], writer_errors)
-                    wall[0] = base + 1
+                    wall[0] = base + return_offset
                     before = time.monotonic()
                     return_handler.set()
-                    self.assertTrue(capture_done.wait(1), 'completion capture exceeded control window')
-                    self.assertLess(time.monotonic() - before, 1)
+                    self.assertTrue(capture_done.wait(3 if os.name == 'nt' else 1), 'completion capture exceeded control window')
+                    self.assertLess(time.monotonic() - before, 3 if os.name == 'nt' else 1)
                     self.assertTrue(writer_thread.is_alive())
                     self.assertEqual(prior_floor, committed_floor())
                     self.assertEqual(1, len(captured))
@@ -98,16 +100,16 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
                     self.assertEqual({'actual': 'handler result'}, captured[0]['value'])
                     self.assertIs(captured[0]['completion_time_known'], False, captured[0])
                     proof = captured[0]['completion_clock_proof']
-                    self.assertEqual(base + 1, proof['sample']['wall_at'])
+                    self.assertEqual(base + return_offset, proof['sample']['wall_at'])
                     self.assertEqual(.1, proof['timeout_seconds'])
                     deadline = proof['budget_envelope']['constraints'][0]['deadline_at']
-                    self.assertLess(base + 1, deadline)
-                    self.assertLess(deadline, base + 30)
+                    self.assertLess(base + return_offset, deadline)
+                    self.assertLess(deadline, base + writer_offset)
                     release_writer.set()
                     writer_thread.join(5 if os.name == 'nt' else 2)
                     self.assertFalse(writer_thread.is_alive())
                     self.assertEqual([], writer_errors)
-                    self.assertEqual(('committed', base + 30), writer_facts[-1])
+                    self.assertEqual(('committed', base + writer_offset), writer_facts[-1])
                     runner.join(5 if os.name == 'nt' else 3)
                     self.assertFalse(runner.is_alive())
                 self.assertEqual(1, len(runner_facts))

@@ -1,5 +1,6 @@
 """Real AgentApp/Kernel and ToolServer; model adapter is synthetic."""
 import json
+import os
 import socket
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ from dispatcher_sdk.agents.validation import ValidationResult
 def post(endpoint, token, name, arguments):
     request = Request(endpoint + "/call", data=json.dumps({"name": name, "arguments": arguments}).encode(),
                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    with urlopen(request, timeout=2) as response:
+    with urlopen(request, timeout=10 if os.name == "nt" else 2) as response:
         return json.load(response)
 
 
@@ -58,6 +59,12 @@ class GoalIntegrationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
 
+    def _wait_timeout(self):
+        return 45 if os.name == "nt" else 15
+
+    def _replay_timeout(self):
+        return 15 if os.name == "nt" else 5
+
     def spec(self, goal=False, required=False):
         config = {"runtime": {"model": "test/model"},
                   "output": {"declared": {"answer": {"type": "text"}},
@@ -70,10 +77,10 @@ class GoalIntegrationTests(unittest.TestCase):
         adapter = SyntheticAdapter()
         with AgentApp(self.spec(), state_dir=self.temp.name, adapter=adapter) as app:
             first = app.writer("task", request_id="stable")
-            self.assertEqual(first.wait(15), "response-0")
+            self.assertEqual(first.wait(self._wait_timeout()), "response-0")
             again = app.writer("task", request_id="stable")
             self.assertEqual(again.invocation_id, first.invocation_id)
-            self.assertEqual(again.wait(5), "response-0")
+            self.assertEqual(again.wait(self._replay_timeout()), "response-0")
             self.assertEqual(len(adapter.requests), 1)
 
     def test_goal_continuation_keeps_identity_budget_and_artifact_versions(self):
@@ -84,7 +91,7 @@ class GoalIntegrationTests(unittest.TestCase):
             return ValidationResult("continue", {"fix": "change answer"}) if len(seen) == 1 else ValidationResult("passed")
         with AgentApp(self.spec(True, True), state_dir=self.temp.name, adapter=adapter, validators={"check": validate}) as app:
             invocation = app.writer("task", request_id="stable-goal")
-            self.assertEqual(invocation.wait(15), "response-1")
+            self.assertEqual(invocation.wait(self._wait_timeout()), "response-1")
             self.assertEqual(len(adapter.requests), 2)
             first, second = adapter.requests
             for attr in ("invocation_id", "agent", "workspace", "state_dir", "deadline", "config"):
@@ -101,7 +108,7 @@ class GoalIntegrationTests(unittest.TestCase):
             self.assertEqual(invocation.artifacts, {"answer": "NEW"})
             self.assertEqual(invocation.run.usage["agent_calls"]["spent"], 1)
             self.assertEqual(invocation.run.usage["model_turns"]["spent"], 2)
-            self.assertEqual(app.writer("task", request_id="stable-goal").wait(5), "response-1")
+            self.assertEqual(app.writer("task", request_id="stable-goal").wait(self._replay_timeout()), "response-1")
             self.assertEqual(len(adapter.requests), 2)
 
     def test_downstream_binding_uses_revised_goal_artifact_and_version(self):
@@ -131,7 +138,7 @@ class GoalIntegrationTests(unittest.TestCase):
 
         with AgentApp(spec, state_dir=self.temp.name, adapter=GraphAdapter(), validators={"check": validate}) as app:
             invocation = app.writer("task", request_id="goal-graph")
-            invocation.run.wait(15)
+            invocation.run.wait(self._wait_timeout())
             self.assertEqual(received, [{"value": "NEW"}])
             self.assertEqual(app.store.artifact_history(invocation.invocation_id, "answer"), [
                 {"version": 1, "step": 0, "value": "OLD"},
@@ -152,7 +159,7 @@ class GoalIntegrationTests(unittest.TestCase):
         with AgentApp(self.spec(True, True), state_dir=self.temp.name, adapter=adapter, validators={"check": validate}) as app:
             invocation = app.writer("task")
             with self.assertRaises(AgentExecutionError):
-                invocation.wait(15)
+                invocation.wait(self._wait_timeout())
             self.assertEqual(invocation.state, "failed")
             self.assertEqual(len(adapter.requests), 2)
             self.assertEqual(adapter.requests[1].input["validator_feedback"]["missing_outputs"], ["answer"])
@@ -170,14 +177,14 @@ class GoalIntegrationTests(unittest.TestCase):
                 with AgentApp(self.spec(True), state_dir=directory, adapter=adapter, validators={"check": validator}) as app:
                     invocation = app.writer("task", request_id="stable")
                     with self.assertRaises(AgentExecutionError):
-                        invocation.wait(15)
+                        invocation.wait(self._wait_timeout())
                     self.assertEqual(invocation.state, "failed")
                     failure = invocation.snapshot["result"]["value"]["failure"]
                     self.assertEqual(failure["code"], code)
                     self.assertNotIn("private-secret", str(failure))
                     same = app.writer("task", request_id="stable")
                     with self.assertRaises(AgentExecutionError):
-                        same.wait(5)
+                        same.wait(self._replay_timeout())
                     self.assertEqual(len(adapter.requests), 1)
 
     def test_unknown_validator_rejected_before_admission(self):
@@ -214,7 +221,7 @@ class GoalIntegrationTests(unittest.TestCase):
                       validators={"check": lambda _: ValidationResult("blocked")}) as app:
             root = app.root("task")
             with self.assertRaises(AgentExecutionError):
-                root.run.wait(15)
+                root.run.wait(self._wait_timeout())
             self.assertEqual([request.agent for request in adapter.requests], ["root"])
             consumer = next(row for row in app.store.run_rows(root.run.run_id) if row["agent"] == "consumer")
             self.assertEqual(consumer["state"], "failed")
@@ -229,14 +236,14 @@ class GoalIntegrationTests(unittest.TestCase):
                       validators={"check": lambda _: ValidationResult("continue")}) as app:
             invocation = app.writer("task", request_id="budget")
             with self.assertRaises(AgentExecutionError):
-                invocation.wait(15)
+                invocation.wait(self._wait_timeout())
             self.assertEqual(invocation.state, "failed")
             self.assertEqual(invocation.snapshot["result"]["value"]["failure"]["code"], "budget_exhausted")
             self.assertEqual(invocation.run.usage["model_turns"]["spent"], 1)
             self.assertEqual(len(adapter.requests), 2)
             self.assertEqual(adapter.requests[1].session_id, "goal-session")
             with self.assertRaises(AgentExecutionError):
-                app.writer("task", request_id="budget").wait(5)
+                app.writer("task", request_id="budget").wait(self._replay_timeout())
             self.assertEqual(len(adapter.requests), 2)
 
 

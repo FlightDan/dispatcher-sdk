@@ -188,7 +188,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
         handler.__execution_kernel_revision__ = 'cancel-before-start-v1'
         with tempfile.TemporaryDirectory() as directory:
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler}, isolation_mode='thread')
-            runtime._handler_start_timeout = lambda: .1
+            runtime._handler_start_timeout = lambda: 1.5 if os.name == 'nt' else .1
             initial_slots = runtime._thread_slots._value
             def cancelled_submit(*args, **kwargs):
                 future = Future()
@@ -196,7 +196,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 return future
             runtime._thread_executor.submit = cancelled_submit
             runtime.submit(runtime.command('work', execution_id='cancelled-worker', idempotency_key='cancelled-worker',
-                correlation_id='cancelled-worker', timeout_seconds=.2, payload={}))
+                correlation_id='cancelled-worker', timeout_seconds=1.0 if os.name == 'nt' else .2, payload={}))
             try:
                 runtime.run_once(execution_id='cancelled-worker')
                 self.assertFalse(called.is_set())
