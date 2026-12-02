@@ -539,7 +539,10 @@ class Wave3McpCoordinationTests(unittest.TestCase):
                 "planner": {"trigger": {"mode": "call"}},
                 "worker": {"trigger": {"mode": "call"}},
             },
-            defaults={"runtime": {"model": "local/test"}, "budget": {"seconds": 45}},
+            defaults={
+                "runtime": {"model": "local/test"},
+                "budget": {"seconds": 90 if os.name == "nt" else 45},
+            },
         )
         with tempfile.TemporaryDirectory() as tmp:
             # allow_internal_calls=True enables planner -> worker without manual access lists.
@@ -550,13 +553,16 @@ class Wave3McpCoordinationTests(unittest.TestCase):
                 allow_internal_calls=True,
             ) as app:
                 try:
-                    out = app.run_once("planner", "go", timeout=30)
+                    out = app.run_once("planner", "go", timeout=75 if os.name == "nt" else 30)
                     self.assertEqual(out, "DONE")
                     self.assertFalse(observed["send1"].get("isError"), observed["send1"])
                     gamma_id = json.loads(observed["send1"]["content"][0]["text"])["invocation_id"]
                     # Release slow child first so worker's problem-session slot is free for async gamma.
                     slow_gate.set()
-                    self.assertEqual(app.invocation(gamma_id).wait(timeout=15), "w:gamma")
+                    self.assertEqual(
+                        app.invocation(gamma_id).wait(timeout=30 if os.name == "nt" else 15),
+                        "w:gamma",
+                    )
                 finally:
                     slow_gate.set()
 

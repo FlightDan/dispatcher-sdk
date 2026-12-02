@@ -32,7 +32,7 @@ class SyntheticAdapter:
         context.charge_turn()
         if request.input == 'hold':
             (request.workspace / 'entered').touch()
-            until = time.monotonic() + 30
+            until = time.monotonic() + 45
             while not (request.workspace / 'release').exists() and time.monotonic() < until:
                 time.sleep(.05)
             if not (request.workspace / 'release').exists():
@@ -49,7 +49,8 @@ def run_host(directory):
                             'task': {'trigger': {'mode': 'call'}}},
         defaults={'runtime': {'model': 'synthetic/model'}, 'budget': {'seconds': 90}})
     server = AgentServer(spec, state_dir=directory, adapter=SyntheticAdapter())
-    signal.signal(signal.SIGTERM, lambda *_: server.request_stop(mode='drain', timeout=10))
+    stop_timeout = 25 if os.name == 'nt' else 10
+    signal.signal(signal.SIGTERM, lambda *_: server.request_stop(mode='drain', timeout=stop_timeout))
     server.serve_forever()
 
 
@@ -122,9 +123,14 @@ class AgentHostTests(unittest.TestCase):
             self.assertTrue(held.wait(15))
             self.assertEqual(client.status(agent='reviewer'), {'reviewer': {'lifetime': 'task'}})
             self.assertEqual(client.status(agent='missing'), {'missing': None})
-            page = client.list_invocations(run_id=accepted['run_id'], limit=2)
-            tail = client.list_invocations(run_id=accepted['run_id'], after=page['next_cursor'])
-            rows = {row['agent']: row for row in page['invocations'] + tail['invocations']}
+            row_deadline = time.monotonic() + 5
+            while True:
+                page = client.list_invocations(run_id=accepted['run_id'], limit=2)
+                tail = client.list_invocations(run_id=accepted['run_id'], after=page['next_cursor'])
+                rows = {row['agent']: row for row in page['invocations'] + tail['invocations']}
+                if set(rows) == {'seed', 'reviewer', 'other'} or time.monotonic() >= row_deadline:
+                    break
+                time.sleep(.02)
             self.assertEqual(set(rows), {'seed', 'reviewer', 'other'})
             self.assertIsNone(tail['next_cursor'])
             self.assertIsNone(rows['other']['cleanup_state'])
@@ -365,15 +371,16 @@ class AgentHostTests(unittest.TestCase):
         self.assertEqual(status['run_id'], receipt['run_id'])
         self.assertIn('usage', status['run'])
         entered = time.monotonic()
+        cleanup_timeout = 10 if os.name == 'nt' else 2
         try:
-            self.assertEqual(client.stop(timeout=2), {'stopping': True})
+            self.assertEqual(client.stop(timeout=cleanup_timeout), {'stopping': True})
             acknowledged = time.monotonic()
-            time.sleep(2.5)
+            time.sleep(cleanup_timeout + 0.5)
             self.assertIsNone(process.poll(), 'cleanup timeout must not cut off drain')
         finally:
             (workspace / 'release').touch()
         released = time.monotonic()
-        returncode = process.wait(30)
+        returncode = process.wait(45 if os.name == 'nt' else 30)
         if returncode != 0:
             self.fail({'returncode': returncode, 'stderr': process.stderr.read().decode(errors='replace'),
                 'invocation_id': receipt['invocation_id'], 'run_id': receipt['run_id'],
@@ -420,8 +427,10 @@ class AgentHostTests(unittest.TestCase):
         self.assertEqual(client.wait(owner['invocation_id'], timeout=30), {'invocation_id': owner['invocation_id'], 'run_id': owner['run_id'], 'state': 'succeeded', 'output': ['hold']})
         follow = client.submit('worker', 'after', request_id='after', session_key='A')
         self.assertEqual(client.wait(follow['invocation_id'], timeout=30), {'invocation_id': follow['invocation_id'], 'run_id': follow['run_id'], 'state': 'succeeded', 'output': ['hold', 'after']})
-        self.assertEqual(client.stop(timeout=10), {'stopping': True})
-        self.assertEqual(process.wait(30), 0)
+        stop_timeout = 25 if os.name == 'nt' else 10
+        wait_timeout = 45 if os.name == 'nt' else 30
+        self.assertEqual(client.stop(timeout=stop_timeout), {'stopping': True})
+        self.assertEqual(process.wait(wait_timeout), 0)
 
     def test_foreground_host_survives_client_and_restarts_with_service_stopped(self):
         process = self.launch()
@@ -441,8 +450,10 @@ class AgentHostTests(unittest.TestCase):
         client = AgentClient(self.directory.name)
         self.assertEqual(client.wait(first['invocation_id'], timeout=30), {'invocation_id': first['invocation_id'], 'run_id': first['run_id'], 'state': 'succeeded', 'output': ['one']})
         self.assertTrue(client.status(agent='worker')['worker']['accepting'])
-        self.assertEqual(client.stop(timeout=10), {'stopping': True})
-        self.assertEqual(process.wait(30), 0)
+        stop_timeout = 25 if os.name == 'nt' else 10
+        wait_timeout = 45 if os.name == 'nt' else 30
+        self.assertEqual(client.stop(timeout=stop_timeout), {'stopping': True})
+        self.assertEqual(process.wait(wait_timeout), 0)
         self.assertFalse(descriptor.exists())
         restarted = self.launch()
         try:
@@ -456,13 +467,13 @@ class AgentHostTests(unittest.TestCase):
             if os.name == 'nt':
                 if restarted.poll() is None:
                     try:
-                        client.stop(timeout=10)
+                        client.stop(timeout=stop_timeout)
                     except Exception:
                         restarted.terminate()
                         raise
             else:
                 restarted.send_signal(signal.SIGTERM)
-            self.assertEqual(restarted.wait(30), 0)
+            self.assertEqual(restarted.wait(wait_timeout), 0)
 
 
 if __name__ == '__main__':

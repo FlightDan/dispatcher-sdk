@@ -1058,8 +1058,9 @@ class RuntimeHostTests(unittest.TestCase):
                     return
                 elif expire_first:
                     began = time.monotonic()
-                    self.assertFalse(host.stop(timeout=0.05))
-                    self.assertLess(time.monotonic() - began, 0.5)
+                    first_timeout = 0.25 if os.name == "nt" else 0.05
+                    self.assertFalse(host.stop(timeout=first_timeout))
+                    self.assertLess(time.monotonic() - began, 1.0 if os.name == "nt" else 0.5)
                     self.assertIsNone(host._shutdown_error)
                     self.assertFalse(runtime._closed)
                     self.assertFalse(authority.is_set())

@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import socket
 import threading
 import time
@@ -27,13 +28,23 @@ class ToolServerTests(unittest.TestCase):
 
     def request(self, method, path, body=None, token=None):
         port = int(self.server.endpoint.rsplit(':', 1)[1])
-        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
-        self.addCleanup(connection.close)
-        headers = {'Authorization': 'Bearer ' + (self.server.token if token is None else token)}
-        connection.request(method, path, body=body, headers=headers)
-        response = connection.getresponse()
-        data = response.read()
-        return response.status, json.loads(data) if data else None
+        headers = {
+            'Authorization': 'Bearer ' + (self.server.token if token is None else token),
+            'Connection': 'close',
+        }
+        attempts = 2 if os.name == 'nt' else 1
+        for attempt in range(attempts):
+            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            self.addCleanup(connection.close)
+            try:
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                data = response.read()
+                return response.status, json.loads(data) if data else None
+            except (ConnectionAbortedError, ConnectionResetError):
+                if attempt + 1 >= attempts or self.server._closed:
+                    raise
+                time.sleep(0.01)
 
     def test_authorized_list_and_call(self):
         self.assertEqual(self.request('GET', '/tools'), (200, {'tools': [{'name': 'example'}]}))

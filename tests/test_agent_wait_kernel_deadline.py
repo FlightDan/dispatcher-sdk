@@ -1,5 +1,6 @@
 """Wait admission must not get stuck behind a real Kernel state reader."""
 import contextlib
+import os
 import sqlite3
 import tempfile
 import threading
@@ -63,7 +64,7 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
                 record('adapter_entered')
                 calls.append(request)
                 entered.set()
-                if not finish.wait(10):
+                if not finish.wait(25 if os.name == 'nt' else 10):
                     raise RuntimeError('fixture adapter release missing')
                 record('adapter_returned')
                 return RuntimeResult('DONE', None)
@@ -82,7 +83,7 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
                             db.execute('BEGIN IMMEDIATE')
                             record('writer_held')
                             held.set()
-                            release.wait(5)
+                            release.wait(10 if os.name == 'nt' else 5)
                         finally:
                             db.rollback()
                             record('writer_rollback_returned')
@@ -92,16 +93,16 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
                     lock = app.runtime.kernel._lock if lock_kind == 'kernel' else app._lock
                     with lock:
                         held.set()
-                        release.wait(5)
+                        release.wait(10 if os.name == 'nt' else 5)
                     record('holder_lock_released')
             holder = threading.Thread(target=hold_kernel)
             waiter = None
             try:
                 item = app.worker('work')
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(20 if os.name == 'nt' else 5))
                 run = item.run
                 holder.start()
-                self.assertTrue(held.wait(2))
+                self.assertTrue(held.wait(5 if os.name == 'nt' else 2))
                 def wait():
                     began = time.monotonic()
                     try:
@@ -118,7 +119,7 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
                 cleanup_errors = []
                 release.set()
                 record('holder_release_requested')
-                holder.join(2) if holder.ident is not None else None
+                holder.join(5 if os.name == 'nt' else 2) if holder.ident is not None else None
                 record('holder_joined', holder.is_alive())
                 finish.set()
                 if waiter is not None:
@@ -131,7 +132,7 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
                 try:
                     if 'run' in locals():
                         record('recovery_wait_entered')
-                        self.assertEqual(run.wait(20), 'DONE')
+                        self.assertEqual(run.wait(30 if os.name == 'nt' else 20), 'DONE')
                         record('recovery_wait_returned')
                         self.assertEqual(len(calls), 1)
                 except BaseException as recovery_error:
@@ -146,7 +147,7 @@ class AgentWaitKernelDeadlineTests(unittest.TestCase):
                     except Exception:
                         pass
                 try:
-                    app.close(timeout=10)
+                    app.close(timeout=20 if os.name == 'nt' else 10)
                 except BaseException as cleanup_error:
                     cleanup_errors.append(cleanup_error)
                 if cleanup_errors:

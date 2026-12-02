@@ -185,6 +185,13 @@ class ToolServer:
                             owner._condition.notify_all()
 
                 def shutdown_request(self, request):
+                    if os.name == "nt" and not owner._closed:
+                        try:
+                            request.shutdown(socket.SHUT_WR)
+                            request.setblocking(False)
+                            request.recv(65536)
+                        except OSError:
+                            pass
                     super().shutdown_request(request)
                     with owner._condition:
                         owner._sockets.discard(request)
