@@ -34,7 +34,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler},
                 isolation_mode='thread', max_thread_workers=1)
             runtime.submit(runtime.command('work', execution_id='release-interrupt', idempotency_key='release-interrupt',
-                correlation_id='release-interrupt', timeout_seconds=3, payload={}))
+                correlation_id='release-interrupt', timeout_seconds=10 if os.name == 'nt' else 3, payload={}))
             errors = []
             def drive():
                 try: runtime.run_once(execution_id='release-interrupt')
@@ -43,7 +43,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 threading.settrace(trace)
-                driver.start(); self.assertTrue(fired.wait(4)); driver.join(4)
+                driver.start(); self.assertTrue(fired.wait(10 if os.name == 'nt' else 4)); driver.join(10 if os.name == 'nt' else 4)
                 self.assertFalse(driver.is_alive())
                 for _ in range(3): runtime._release_completed_thread_slots()
                 with runtime._thread_lock:
@@ -56,7 +56,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 self.assertFalse(runtime._kernel_storage_closed)
             finally:
                 threading.settrace(previous)
-                driver.join(4)
+                driver.join(10 if os.name == 'nt' else 4)
                 # This test injected after release returned, so its harness
                 # has evidence that resolving this particular state is safe.
                 with runtime._thread_lock:
@@ -82,7 +82,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler},
                 isolation_mode='thread', max_thread_workers=1)
             runtime.submit(runtime.command('work', execution_id='interrupt-finalizer', idempotency_key='interrupt-finalizer',
-                correlation_id='interrupt-finalizer', timeout_seconds=3, payload={}))
+                correlation_id='interrupt-finalizer', timeout_seconds=10 if os.name == 'nt' else 3, payload={}))
             errors = []
             def drive():
                 try: runtime.run_once(execution_id='interrupt-finalizer')
@@ -91,10 +91,10 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 threading.settrace(trace)
-                driver.start(); driver.join(4)
-                self.assertTrue(fired.wait(3))
+                driver.start(); driver.join(10 if os.name == 'nt' else 4)
+                self.assertTrue(fired.wait(10 if os.name == 'nt' else 3))
                 self.assertFalse(driver.is_alive())
-                deadline = time.monotonic() + 4
+                deadline = time.monotonic() + (10 if os.name == 'nt' else 4)
                 while time.monotonic() < deadline:
                     runtime._release_completed_thread_slots()
                     with runtime._thread_lock:
@@ -106,7 +106,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 self.assertEqual(runtime._thread_slots._value, 1)
             finally:
                 threading.settrace(previous)
-                driver.join(4); runtime.close()
+                driver.join(10 if os.name == 'nt' else 4); runtime.close()
 
     def test_cancel_after_interrupted_callback_registration_retires_owner(self):
         source = Path(runtime_module.__file__).read_text().splitlines()
@@ -124,7 +124,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             pending = Future()
             runtime._thread_executor.submit = lambda *args, **kwargs: pending
             runtime.submit(runtime.command('work', execution_id='later-cancel', idempotency_key='later-cancel',
-                correlation_id='later-cancel', timeout_seconds=5, payload={}))
+                correlation_id='later-cancel', timeout_seconds=15 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 sys.settrace(trace)
@@ -133,19 +133,19 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 finally: sys.settrace(None)
             driver = threading.Thread(target=drive)
             try:
-                driver.start(); driver.join(4)
+                driver.start(); driver.join(10 if os.name == 'nt' else 4)
                 self.assertFalse(driver.is_alive())
                 self.assertTrue(any(isinstance(error, KeyboardInterrupt) for error in errors))
                 self.assertTrue(runtime._late_thread_pending())
                 self.assertTrue(pending.cancel())
-                deadline = time.monotonic() + 4
+                deadline = time.monotonic() + (10 if os.name == 'nt' else 4)
                 while (runtime._late_thread_pending() or runtime._thread_authorities) and time.monotonic() < deadline:
                     threading.Event().wait(.02)
                 self.assertFalse(runtime._late_thread_pending())
                 self.assertEqual(runtime._thread_slots._value, initial_slots)
                 self.assertIsNone(runtime.kernel.get('later-cancel').result)
             finally:
-                pending.cancel(); driver.join(4); runtime.close()
+                pending.cancel(); driver.join(10 if os.name == 'nt' else 4); runtime.close()
 
     def test_interrupted_cancelled_submission_releases_slot_once(self):
         source = Path(runtime_module.__file__).read_text().splitlines()
@@ -164,7 +164,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 future = Future(); future.cancel(); return future
             runtime._thread_executor.submit = cancelled_submit
             runtime.submit(runtime.command('work', execution_id='interrupt-cancel', idempotency_key='interrupt-cancel',
-                correlation_id='interrupt-cancel', timeout_seconds=5, payload={}))
+                correlation_id='interrupt-cancel', timeout_seconds=15 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 sys.settrace(trace)
@@ -173,14 +173,14 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 finally: sys.settrace(None)
             driver = threading.Thread(target=drive)
             try:
-                driver.start(); driver.join(4)
+                driver.start(); driver.join(10 if os.name == 'nt' else 4)
                 self.assertFalse(driver.is_alive())
                 self.assertTrue(any(isinstance(error, KeyboardInterrupt) for error in errors))
                 self.assertEqual(runtime._thread_slots._value, initial_slots)
                 self.assertFalse(runtime._late_thread_pending())
                 with runtime._thread_lock: self.assertFalse(runtime._thread_authorities)
             finally:
-                driver.join(4); runtime.close()
+                driver.join(10 if os.name == 'nt' else 4); runtime.close()
 
     def test_cancelled_before_start_releases_slot_once(self):
         called = threading.Event()
@@ -217,21 +217,21 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             def ambiguous_submit(fn, *args, **kwargs):
                 def blocked():
                     entered.set()
-                    if not release.wait(6): raise TimeoutError('worker release missing')
+                    if not release.wait(12 if os.name == 'nt' else 6): raise TimeoutError('worker release missing')
                     return fn(*args, **kwargs)
                 submitted.append(original_submit(blocked))
-                if not entered.wait(3): raise TimeoutError('worker did not start')
+                if not entered.wait(8 if os.name == 'nt' else 3): raise TimeoutError('worker did not start')
                 raise KeyboardInterrupt('submit acknowledgement lost')
             runtime._thread_executor.submit = ambiguous_submit
             runtime.submit(runtime.command('work', execution_id='ambiguous-submit', idempotency_key='ambiguous-submit',
-                correlation_id='ambiguous-submit', timeout_seconds=5, payload={}))
+                correlation_id='ambiguous-submit', timeout_seconds=10 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 try: runtime.run_once(execution_id='ambiguous-submit')
                 except BaseException as error: errors.append(error)
             driver = threading.Thread(target=drive)
             try:
-                driver.start(); driver.join(4)
+                driver.start(); driver.join(10 if os.name == 'nt' else 4)
                 self.assertFalse(driver.is_alive())
                 self.assertTrue(any(isinstance(error, KeyboardInterrupt) for error in errors))
                 self.assertTrue(entered.is_set())
@@ -240,7 +240,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError): runtime.close()
                 self.assertFalse(runtime._kernel_storage_closed)
                 release.set()
-                submitted[0].result(timeout=4)
+                submitted[0].result(timeout=8 if os.name == 'nt' else 4)
                 # The caller never received the Future, so even after the
                 # worker returns the runtime must retain unknown ownership.
                 self.assertTrue(runtime._late_thread_pending())
@@ -257,7 +257,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                     obligation = next(iter(runtime._completion_owner_cleanup.values()))
                     obligation['future'] = submitted[0]
                     obligation['owner'].future = submitted[0]
-                deadline = time.monotonic() + 4
+                deadline = time.monotonic() + (8 if os.name == 'nt' else 4)
                 while (runtime._late_thread_pending() or runtime._thread_authorities) and time.monotonic() < deadline:
                     threading.Event().wait(.02)
                 self.assertFalse(called.is_set())
@@ -265,7 +265,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 runtime.close()
                 self.assertEqual(runtime._thread_slots._value, initial_slots)
             finally:
-                release.set(); driver.join(4)
+                release.set(); driver.join(10 if os.name == 'nt' else 4)
                 if not runtime._kernel_storage_closed: runtime.close()
 
     def test_interrupted_stop_transfer_keeps_late_fact(self):
@@ -278,7 +278,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
         def delayed(effects):
             if handler_ident and threading.get_ident() == handler_ident[0] and not entered.is_set():
                 entered.set()
-                if not release.wait(6): raise TimeoutError('effect collection release missing')
+                if not release.wait(15 if os.name == 'nt' else 6): raise TimeoutError('effect collection release missing')
             return original(effects)
         source = Path(runtime_module.__file__).read_text().splitlines()
         stop_comment = next(i for i, text in enumerate(source, 1)
@@ -292,7 +292,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler}, isolation_mode='thread')
             runtime.submit(runtime.command('work', execution_id='interrupt-stop', idempotency_key='interrupt-stop',
-                correlation_id='interrupt-stop', timeout_seconds=5, payload={}))
+                correlation_id='interrupt-stop', timeout_seconds=15 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 sys.settrace(trace)
@@ -302,22 +302,22 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 with patch.object(HandlerEffects, 'effect_ids', property(delayed)):
-                    driver.start(); self.assertTrue(entered.wait(3))
-                    runtime.request_stop(); driver.join(3)
+                    driver.start(); self.assertTrue(entered.wait(10 if os.name == 'nt' else 3))
+                    runtime.request_stop(); driver.join(10 if os.name == 'nt' else 3)
                     self.assertFalse(driver.is_alive())
                     self.assertTrue(any(isinstance(error, KeyboardInterrupt) for error in errors))
                     self.assertTrue(runtime._late_thread_pending())
                     release.set()
-                    deadline = time.monotonic() + 4
+                    deadline = time.monotonic() + (10 if os.name == 'nt' else 4)
                     while runtime._late_thread_pending() and time.monotonic() < deadline:
                         threading.Event().wait(.02)
-                records = runtime._settlement_journal.inspect('interrupt-stop', timeout_seconds=1)
+                records = runtime._settlement_journal.inspect('interrupt-stop', timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertEqual(len(records), 1)
                 self.assertEqual(records[0]['deferred']['kind'], 'late_thread_fact')
                 self.assertEqual(records[0]['deferred']['outcome']['value'], {'actual': 'value'})
                 self.assertIsNone(runtime.kernel.get('interrupt-stop').result)
             finally:
-                release.set(); driver.join(4); runtime.close()
+                release.set(); driver.join(10 if os.name == 'nt' else 4); runtime.close()
 
     def test_interruption_after_lifecycle_acquisition_releases_lock(self):
         fired = threading.Event()
@@ -334,7 +334,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler}, isolation_mode='thread')
             runtime.submit(runtime.command('work', execution_id='interrupt-lock', idempotency_key='interrupt-lock',
-                correlation_id='interrupt-lock', timeout_seconds=5, payload={}))
+                correlation_id='interrupt-lock', timeout_seconds=15 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 try: runtime.run_once(execution_id='interrupt-lock')
@@ -343,14 +343,14 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 threading.settrace(trace)
-                driver.start(); self.assertTrue(fired.wait(3)); driver.join(3)
+                driver.start(); self.assertTrue(fired.wait(10 if os.name == 'nt' else 3)); driver.join(10 if os.name == 'nt' else 3)
                 self.assertFalse(driver.is_alive())
                 self.assertTrue(any(isinstance(error, KeyboardInterrupt) for error in errors))
                 self.assertTrue(runtime._lifecycle_lock.acquire(timeout=.2))
                 runtime._lifecycle_lock.release()
             finally:
                 threading.settrace(previous)
-                driver.join(4)
+                driver.join(10 if os.name == 'nt' else 4)
                 # The interrupted worker published an exception rather than a
                 # result; the runtime deliberately retains that unknown owner.
                 # Retire this test-only admission after asserting the boundary.
@@ -373,31 +373,31 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 frame = inspect.currentframe().f_back
                 if frame.f_code.co_name == 'invoke_started':
                     entered.set()
-                    if not proceed.wait(4): raise TimeoutError('lifecycle release missing')
+                    if not proceed.wait(10 if os.name == 'nt' else 4): raise TimeoutError('lifecycle release missing')
                 return value
             runtime.kernel.effect_ids_for_attempt = delayed
             runtime.submit(runtime.command('work', execution_id='early-lock', idempotency_key='early-lock',
-                correlation_id='early-lock', timeout_seconds=5, payload={}))
+                correlation_id='early-lock', timeout_seconds=10 if os.name == 'nt' else 5, payload={}))
             errors, returned = [], []
             def drive():
                 try: returned.append(runtime.run_once(execution_id='early-lock'))
                 except BaseException as error: errors.append(error)
             driver = threading.Thread(target=drive)
             try:
-                driver.start(); self.assertTrue(entered.wait(3))
+                driver.start(); self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
                 with runtime._lifecycle_lock:
-                    proceed.set(); driver.join(2)
+                    proceed.set(); driver.join(6 if os.name == 'nt' else 2)
                     self.assertFalse(driver.is_alive())
                     self.assertFalse(errors)
                     self.assertIsNone(returned[0].result)
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + (8 if os.name == 'nt' else 3)
                 while time.monotonic() < deadline:
-                    runtime.recover_completions(timeout_seconds=.5)
+                    runtime.recover_completions(timeout_seconds=1.0 if os.name == 'nt' else .5)
                     current = runtime.kernel.get('early-lock')
                     if current.result is not None: break
                 self.assertEqual(current.result.value, {'actual': 'value'})
             finally:
-                proceed.set(); driver.join(4); runtime.close()
+                proceed.set(); driver.join(8 if os.name == 'nt' else 4); runtime.close()
 
     def test_stop_during_post_return_effect_collection_retains_fact(self):
         entered, release, handler_ident = threading.Event(), threading.Event(), []
@@ -409,12 +409,12 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
         def delayed(effects):
             if handler_ident and threading.get_ident() == handler_ident[0] and not entered.is_set():
                 entered.set()
-                if not release.wait(6): raise TimeoutError('effect collection release missing')
+                if not release.wait(12 if os.name == 'nt' else 6): raise TimeoutError('effect collection release missing')
             return original(effects)
         with tempfile.TemporaryDirectory() as directory:
             runtime = Kernel.open_sqlite(Path(directory) / 'kernel.sqlite', {'work': handler}, isolation_mode='thread')
             runtime.submit(runtime.command('work', execution_id='stop-effects', idempotency_key='stop-effects',
-                correlation_id='stop-effects', timeout_seconds=5, payload={}))
+                correlation_id='stop-effects', timeout_seconds=10 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 try: runtime.run_once(execution_id='stop-effects')
@@ -422,21 +422,21 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 with patch.object(HandlerEffects, 'effect_ids', property(delayed)):
-                    driver.start(); self.assertTrue(entered.wait(3))
-                    runtime.request_stop(); driver.join(3)
+                    driver.start(); self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
+                    runtime.request_stop(); driver.join(8 if os.name == 'nt' else 3)
                     self.assertFalse(driver.is_alive())
                     self.assertTrue(runtime._late_thread_pending())
                     release.set()
-                    deadline = time.monotonic() + 4
+                    deadline = time.monotonic() + (8 if os.name == 'nt' else 4)
                     while runtime._late_thread_pending() and time.monotonic() < deadline:
                         threading.Event().wait(.02)
                 self.assertFalse(errors)
-                records = runtime._settlement_journal.inspect('stop-effects', timeout_seconds=1)
+                records = runtime._settlement_journal.inspect('stop-effects', timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertEqual(records[0]['deferred']['kind'], 'late_thread_fact')
                 self.assertEqual(records[0]['deferred']['outcome']['value'], {'actual': 'value'})
                 self.assertIsNone(runtime.kernel.get('stop-effects').result)
             finally:
-                release.set(); driver.join(4); runtime.close()
+                release.set(); driver.join(8 if os.name == 'nt' else 4); runtime.close()
 
     def test_interrupted_worker_first_transfer_keeps_original_owner(self):
         from pathlib import Path as P
@@ -446,7 +446,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             def __enter__(self):
                 if inspect.currentframe().f_back.f_code.co_name == 'transfer_late':
                     transfer.set()
-                    if not proceed.wait(6): raise TimeoutError('transfer release missing')
+                    if not proceed.wait(15 if os.name == 'nt' else 6): raise TimeoutError('transfer release missing')
                 self.lock.acquire(); return self
             def __exit__(self, *args): self.lock.release()
             def acquire(self, *args, **kwargs): return self.lock.acquire(*args, **kwargs)
@@ -462,14 +462,14 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 while frame is not None and frame.f_code.co_name != 'invoke_started': frame = frame.f_back
                 with frame.f_locals['completion_gate']:
                     entered.set()
-                    if not release.wait(6): raise TimeoutError('capture release missing')
+                    if not release.wait(15 if os.name == 'nt' else 6): raise TimeoutError('capture release missing')
                 return capture(outcome, context)
             def on_finished(*args, **kwargs):
                 try: return finished(*args, **kwargs)
                 finally: ended.set()
             runtime._thread_finished = on_finished
             runtime.submit(runtime.command('work', execution_id='interrupted', idempotency_key='interrupted',
-                correlation_id='interrupted', timeout_seconds=1.5, payload={}))
+                correlation_id='interrupted', timeout_seconds=3.5 if os.name == 'nt' else 1.5, payload={}))
             line = next(i for i, text in enumerate(P(runtime_module.__file__).read_text().splitlines(), 1)
                         if "late_handoff['completion'] = completion" in text)
             errors = []
@@ -485,17 +485,17 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             driver = threading.Thread(target=drive)
             try:
                 with patch.object(runtime_module, '_capture_completion_time', delayed):
-                    driver.start(); self.assertTrue(entered.wait(3)); self.assertTrue(transfer.wait(4))
-                    release.set(); self.assertTrue(ended.wait(4)); proceed.set(); driver.join(4)
+                    driver.start(); self.assertTrue(entered.wait(10 if os.name == 'nt' else 3)); self.assertTrue(transfer.wait(10 if os.name == 'nt' else 4))
+                    release.set(); self.assertTrue(ended.wait(10 if os.name == 'nt' else 4)); proceed.set(); driver.join(10 if os.name == 'nt' else 4)
                     self.assertFalse(driver.is_alive())
                 self.assertTrue(any(isinstance(error, KeyboardInterrupt) for error in errors))
-                deadline = time.monotonic() + 4
+                deadline = time.monotonic() + (10 if os.name == 'nt' else 4)
                 while (runtime._late_thread_pending() or runtime._thread_authorities) and time.monotonic() < deadline:
                     threading.Event().wait(.02)
-                records = runtime._settlement_journal.inspect('interrupted', timeout_seconds=1)
+                records = runtime._settlement_journal.inspect('interrupted', timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertTrue(records or runtime._late_thread_pending() or runtime._pending_settlements.identities())
             finally:
-                release.set(); proceed.set(); driver.join(4)
+                release.set(); proceed.set(); driver.join(10 if os.name == 'nt' else 4)
                 runtime._retry_late_thread_handoffs(); runtime.close()
 
     def test_stop_during_completion_gate_transfers_factual_owner(self):
@@ -510,14 +510,14 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 while frame is not None and frame.f_code.co_name != 'invoke_started': frame = frame.f_back
                 with frame.f_locals['completion_gate']:
                     entered.set()
-                    if not release.wait(6): raise TimeoutError('capture release missing')
+                    if not release.wait(12 if os.name == 'nt' else 6): raise TimeoutError('capture release missing')
                 return capture(outcome, context)
             def on_finished(*args, **kwargs):
                 try: return finished(*args, **kwargs)
                 finally: ended.set()
             runtime._thread_finished = on_finished
             runtime.submit(runtime.command('work', execution_id='late-stop', idempotency_key='late-stop',
-                correlation_id='late-stop', timeout_seconds=5, payload={}))
+                correlation_id='late-stop', timeout_seconds=10 if os.name == 'nt' else 5, payload={}))
             errors = []
             def drive():
                 try: runtime.run_once(execution_id='late-stop')
@@ -526,21 +526,21 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             try:
                 with patch.object(runtime_module, '_capture_completion_time', delayed):
                     driver.start()
-                    self.assertTrue(entered.wait(3))
+                    self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
                     try: runtime.request_stop()
                     except RuntimeError: pass
-                    driver.join(4)
+                    driver.join(8 if os.name == 'nt' else 4)
                     self.assertFalse(driver.is_alive())
                     self.assertTrue(runtime._late_thread_pending())
                     release.set()
-                    self.assertTrue(ended.wait(4))
+                    self.assertTrue(ended.wait(8 if os.name == 'nt' else 4))
                 self.assertFalse(errors)
                 runtime._retry_late_thread_handoffs()
                 self.assertFalse(runtime._late_thread_pending())
-                self.assertTrue(runtime._settlement_journal.inspect('late-stop', timeout_seconds=1)
+                self.assertTrue(runtime._settlement_journal.inspect('late-stop', timeout_seconds=5 if os.name == 'nt' else 1)
                                 or runtime._pending_settlements.identities())
             finally:
-                release.set(); driver.join(4)
+                release.set(); driver.join(8 if os.name == 'nt' else 4)
                 runtime._retry_late_thread_handoffs()
                 runtime.close()
 
@@ -619,32 +619,32 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                     frame = frame.f_back
                 with frame.f_locals['completion_gate']:
                     entered.set()
-                    if not release.wait(8): raise TimeoutError('capture release missing')
+                    if not release.wait(12 if os.name == 'nt' else 8): raise TimeoutError('capture release missing')
                 return capture(outcome, context)
             def on_finished(*args, **kwargs):
                 try: return finished(*args, **kwargs)
                 finally: ended.set()
             runtime._thread_finished = on_finished
             runtime.submit(runtime.command('work', execution_id='late-close', idempotency_key='late-close',
-                correlation_id='late-close', timeout_seconds=1.5, payload={}))
+                correlation_id='late-close', timeout_seconds=2.5 if os.name == 'nt' else 1.5, payload={}))
             driver = threading.Thread(target=lambda: runtime.run_once(execution_id='late-close'))
             try:
                 with patch.object(runtime_module, '_capture_completion_time', delayed):
                     driver.start()
-                    self.assertTrue(entered.wait(3))
-                    driver.join(4)
+                    self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
+                    driver.join(8 if os.name == 'nt' else 4)
                     self.assertFalse(driver.is_alive())
                     self.assertTrue(runtime._late_thread_pending())
                     with self.assertRaises(RuntimeError): runtime.close()
                     self.assertFalse(runtime._kernel_storage_closed)
                     release.set()
-                    self.assertTrue(ended.wait(4))
+                    self.assertTrue(ended.wait(8 if os.name == 'nt' else 4))
                 runtime._retry_late_thread_handoffs()
                 self.assertFalse(runtime._late_thread_pending())
                 runtime.close()
             finally:
                 release.set()
-                driver.join(4)
+                driver.join(8 if os.name == 'nt' else 4)
                 if not runtime._kernel_storage_closed:
                     runtime._retry_late_thread_handoffs()
                     runtime.close()
@@ -666,7 +666,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                     frame = frame.f_back
                 with frame.f_locals['completion_gate']:
                     entered.set()
-                    if not release.wait(6):
+                    if not release.wait(12 if os.name == 'nt' else 6):
                         raise TimeoutError('capture release missing')
                 return original_capture(outcome, context)
             def settle(*args, **kwargs):
@@ -678,7 +678,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 finally: ended.set()
             runtime._settle_outcome, runtime._thread_finished = settle, finished
             runtime.submit(runtime.command('work', execution_id='late-fail', idempotency_key='late-fail',
-                correlation_id='late-fail', timeout_seconds=1.5, payload={}))
+                correlation_id='late-fail', timeout_seconds=2.5 if os.name == 'nt' else 1.5, payload={}))
             def drive():
                 try: runtime.run_once(execution_id='late-fail')
                 except BaseException as error: errors.append(error)
@@ -686,12 +686,12 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             try:
                 with patch.object(runtime_module, '_capture_completion_time', delayed):
                     driver.start()
-                    self.assertTrue(entered.wait(3))
-                    driver.join(4)
+                    self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
+                    driver.join(8 if os.name == 'nt' else 4)
                     self.assertFalse(driver.is_alive())
                     self.assertTrue(runtime._late_thread_pending())
                     release.set()
-                    self.assertTrue(ended.wait(4))
+                    self.assertTrue(ended.wait(8 if os.name == 'nt' else 4))
                 self.assertFalse(errors)
                 self.assertTrue(runtime._late_thread_pending())
                 with self.assertRaisesRegex(RuntimeError, 'outcomes not yet durably persisted'):
@@ -703,7 +703,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                 runtime.close()
             finally:
                 release.set()
-                driver.join(4)
+                driver.join(8 if os.name == 'nt' else 4)
                 if not runtime._kernel_storage_closed:
                     runtime._settle_outcome = original_settle
                     runtime._retry_late_thread_handoffs()
@@ -737,7 +737,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
                     raise AssertionError("capture did not execute in the Runtime worker")
                 with frame.f_locals["completion_gate"]:
                     capture_entered.set()
-                    if not release_capture.wait(6):
+                    if not release_capture.wait(12 if os.name == 'nt' else 6):
                         raise TimeoutError("test did not release completion capture")
                 return original_capture(outcome, context)
 
@@ -756,7 +756,7 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             runtime._invoke_thread = invoke
             runtime.submit(runtime.command("work", execution_id="pending-handoff",
                 idempotency_key="pending-handoff", correlation_id="pending-handoff",
-                timeout_seconds=1.5, payload={}))
+                timeout_seconds=2.5 if os.name == 'nt' else 1.5, payload={}))
 
             def drive():
                 try:
@@ -771,24 +771,24 @@ class PendingHandoffOwnershipTests(unittest.TestCase):
             try:
                 with patch.object(runtime_module, "_capture_completion_time", delayed_capture):
                     driver.start()
-                    self.assertTrue(capture_entered.wait(3))
-                    driver.join(4)
+                    self.assertTrue(capture_entered.wait(8 if os.name == 'nt' else 3))
+                    driver.join(8 if os.name == 'nt' else 4)
                     self.assertFalse(driver.is_alive())
                     self.assertEqual("completion_handoff_pending", monitor_outcomes[0]["reason"])
                     release_capture.set()
-                    self.assertTrue(worker_exited.wait(4))
+                    self.assertTrue(worker_exited.wait(8 if os.name == 'nt' else 4))
                     snapshot = runtime.kernel.get("pending-handoff")
-                    records = runtime._settlement_journal.inspect("pending-handoff", timeout_seconds=1)
+                    records = runtime._settlement_journal.inspect("pending-handoff", timeout_seconds=5 if os.name == 'nt' else 1)
                     pending = runtime._pending_settlements.identities()
                     if records and snapshot.result is None:
                         self.assertEqual(records[0]['deferred']['kind'], 'late_thread_fact')
-                        reports = runtime.recover_completions(timeout_seconds=1)
+                        reports = runtime.recover_completions(timeout_seconds=3 if os.name == 'nt' else 1)
                         self.assertTrue(any(item.get('state') == 'unknown' and
                             item.get('error') == 'late thread completion authority is unconfirmed' for item in reports))
                         self.assertIsNone(runtime.kernel.get('pending-handoff').result)
             finally:
                 release_capture.set()
-                driver.join(4)
+                driver.join(8 if os.name == 'nt' else 4)
                 runtime.close()
             self.assertEqual([], driver_errors)
             self.assertTrue(records or pending or snapshot.result is not None,

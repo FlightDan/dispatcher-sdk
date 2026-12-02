@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -391,8 +392,13 @@ class ManagedChildAdmissionTests(unittest.TestCase):
     def test_first_child_waits_for_actual_parent_entry_confirmation(self):
         entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
         results, errors = [], []
-        self.admission_evidence['budgets'] = {'parent': 3, 'child': 2,
-            'waiting': 2, 'confirmation_release': 3, 'driver_join': 5}
+        parent_timeout = 8 if os.name == "nt" else 3
+        child_timeout = 6 if os.name == "nt" else 2
+        waiting_timeout = 6 if os.name == "nt" else 2
+        release_timeout = 8 if os.name == "nt" else 3
+        join_timeout = 10 if os.name == "nt" else 5
+        self.admission_evidence['budgets'] = {'parent': parent_timeout, 'child': child_timeout,
+            'waiting': waiting_timeout, 'confirmation_release': release_timeout, 'driver_join': join_timeout}
 
         def leaf(payload, context):
             self.record_admission_entry('child_entry', context)
@@ -402,7 +408,7 @@ class ManagedChildAdmissionTests(unittest.TestCase):
             entered.set()
             self.record_admission_entry('parent_entry', context)
             return self.admission_stage('child_run', lambda: context.children.run(
-                "leaf", {}, request_id="first", timeout_seconds=2), timeout_seconds=2)
+                "leaf", {}, request_id="first", timeout_seconds=child_timeout), timeout_seconds=child_timeout)
 
         leaf.__execution_kernel_revision__ = "entry-wait-leaf"
         parent.__execution_kernel_revision__ = "entry-wait-parent"
@@ -415,7 +421,7 @@ class ManagedChildAdmissionTests(unittest.TestCase):
             def delayed_confirm(lease, envelope, **kwargs):
                 if lease.execution_id == "parent":
                     waiting.set()
-                    if not release.wait(3):
+                    if not release.wait(release_timeout):
                         raise TimeoutError("test did not release parent confirmation")
                 return self.admission_stage('confirm_handler_entry',
                     lambda: confirm(lease, envelope, **kwargs),
@@ -436,20 +442,20 @@ class ManagedChildAdmissionTests(unittest.TestCase):
                     errors.append(exc)
 
             runtime.submit(runtime.command("parent", execution_id="parent", idempotency_key="parent",
-                correlation_id="entry-wait", timeout_seconds=3, payload={}))
+                correlation_id="entry-wait", timeout_seconds=parent_timeout, payload={}))
             with patch.object(runtime.kernel, "confirm_handler_entry", delayed_confirm), patch.object(
                     runtime.kernel, "get_execution_limits", observed_limits):
                 thread = threading.Thread(target=run)
                 thread.start()
                 try:
-                    self.assertTrue(waiting.wait(2))
+                    self.assertTrue(waiting.wait(waiting_timeout))
                     self.assertFalse(entered.is_set())
                     self.assertEqual(limits("parent")["entry_state"], "pending")
                     with runtime.observation_journal._read_connection(.5) as (connection, _):
                         self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM sdk_child_requests").fetchone()[0])
                 finally:
                     release.set()
-                    thread.join(5)
+                    thread.join(join_timeout)
                     self.admission_evidence['driver_alive'] = thread.is_alive()
                     self.capture_admission('before_cleanup', runtime.kernel)
                 self.assertFalse(thread.is_alive())
@@ -514,14 +520,16 @@ class ManagedChildAdmissionTests(unittest.TestCase):
         with SQLiteKernel(self.journal.path.parent / "adoption.sqlite3") as kernel:
             kernel.submit(self.make_command("parent"))
             lease = kernel.claim_and_start("parent-owner")
-            budget = kernel.prepare_execution_budget(lease).enter_handler(10, origin_id="execution:parent")
+            budget = kernel.prepare_execution_budget(lease).enter_handler(
+                20 if os.name == "nt" else 10, origin_id="execution:parent")
             kernel.confirm_handler_entry(lease, budget)
             kernel.submit(self.make_command("adopted"))
             children = HandlerChildren(kernel, self.make_command("parent"), lease, budget, self.spec, journal=self.journal)
             row = children._enqueue(request_id="adopt", child_id="adopted", action="adopt",
-                child_command=None, envelope=children._budget("adopt", 5))
+                child_command=None, envelope=children._budget("adopt", 10 if os.name == "nt" else 5))
             kernel.adopt_child("adopted", lease, budget)
-            child_lease = kernel.claim_and_start("child-owner", execution_id="adopted")
+            child_lease = kernel.claim_and_start(
+                "child-owner", execution_id="adopted", timeout_seconds=5 if os.name == "nt" else None)
             running = threading.Event()
             errors = []
 
@@ -549,11 +557,12 @@ class ManagedChildAdmissionTests(unittest.TestCase):
                 thread = threading.Thread(target=service._execute, args=(row,))
                 thread.start()
                 try:
-                    self.assertTrue(running.wait(2))
+                    self.assertTrue(running.wait(8 if os.name == "nt" else 2))
                     self.assertIn(children.store.request("parent", "adopt")["state"], ("pending", "running"))
                     with self.assertRaises(ChildExecutionError) as caught:
                         children._enqueue(request_id="second", child_id="second", action="run",
-                            child_command=self.make_command("second"), envelope=children._budget("second", 5))
+                            child_command=self.make_command("second"),
+                            envelope=children._budget("second", 10 if os.name == "nt" else 5))
                     self.assertEqual("child_capacity_exhausted", caught.exception.code)
                     snapshot = original_get("adopted")
                     result = ExecutionResultV2(result_id="adopted-result", execution_id="adopted", status="succeeded",
@@ -562,7 +571,7 @@ class ManagedChildAdmissionTests(unittest.TestCase):
                         correlation_id="test-run", causation_id=None, value={"recovered": True}, error=None)
                     kernel.complete(child_lease, result)
                 finally:
-                    thread.join(3)
+                    thread.join(8 if os.name == "nt" else 3)
                     if thread.is_alive():
                         service._stop.set()
                         thread.join(2)

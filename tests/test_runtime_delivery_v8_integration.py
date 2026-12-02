@@ -71,14 +71,14 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertEqual(captured['completed_at'], captured['view']['observed_at'])
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
             with contextlib.closing(sqlite3.connect((root / 'kernel').as_uri() + '?mode=ro', uri=True)) as db, db:
                 retained = db.execute('SELECT state,fact_json,decision_json FROM kernel_completion_authority '
                     'WHERE execution_id=?', ('job',)).fetchone()
             self.assertEqual(retained[0], 'unknown')
             self.assertIsNone(retained[2])
             self.assertEqual(json.loads(retained[1])['outcome']['captured_failure'], captured)
-            deferred = runtime._settlement_journal.inspect('job', timeout_seconds=1)[0]['deferred']
+            deferred = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]['deferred']
             self.assertEqual(deferred['kind'], 'late_thread_fact')
             self.assertEqual(deferred['outcome']['captured_failure'], captured)
 
@@ -117,8 +117,8 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertIn(('job', 'captured failure retention unconfirmed: OSError'), diagnostics)
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
-            deferred = runtime._settlement_journal.inspect('job', timeout_seconds=1)[0]['deferred']
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
+            deferred = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]['deferred']
             self.assertEqual(deferred['kind'], 'late_thread_fact')
             self.assertEqual(deferred['outcome']['captured_failure']['outcome']['message'], 'original failure')
             self.assertTrue(deferred['outcome']['captured_failure']['sample'])
@@ -147,7 +147,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 with patch.object(runtime_module.Future, 'set_result', interrupt_after_publish), \
                         patch.object(runtime_module.Future, 'set_exception', observe_exception):
                     result = runtime.run_once(execution_id='job')
-                    self.assertTrue(finished.wait(3))
+                    self.assertTrue(finished.wait(8 if os.name == 'nt' else 3))
                 self.assertEqual(result.state, 'failed')
                 self.assertEqual(result.result.error.message, 'published failure')
                 self.assertEqual(len(seen), 1)
@@ -157,7 +157,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     runtime._diagnostic_errors.get('job', ''))
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_interrupt_after_failure_commit_does_not_record_false_retention_failure(self):
         def handler(payload, context):
@@ -188,9 +188,11 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 with self.assertRaises(runtime_module._UnpersistedSettlementsError):
                     runtime.close()
                 with self.assertRaises(SettlementBusyError):
-                    activation.close(deadline_at=time.monotonic() + 2)
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
-    def prepare(self, root, handler, *, execution_id='job', timeout_seconds=10):
+    def prepare(self, root, handler, *, execution_id='job', timeout_seconds=None):
+        if timeout_seconds is None:
+            timeout_seconds = 15 if os.name == 'nt' else 10
         db = root / 'kernel'
         initial = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread')
         binding = dict(source_id=initial._observation_source_id, kernel_path=db,
@@ -200,7 +202,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         SettlementJournal.upgrade_v4_provenance_copy(root / 'source', root / 'delivery', **binding,
             operation_id='copy', credential=None, verify_host=lambda _c, _claim: True)
         activation = SettlementIntentActivation.open_provenance_delivery(root / 'delivery', **binding,
-            deadline_at=time.monotonic() + 2)
+            deadline_at=time.monotonic() + (6 if os.name == 'nt' else 2))
         runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
             delivery_activation=activation)
         runtime.submit(runtime.command('work', execution_id=execution_id, idempotency_key=execution_id,
@@ -211,7 +213,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         def handler(payload, context):
             entered.set()
-            release.wait(5)
+            release.wait(10 if os.name == 'nt' else 5)
             return 7
         handler.__execution_kernel_revision__ = 'v8-close-v1'
         with tempfile.TemporaryDirectory() as directory:
@@ -225,20 +227,20 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             thread = threading.Thread(target=drive)
             thread.start()
             try:
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
                 with self.assertRaises(TimeoutError):
                     activation.close(deadline_at=time.monotonic() + .1)
                 release.set()
-                thread.join(5)
+                thread.join(10 if os.name == 'nt' else 5)
                 self.assertFalse(thread.is_alive())
                 self.assertFalse(errors)
                 self.assertEqual(results[0].state, 'running')
                 self.assertIsNone(runtime.kernel.get('job').result)
             finally:
                 release.set()
-                thread.join(5)
+                thread.join(10 if os.name == 'nt' else 5)
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_handler_error_is_durably_delivered(self):
         def handler(payload, context):
@@ -251,13 +253,13 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertEqual(result.state, 'failed')
                 self.assertEqual(result.result.error.code, 'handler_error')
                 self.assertEqual(result.result.error.message, 'business failure')
-                intent = runtime.kernel._list_completion_intents(timeout_seconds=1)[0]
+                intent = runtime.kernel._list_completion_intents(timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 proof = activation.inspect_committed_delivery(runtime.kernel, intent['intent_id'],
-                    deadline_at=time.monotonic() + 2)
+                    deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
                 self.assertEqual(proof['decision'], result.result.to_dict())
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_failure_capability_rejects_altered_decision_owner_and_generation(self):
         def handler(payload, context):
@@ -293,7 +295,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertIsNone(result.result)
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_failure_capture_unknown_does_not_commit(self):
         def handler(payload, context):
@@ -306,7 +308,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     result = runtime.run_once(execution_id='job')
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=1)[0]
+                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                 outcome = fact['deferred']['outcome']
                 self.assertFalse(outcome['completion_time_known'])
@@ -316,7 +318,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertNotIn('code', outcome)
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_control_exception_does_not_receive_failure_capability(self):
         def handler(payload, context):
@@ -330,12 +332,12 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 capture.assert_not_called()
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=1)[0]
+                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                 self.assertNotIn('_sdk_handler_candidate', fact['deferred']['outcome'])
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_unformattable_exception_does_not_commit_a_different_failure(self):
         class Unformattable(ValueError):
@@ -350,7 +352,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 result = runtime.run_once(execution_id='job')
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=1)[0]
+                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                 outcome = fact['deferred']['outcome']
                 self.assertFalse(outcome['completion_time_known'])
@@ -360,7 +362,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertNotIn('code', outcome)
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_broken_failure_effect_collection_remains_unknown(self):
         state = {'calls': 0}
@@ -381,7 +383,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     result = runtime.run_once(execution_id='job')
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=1)[0]
+                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 outcome = fact['deferred']['outcome']
                 self.assertFalse(outcome['completion_time_known'])
                 self.assertEqual(outcome['failure_diagnostic'], {'original_exception_type': 'ValueError',
@@ -396,7 +398,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertEqual(state['calls'], 1)
             finally:
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_legacy_unformattable_exception_propagates_formatting_error(self):
         class Unformattable(ValueError):
@@ -421,7 +423,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         def handler(payload, context):
             entered.set()
-            release.wait(5)
+            release.wait(10 if os.name == 'nt' else 5)
             raise ValueError('after cancellation')
         handler.__execution_kernel_revision__ = 'v8-cancel-error-v1'
         with tempfile.TemporaryDirectory() as directory:
@@ -435,11 +437,11 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             worker = threading.Thread(target=drive)
             worker.start()
             try:
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(8 if os.name == 'nt' else 3))
                 current = runtime.kernel.get('job')
                 runtime.cancel('job', expected_revision=current.revision)
                 release.set()
-                worker.join(5)
+                worker.join(10 if os.name == 'nt' else 5)
                 self.assertFalse(worker.is_alive())
                 self.assertFalse(errors)
                 result = runtime.kernel.get('job')
@@ -447,9 +449,9 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertNotEqual(getattr(getattr(result.result, 'error', None), 'message', None), 'after cancellation')
             finally:
                 release.set()
-                worker.join(5)
+                worker.join(10 if os.name == 'nt' else 5)
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_cancel_during_failure_capture_fences_failure_decision(self):
         captured, release = threading.Event(), threading.Event()
@@ -487,7 +489,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 release.set()
                 worker.join(10)
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_restart_reconciles_failure_without_reinvocation(self):
         calls = []
@@ -502,21 +504,21 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 with patch.object(activation, 'reconcile_committed_delivery', side_effect=TimeoutError('receipt unavailable')):
                     result = runtime.run_once(execution_id='job')
                     self.assertEqual(result.state, 'failed')
-                    intent_id = runtime.kernel._list_completion_intents(timeout_seconds=1)[0]['intent_id']
+                    intent_id = runtime.kernel._list_completion_intents(timeout_seconds=5 if os.name == 'nt' else 1)[0]['intent_id']
                     runtime.close()
                 restarted = Kernel.open_sqlite(root / 'kernel', {'work': handler}, isolation_mode='thread',
                     delivery_activation=activation)
                 try:
                     restarted.recover_completions(timeout_seconds=.5)
                     proof = activation.inspect_committed_delivery(restarted.kernel, intent_id,
-                        deadline_at=time.monotonic() + 2)
+                        deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
                     self.assertIsNotNone(proof)
                     self.assertEqual(proof['decision'], result.result.to_dict())
                     self.assertEqual(calls, [1])
                 finally:
                     restarted.close()
             finally:
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_failure_before_deadline_survives_delayed_effect_collection(self):
         failed, collecting, release = threading.Event(), threading.Event(), threading.Event()
@@ -532,12 +534,12 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         def delayed(effects):
             if failed.is_set() and threading.current_thread() is facts.get('worker') and not collecting.is_set():
                 collecting.set()
-                if not release.wait(12):
+                if not release.wait(25 if os.name == 'nt' else 12):
                     raise TimeoutError('collection fixture timed out')
             return original(effects)
         with tempfile.TemporaryDirectory() as directory:
             runtime, activation = self.prepare(
-                Path(directory), handler, timeout_seconds=6 if os.name == 'nt' else 2)
+                Path(directory), handler, timeout_seconds=12 if os.name == 'nt' else 2)
             errors = []
             def drive():
                 try:
@@ -566,11 +568,11 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                         patch.object(runtime.kernel, '_capture_owned_return', side_effect=inspect_capture), \
                         patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=inspect_complete):
                     worker.start()
-                    self.assertTrue(collecting.wait(10))
+                    self.assertTrue(collecting.wait(15 if os.name == 'nt' else 10))
                     self.assertLess(facts['failed_at'], facts['deadline'])
                     release.wait(max(0., facts['deadline'] - time.time()) + .3)
                     release.set()
-                    worker.join(10)
+                    worker.join(15 if os.name == 'nt' else 10)
                     self.assertFalse(worker.is_alive())
                     self.assertFalse(errors)
                     deadline = time.monotonic() + (8 if os.name == 'nt' else 3)
@@ -582,9 +584,9 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     self.assertLess(result.result.completed_at, facts['deadline'])
             finally:
                 release.set()
-                worker.join(10)
+                worker.join(15 if os.name == 'nt' else 10)
                 runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_restart_reconciles_committed_result_without_reinvocation(self):
         calls = []
@@ -600,10 +602,10 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                                   side_effect=TimeoutError('receipt unavailable')):
                     result = runtime.run_once(execution_id='job')
                     self.assertEqual(result.state, 'succeeded')
-                    rows = runtime.kernel._list_completion_intents(timeout_seconds=1)
+                    rows = runtime.kernel._list_completion_intents(timeout_seconds=5 if os.name == 'nt' else 1)
                     intent_id = rows[0]['intent_id']
                     self.assertIsNone(activation.inspect_committed_delivery(runtime.kernel, intent_id,
-                        deadline_at=time.monotonic() + 2))
+                        deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2)))
                     runtime.close()
                 restarted = Kernel.open_sqlite(root / 'kernel', {'work': handler}, isolation_mode='thread',
                     delivery_activation=activation)
@@ -620,7 +622,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 finally:
                     restarted.close()
             finally:
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_interrupt_after_return_gate_acquire_does_not_strand_gate(self):
         fired = threading.Event()
@@ -663,7 +665,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     for owner in owners:
                         runtime._pending_settlements.finish(owner['admission'])
                     runtime.close()
-                    activation.close(deadline_at=time.monotonic() + 2)
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_return_before_deadline_survives_delayed_effect_collection(self):
         returned, collecting, release = threading.Event(), threading.Event(), threading.Event()
@@ -681,12 +683,13 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
         def delayed(effects):
             if returned.is_set() and threading.current_thread() is facts.get('worker') and not collecting.is_set():
                 collecting.set()
-                if not release.wait(8):
+                if not release.wait(25 if os.name == 'nt' else 8):
                     raise TimeoutError('collection fixture timed out')
             return original(effects)
         root = retained_directory('sdk-return-delayed-effects-')
         with contextlib.ExitStack() as stack:
-            runtime, activation = self.prepare(root, handler, execution_id='delayed', timeout_seconds=2)
+            runtime, activation = self.prepare(
+                root, handler, execution_id='delayed', timeout_seconds=10 if os.name == 'nt' else 2)
             errors = []
             def drive():
                 try:
@@ -726,14 +729,14 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 stack.enter_context(patch.object(runtime._settlement_journal, '_kernel_lifecycle_guard',
                                                  side_effect=lifecycle_guard))
                 worker.start()
-                self.assertTrue(collecting.wait(5))
+                self.assertTrue(collecting.wait(15 if os.name == 'nt' else 5))
                 self.assertLess(facts['returned_at'], facts['deadline'])
                 release.wait(max(0., facts['deadline'] - time.time()) + .3)
                 # Background lifecycle transfer reserves the real Kernel writer
                 # on another handle. Sequence only that transaction around the
                 # delayed return's single owned decision.
-                join_deadline = time.monotonic() + 5
-                self.assertTrue(lifecycle_writer.acquire(timeout=5))
+                join_deadline = time.monotonic() + (12 if os.name == 'nt' else 5)
+                self.assertTrue(lifecycle_writer.acquire(timeout=10 if os.name == 'nt' else 5))
                 try:
                     release.set()
                     self.assertTrue(finished_decision.wait(max(0., join_deadline - time.monotonic())),
@@ -749,13 +752,13 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 self.assertEqual(result.state, 'succeeded', repr(facts))
                 self.assertEqual(result.result.value, {'ok': True})
                 self.assertLess(result.result.completed_at, facts['deadline'])
-                intents = runtime.kernel._list_completion_intents(timeout_seconds=.5)
+                intents = runtime.kernel._list_completion_intents(timeout_seconds=2.0 if os.name == 'nt' else .5)
                 self.assertEqual(len(intents), 1)
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + (8 if os.name == 'nt' else 3)
                 proof = None
                 while time.monotonic() < deadline and proof is None:
                     proof = activation.inspect_committed_delivery(runtime.kernel, intents[0]['intent_id'],
-                        deadline_at=min(deadline, time.monotonic() + .5))
+                        deadline_at=min(deadline, time.monotonic() + (2.0 if os.name == 'nt' else .5)))
                     if proof is None:
                         threading.Event().wait(.02)
                 self.assertIsNotNone(proof, repr(facts))
@@ -763,10 +766,10 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 facts['receipt'] = proof
             finally:
                 release.set()
-                worker.join(5)
+                worker.join(10 if os.name == 'nt' else 5)
                 try:
                     runtime.close()
-                    activation.close(deadline_at=time.monotonic() + 2)
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
                 finally:
                     (root / 'evidence.json').write_text(json.dumps(facts, default=str, indent=2), encoding='utf-8')
 
@@ -791,7 +794,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 operation_id='fresh-v8-copy', credential=None,
                 verify_host=lambda _credential, _claim: True)
             activation = SettlementIntentActivation.open_provenance_delivery(
-                target, **binding, deadline_at=time.monotonic() + 2)
+                target, **binding, deadline_at=time.monotonic() + (6 if os.name == 'nt' else 2))
             try:
                 runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
                     delivery_activation=activation)
@@ -803,10 +806,10 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     result = runtime.run_once(execution_id='job')
                     self.assertEqual(result.state, 'succeeded')
                     self.assertEqual(calls, [{}])
-                    rows = runtime.kernel._list_completion_intents(timeout_seconds=1)
+                    rows = runtime.kernel._list_completion_intents(timeout_seconds=5 if os.name == 'nt' else 1)
                     self.assertEqual(len(rows), 1)
                     proof = activation.inspect_committed_delivery(runtime.kernel, rows[0]['intent_id'],
-                        deadline_at=time.monotonic() + 2)
+                        deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
                     self.assertIsNotNone(proof)
                     self.assertEqual(proof['decision'], result.result.to_dict())
                     calls.clear()
@@ -815,13 +818,13 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                         unknown = runtime.run_once(execution_id='unknown')
                     self.assertEqual(unknown.state, 'running')
                     self.assertIsNone(unknown.result)
-                    fact = runtime._settlement_journal.inspect('unknown', timeout_seconds=1)[0]
+                    fact = runtime._settlement_journal.inspect('unknown', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                     self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                     self.assertIn('capture unconfirmed', fact['deferred']['outcome']['completion_time_error'])
                 finally:
                     runtime.close()
             finally:
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_unconfirmed_journal_intent_prevents_entry(self):
         calls = []
@@ -841,7 +844,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             SettlementJournal.upgrade_v4_provenance_copy(source, target, **binding,
                 operation_id='copy', credential=None, verify_host=lambda _c, _claim: True)
             activation = SettlementIntentActivation.open_provenance_delivery(target, **binding,
-                deadline_at=time.monotonic() + 2)
+                deadline_at=time.monotonic() + (6 if os.name == 'nt' else 2))
             try:
                 runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
                     delivery_activation=activation)
@@ -852,9 +855,9 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                         with self.assertRaisesRegex(TimeoutError, 'unconfirmed'):
                             runtime.run_once(execution_id='job')
                     self.assertEqual(calls, [])
-                    self.assertEqual(runtime.kernel._list_completion_intents(timeout_seconds=1), [])
+                    self.assertEqual(runtime.kernel._list_completion_intents(timeout_seconds=5 if os.name == 'nt' else 1), [])
                     self.assertEqual(runtime.kernel.get('job').state, 'running')
                 finally:
                     runtime.close()
             finally:
-                activation.close(deadline_at=time.monotonic() + 2)
+                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))

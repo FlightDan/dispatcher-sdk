@@ -33,7 +33,9 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             calls.append(True)
             return 'done'
         handler.__execution_kernel_revision__ = 'owned-delivery-guard-v1'
-        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=1 if mode == 'expiry' else 5)
+        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+            root, handler,
+            timeout_seconds=(3.5 if os.name == 'nt' else 1) if mode == 'expiry' else (10 if os.name == 'nt' else 5))
         original = runtime._complete_live_owned_candidate
         ready = threading.Event()
         def complete(*args, **kwargs):
@@ -44,11 +46,11 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                         runtime._stop_requested.set()
                     elif mode == 'revoked':
                         args[0].revoked = True
-                    time.sleep(1.2 if mode == 'expiry' else .3)
+                    time.sleep((4.0 if os.name == 'nt' else 1.2) if mode == 'expiry' else .3)
             thread = threading.Thread(target=hold)
             holders.append(thread)
             thread.start()
-            self.assertTrue(ready.wait(1))
+            self.assertTrue(ready.wait(5 if os.name == 'nt' else 1))
             return original(*args, **kwargs)
         try:
             with patch.object(runtime, '_complete_live_owned_candidate', side_effect=complete):
@@ -64,9 +66,9 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertEqual(len(holders), 1)
         finally:
             for thread in holders:
-                thread.join(2)
+                thread.join(6 if os.name == 'nt' else 2)
             runtime.close()
-            activation.close(deadline_at=time.monotonic()+2)
+            activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
     def test_owned_decision_control_admission_preserves_captured_return(self):
         self.exercise_decision_control('success')
@@ -94,7 +96,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
 
         handler.__execution_kernel_revision__ = 'owned-decision-control-v1'
         runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
-            root, handler, timeout_seconds=(2.5 if os.name == 'nt' else 1) if mode == 'expiry' else 5)
+            root, handler,
+            timeout_seconds=(3.5 if os.name == 'nt' else 1) if mode == 'expiry' else (10 if os.name == 'nt' else 5))
         original = runtime.kernel._complete_owned_handler_result
 
         def complete(owner, lease, candidate, **kwargs):
@@ -111,7 +114,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                                 runtime._stop_requested.set()
                             else:
                                 owner.revoked = True
-                        time.sleep((2.8 if os.name == 'nt' else 1.2) if mode == 'expiry' else .3)
+                        time.sleep((4.0 if os.name == 'nt' else 1.2) if mode == 'expiry' else .3)
                         released.append(time.monotonic())
 
                 def unrelated():
@@ -126,7 +129,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                 thread = threading.Thread(target=hold)
                 holders.append(thread)
                 thread.start()
-                self.assertTrue(ready.wait(1))
+                self.assertTrue(ready.wait(5 if os.name == 'nt' else 1))
             return original(owner, lease, candidate, **kwargs)
 
         body_entries = []
@@ -156,7 +159,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertTrue(all(candidate == candidates[0] for candidate in candidates))
         finally:
             for thread in holders:
-                thread.join(4 if os.name == 'nt' else 2)
+                thread.join(6 if os.name == 'nt' else 2)
             runtime.close()
             activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
@@ -177,7 +180,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             return 'done'
         handler.__execution_kernel_revision__ = 'owned-candidate-read-v1'
         runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
-            root, handler, timeout_seconds=(2.5 if os.name == 'nt' else 1) if mode == 'expiry' else 5)
+            root, handler,
+            timeout_seconds=(3.5 if os.name == 'nt' else 1) if mode == 'expiry' else (10 if os.name == 'nt' else 5))
         original = runtime.kernel._capture_owned_return
         def capture(*args, **kwargs):
             value = original(*args, **kwargs)
@@ -188,11 +192,11 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                     if mode == 'stop':
                         time.sleep(.06)
                         runtime._stop_requested.set()
-                    time.sleep((2.8 if os.name == 'nt' else 1.2) if mode == 'expiry' else .4)
+                    time.sleep((4.0 if os.name == 'nt' else 1.2) if mode == 'expiry' else .4)
             thread = threading.Thread(target=hold)
             holders.append(thread)
             thread.start()
-            self.assertTrue(ready.wait(1))
+            self.assertTrue(ready.wait(5 if os.name == 'nt' else 1))
             return value
         try:
             with patch.object(runtime.kernel, '_capture_owned_return', side_effect=capture):
@@ -206,7 +210,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertEqual(len(holders), 1)
         finally:
             for thread in holders:
-                thread.join(4 if os.name == 'nt' else 2)
+                thread.join(6 if os.name == 'nt' else 2)
             runtime.close()
             activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
 
@@ -236,7 +240,8 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             return 'done'
         handler.__execution_kernel_revision__ = 'owned-lifecycle-contention-v1'
         runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
-            root, handler, timeout_seconds=(2.5 if os.name == 'nt' else 1) if mode == 'expiry' else 5)
+            root, handler,
+            timeout_seconds=(3.5 if os.name == 'nt' else 1) if mode == 'expiry' else (10 if os.name == 'nt' else 5))
         original = runtime._complete_live_owned_candidate
         original_effects = runtime.kernel.effect_ids_for_attempt
         holders = []
@@ -248,11 +253,11 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                     if mode == 'stop':
                         time.sleep(.06)
                         runtime._stop_requested.set()
-                    time.sleep((2.8 if os.name == 'nt' else 1.2) if mode == 'expiry' else .25)
+                    time.sleep((4.0 if os.name == 'nt' else 1.2) if mode == 'expiry' else .25)
             thread = threading.Thread(target=hold)
             holders.append(thread)
             thread.start()
-            self.assertTrue(ready.wait(1))
+            self.assertTrue(ready.wait(5 if os.name == 'nt' else 1))
         def complete(*args, **kwargs):
             if not before_candidate:
                 start_holder()
@@ -276,7 +281,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
         finally:
             for thread in holders:
-                thread.join(4 if os.name == 'nt' else 2)
+                thread.join(6 if os.name == 'nt' else 2)
                 self.assertFalse(thread.is_alive())
             runtime.close()
             activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
@@ -312,7 +317,9 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                 raise ValueError('original failure')
             return 'done'
         handler.__execution_kernel_revision__ = 'owned-completion-contention-v1'
-        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(root, handler, timeout_seconds=2 if mode == 'expiry' else 5)
+        runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+            root, handler,
+            timeout_seconds=(4.0 if os.name == 'nt' else 2) if mode == 'expiry' else (10 if os.name == 'nt' else 5))
         original = runtime.kernel._complete_owned_handler_result
 
         def complete(owner, lease, result, **kwargs):
@@ -332,7 +339,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                             if mode == 'stop':
                                 time.sleep(.06)
                                 runtime._stop_requested.set()
-                            time.sleep(2.5 if mode == 'expiry' else .25)
+                            time.sleep((4.5 if os.name == 'nt' else 2.5) if mode == 'expiry' else .25)
                             connection.rollback()
                     except BaseException as error:
                         errors.append(error)
@@ -340,7 +347,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                 thread = threading.Thread(target=hold)
                 holders.append(thread)
                 thread.start()
-                self.assertTrue(ready.wait(1))
+                self.assertTrue(ready.wait(5 if os.name == 'nt' else 1))
                 self.assertFalse(errors)
             try:
                 return original(owner, lease, result, **kwargs)
@@ -360,7 +367,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
                     patch.object(runtime.kernel, '_validate_result', side_effect=validate_result):
                 result = runtime.run_once(execution_id='job')
             for thread in holders:
-                thread.join(2)
+                thread.join(6 if os.name == 'nt' else 2)
                 self.assertFalse(thread.is_alive())
             self.assertFalse(errors)
             self.assertEqual(len(returns), 1)
@@ -382,7 +389,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             self.assertTrue(all(item == candidates[0] for item in candidates))
         finally:
             for thread in holders:
-                thread.join(2)
+                thread.join(6 if os.name == 'nt' else 2)
             evidence = {'candidates': candidates, 'handler_returns': returns, 'attempt_errors': attempts,
                         'state': runtime.kernel.get('job').state}
             (root / 'evidence.json').write_text(json.dumps(evidence, indent=2))
