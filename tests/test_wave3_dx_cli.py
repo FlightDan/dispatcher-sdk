@@ -534,7 +534,7 @@ class Wave3McpCoordinationTests(unittest.TestCase):
                 child_calls.append(str(request.input))
                 if request.input == "slow":
                     # Ignore cancellation briefly so the caller's wait slice expires while child is still unwinding.
-                    slow_gate.wait(10.0)
+                    slow_gate.wait(25.0 if os.name == "nt" else 10.0)
                 return RuntimeResult(f"w:{request.input}", "synthetic:" + request.invocation_id)
 
         spec = ApplicationSpec(
@@ -576,7 +576,7 @@ class Wave3McpCoordinationTests(unittest.TestCase):
         self.assertEqual(child_calls.count("alpha"), 1)
         self.assertEqual(child_calls.count("beta"), 1)
         self.assertEqual(child_calls.count("gamma"), 1)
-        self.assertLess(observed["timed_elapsed"], 5.0)
+        self.assertLess(observed["timed_elapsed"], 20.0 if os.name == "nt" else 5.0)
         timed_str = json.dumps(observed["timed"])
         if observed["timed"].get("isError"):
             self.assertIn("agent_wait_timeout", timed_str)

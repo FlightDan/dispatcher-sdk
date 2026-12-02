@@ -338,17 +338,17 @@ except BaseException as error:
     def test_delayed_cancellation_notes_keep_capture_order_after_reopen(self):
         captured = time.time() - 20
         requested = self.journal.note(lease(), "cancellation_requested",
-            {"captured_at": captured, "observed_at": captured + 5})
+            {"captured_at": captured, "observed_at": captured + 5}, timeout_seconds=1)
         authority = self.journal.note(lease(), "cancellation_authority_revoked",
-            {"captured_at": captured + 1})
+            {"captured_at": captured + 1}, timeout_seconds=1)
         cleanup = self.journal.note(lease(), "process_cleanup",
-            {"state": "confirmed", "captured_at": captured + 2})
-        legacy = self.journal.note(lease(), "legacy_phase", {"state": "confirmed"})
+            {"state": "confirmed", "captured_at": captured + 2}, timeout_seconds=1)
+        legacy = self.journal.note(lease(), "legacy_phase", {"state": "confirmed"}, timeout_seconds=1)
         reopened = SettlementJournal.open_readonly(self.path,
-            source_id="store-original", kernel_path=self.kernel_path)
+            source_id="store-original", kernel_path=self.kernel_path, timeout_seconds=1)
         report = {"identity": {"attempt": 1, "fence": 1}, "complete": True,
             "processes": [{"process_id": "worker", "state": "alive"}]}
-        merge_diagnostic_notes(report, reopened.inspect_notes("execution"), process_freshness=3)
+        merge_diagnostic_notes(report, reopened.inspect_notes("execution", timeout_seconds=1), process_freshness=3)
         phases = {item["phase"]: item for item in report["phases"]}
         for phase, receipt, expected in (
             ("cancellation_requested", requested, captured),
@@ -365,9 +365,9 @@ except BaseException as error:
     def test_delayed_entry_note_does_not_make_old_process_observation_fresh(self):
         captured = time.time() - 20
         receipt = self.journal.note(lease(), "handler_entered",
-            {"worker_pid": os.getpid(), "observed_at": captured})
+            {"worker_pid": os.getpid(), "observed_at": captured}, timeout_seconds=1)
         report = {"identity": {"attempt": 1, "fence": 1}, "complete": True}
-        merge_diagnostic_notes(report, self.journal.inspect_notes("execution"), process_freshness=3)
+        merge_diagnostic_notes(report, self.journal.inspect_notes("execution", timeout_seconds=1), process_freshness=3)
         process = report["processes"][0]
         self.assertEqual("unknown", process["state"])
         self.assertEqual("process_observation_stale", process["unknown_reason"])
@@ -377,14 +377,14 @@ except BaseException as error:
     def test_cleanup_note_updates_synthesized_worker_publication_time(self):
         captured = time.time() - 20
         entry = self.journal.note(lease(), "handler_entered",
-            {"worker_pid": os.getpid(), "observed_at": captured})
+            {"worker_pid": os.getpid(), "observed_at": captured}, timeout_seconds=1)
         cleanup = self.journal.note(lease(), "process_cleanup",
             {"state": "confirmed", "source": "runtime_supervisor_reaped",
-             "captured_at": captured + 5})
+             "captured_at": captured + 5}, timeout_seconds=1)
         self.journal.note(lease(2, 2), "process_cleanup",
-            {"state": "confirmed", "captured_at": captured + 10})
+            {"state": "confirmed", "captured_at": captured + 10}, timeout_seconds=1)
         report = {"identity": {"attempt": 1, "fence": 1}, "complete": True}
-        merge_diagnostic_notes(report, self.journal.inspect_notes("execution"), process_freshness=3)
+        merge_diagnostic_notes(report, self.journal.inspect_notes("execution", timeout_seconds=1), process_freshness=3)
         worker = report["processes"][0]
         self.assertEqual("exited", worker["state"])
         self.assertEqual(captured + 5, worker["observed_at"])

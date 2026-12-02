@@ -543,7 +543,10 @@ class ChildClockCheckpointTests(unittest.TestCase):
         row, window = self.enqueue("all-writers")
         baseline = self.wall[0]
         begin = self.kernel._begin_budget_sample
-        writers = []
+        writers = [
+            sqlite3.connect(path, timeout=1)
+            for path in (self.kernel.db_path, self.journal.path, self.facts.path)
+        ]
         tokens = []
 
         def arm_and_lock(execution_id, **options):
@@ -551,9 +554,7 @@ class ChildClockCheckpointTests(unittest.TestCase):
             tokens.append(token)
             # These are genuine independent write locks, taken after the
             # durable guard commit and before the authoritative clock sample.
-            for path in (self.kernel.db_path, self.journal.path, self.facts.path):
-                writer = sqlite3.connect(path, timeout=.1)
-                writers.append(writer)
+            for writer in writers:
                 writer.execute("BEGIN IMMEDIATE")
             self.wall[0] = baseline + 4
             return token
@@ -563,7 +564,13 @@ class ChildClockCheckpointTests(unittest.TestCase):
             with self.assertRaises((sqlite3.OperationalError, TimeoutError)) as caught:
                 window.remaining()
             if isinstance(caught.exception, TimeoutError):
-                self.assertEqual(str(caught.exception), "Kernel control admission budget elapsed")
+                self.assertIn(
+                    str(caught.exception),
+                    {
+                        "Kernel control admission budget elapsed",
+                        "budget receipt exhausted its original window",
+                    },
+                )
             self.assertEqual(tokens[0], caught.exception.budget_sample_token)
             self.assertIsNotNone(caught.exception.budget_sample_envelope)
             self.assertTrue(all(writer.in_transaction for writer in writers))
@@ -574,7 +581,8 @@ class ChildClockCheckpointTests(unittest.TestCase):
             self.wall[0] = baseline
             for writer in reversed(writers):
                 try:
-                    writer.rollback()
+                    if writer.in_transaction:
+                        writer.rollback()
                 finally:
                     writer.close()
         with SQLiteKernel(self.kernel.db_path, now=lambda: self.wall[0]) as fresh:

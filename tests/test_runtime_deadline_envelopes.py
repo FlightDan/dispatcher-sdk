@@ -1465,7 +1465,19 @@ _process_runtime._capture_budget_floor = _observe_capture
                     self.assertEqual((child_id, final_child.attempt, final_child.fence),
                         (child_native["lease"]["execution_id"], child_native["lease"]["attempt"],
                          child_native["lease"]["fence"]))
-                    self.assertEqual("confirmed", child_native["outcome"]["budget_checkpoint"]["state"])
+                    checkpoint = child_native["outcome"]["budget_checkpoint"]
+                    checkpoint_items = (
+                        (checkpoint,)
+                        if "state" in checkpoint
+                        else tuple(
+                            item
+                            for item in (checkpoint.get("parent"), checkpoint.get("supervisor"))
+                            if item is not None
+                        )
+                    )
+                    self.assertTrue(checkpoint_items, checkpoint)
+                    for item in checkpoint_items:
+                        self.assertEqual("confirmed", item["state"], checkpoint)
                     self.assertEqual("cancelled", final_child.result.status)
                     self.assertEqual("parent authority revoked", final_child.result.error.message)
                     preserved_winner = maintenance_read(

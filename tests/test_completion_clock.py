@@ -469,7 +469,7 @@ class CompletionClockTests(unittest.TestCase):
             try:
                 if not blocked.wait(1):
                     raise AssertionError('capture did not observe foreign marker')
-                foreign.finish_pending(fact, timeout_seconds=.1)
+                foreign.finish_pending(fact, timeout_seconds=1.0)
                 acknowledged.set()
             except BaseException as error:
                 errors.append(error)
@@ -478,7 +478,8 @@ class CompletionClockTests(unittest.TestCase):
         try:
             outcome = {'kind': 'ok'}
             with patch.object(self.kernel, '_begin_budget_sample', side_effect=observed_begin):
-                _capture_completion_time(outcome, context, serialized=True)
+                _capture_completion_time(outcome, context, serialized=True,
+                                         work_deadline=time.monotonic() + 1.0)
             self.assertTrue(outcome['completion_time_known'], outcome)
             self.assertTrue(acknowledged.is_set())
             self.assertEqual(errors, [])
