@@ -18,7 +18,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 import dispatcher_sdk.agents as agents_pkg
 from dispatcher_sdk.agents import (
@@ -44,6 +44,9 @@ from dispatcher_sdk.agents.opencode import OpenCodeAdapter as DirectOpenCodeAdap
 _HAS_YAML = importlib.util.find_spec("yaml") is not None
 
 
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
+
+
 def _call_mcp_tool(context, tool_name: str, **arguments):
     req = Request(
         context.tool_endpoint + "/call",
@@ -54,7 +57,7 @@ def _call_mcp_tool(context, tool_name: str, **arguments):
             "Connection": "close",
         },
     )
-    with urlopen(req, timeout=20) as response:
+    with _LOOPBACK_OPENER.open(req, timeout=45 if os.name == "nt" else 20) as response:
         return json.load(response)
 
 

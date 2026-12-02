@@ -371,6 +371,12 @@ def _retry(window: _RetryWindow, operation, *, kernel=None, store=None):
                         return operation()
         except Exception as exc:
             window._adopt_sample_owner(exc)
+            if (
+                last_error is not None
+                and isinstance(exc, ChildExecutionError)
+                and exc.code == "child_wait_timeout"
+            ):
+                raise last_error
             if not _transient_control_error(exc):
                 raise
             last_error = exc

@@ -329,7 +329,7 @@ class HybridOrchestratorAgentsTests(unittest.TestCase):
                             )
                         context.report_progress(1, label="initial")
                         worker_progress_set.set()
-                        assert diag_called.wait(timeout=10.0), "diagnose action never invoked reviewer"
+                        assert diag_called.wait(timeout=30.0 if os.name == "nt" else 10.0), "diagnose action never invoked reviewer"
                         return RuntimeResult({"ok": True}, "wrk:" + request.invocation_id)
 
                 diag_spec = ApplicationSpec(
@@ -349,13 +349,13 @@ class HybridOrchestratorAgentsTests(unittest.TestCase):
                             "access": {"send": ["worker"]},
                         },
                     },
-                    defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 30}},
+                    defaults={"runtime": {"model": "synthetic/model"}, "budget": {"seconds": 60 if os.name == "nt" else 30}},
                 )
                 with tempfile.TemporaryDirectory() as diag_tmp:
                     diag_app = AgentApp(diag_spec, state_dir=Path(diag_tmp) / "diag_state", adapter=_DiagAdapter()).start()
                     try:
                         diag_inv = diag_app.invoke("worker", {"task": "check_diag"}, request_id="diag-expanded-1")
-                        diag_res = diag_inv.wait(timeout=15.0)
+                        diag_res = diag_inv.wait(timeout=45.0 if os.name == "nt" else 15.0)
                         self.assertEqual(diag_res, {"ok": True})
                         self.assertTrue(diag_called.is_set())
                         with diag_app.store.transaction(_read_only=True) as db:

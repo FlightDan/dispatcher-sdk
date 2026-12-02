@@ -2712,8 +2712,10 @@ class AgentApp:
         already_owned = self._lock._is_owned()
         try:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (not already_owned and not self._lock.acquire(
-                    timeout=min(remaining, threading.TIMEOUT_MAX))):
+            if remaining <= 0:
+                raise _AgentWaitExpired('Agent wait caller deadline elapsed')
+            if not already_owned and not self._lock.acquire(
+                    timeout=min(remaining, threading.TIMEOUT_MAX)):
                 raise _AgentWaitExpired('Agent wait lock admission timed out')
             with self.runtime.kernel._caller_control_deadline(deadline), \
                     self.store._caller_control_deadline(deadline), \

@@ -121,6 +121,12 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         self._transport_initialization_started = True
         super().__init__(address, handler)
 
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
+
     def server_close(self):
         with self._admission_lock:
             self._admission_closed = True

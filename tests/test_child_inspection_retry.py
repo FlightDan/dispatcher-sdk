@@ -197,6 +197,26 @@ class ChildInspectionRetryTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertFalse(_transient_control_error(error))
 
+    def test_subtick_window_timeout_inside_retry_preserves_last_error(self):
+        window = self.window(1)
+        first_cause = TimeoutError('inspection admission budget expired')
+        first_error = InspectionBudgetExceeded('inspection timeout exceeded')
+        first_error.__cause__ = first_cause
+        attempts = 0
+
+        def step():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise first_error
+            raise ChildExecutionError('child_wait_timeout', 'child wait exhausted its inherited work window')
+
+        with self.assertRaises(InspectionBudgetExceeded) as caught:
+            _retry(window, step, store=self.store)
+        self.assertEqual(attempts, 2)
+        self.assertIs(caught.exception, first_error)
+        self.assertIs(caught.exception.__cause__, first_cause)
+
 
 if __name__ == '__main__':
     unittest.main()

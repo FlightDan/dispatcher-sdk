@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import socket
+import socketserver
 if os.name == 'nt':
     import _socket
 import secrets
@@ -79,6 +80,12 @@ class _OwnedServer(ThreadingHTTPServer):
     def __init__(self, address, handler, owner):
         self.owner = owner
         super().__init__(address, handler)
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
     def handle_error(self, request, client_address):
         pass

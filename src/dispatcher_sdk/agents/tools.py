@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socket
+import socketserver
 if os.name == "nt":
     import _socket
 import threading
@@ -95,6 +96,12 @@ class ToolServer:
             class Server(ThreadingHTTPServer):
                 daemon_threads = True
                 block_on_close = False
+
+                def server_bind(self):
+                    socketserver.TCPServer.server_bind(self)
+                    host, port = self.server_address[:2]
+                    self.server_name = str(host)
+                    self.server_port = port
 
                 def handle_error(self, request, client_address):
                     pass

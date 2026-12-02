@@ -288,6 +288,41 @@ class ProtocolTests(unittest.TestCase):
                     server._shutdown_worker.join(1)
                     self.assertFalse(server._shutdown_worker.is_alive())
 
+    def test_loopback_http_servers_never_call_getfqdn(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from dispatcher_sdk.agents import ApplicationSpec
+        from dispatcher_sdk.agents.host import AgentServer
+        from dispatcher_sdk.agents.proxy import MeteredProxy
+
+        with patch('socket.getfqdn', side_effect=AssertionError('unexpected getfqdn')):
+            try:
+                tool_server = ToolServer([{'name': 'example'}], lambda name, arguments: None, lambda: True, time.time() + 10)
+            except PermissionError as exc:
+                self.skipTest('loopback sockets unavailable: ' + str(exc))
+            try:
+                self.assertEqual(tool_server._server.server_name, '127.0.0.1')
+            finally:
+                tool_server.close()
+
+            proxy = MeteredProxy('http://127.0.0.1:9', 'secret', SimpleNamespace(), time.time() + 10)
+            try:
+                self.assertEqual(proxy._server.server_name, '127.0.0.1')
+            finally:
+                proxy.close()
+
+            spec = ApplicationSpec(
+                {'worker': {'trigger': {'mode': 'call'}}},
+                defaults={'runtime': {'model': 'synthetic/model'}},
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                host = AgentServer(spec, state_dir=os.path.join(tmp, 'state'))
+                try:
+                    self.assertEqual(host.http.server_name, '127.0.0.1')
+                finally:
+                    host.close()
+
 
 if __name__ == '__main__':
     unittest.main()

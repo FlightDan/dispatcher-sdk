@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -256,6 +257,8 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertFalse(recorder.snapshot()["complete"])
 
     def test_cumulative_batch_replay_and_old_sequences_do_not_double_count(self):
+        if os.name == "nt":
+            self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=1)
         metrics = {"stdout_bytes": {"count": 3, "first_at": 100, "last_at": 100}}
         # Match a real flusher's live WAL lifetime. Each batch still opens its
         # own connection and consumes its unchanged short write allowance.
@@ -281,6 +284,7 @@ class ObservationJournalTests(unittest.TestCase):
         return metrics
 
     def test_committed_replays_need_no_writer_clock_or_collector_activation(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         metrics = self.seed_committed_batch()
         with closing(sqlite3.connect(self.journal.path, timeout=0)) as writer:
             writer.execute("BEGIN IMMEDIATE")
@@ -395,6 +399,7 @@ class ObservationJournalTests(unittest.TestCase):
                                      metrics=metrics, captured_at=100)
 
     def test_replay_preserves_permanent_sql_and_binding_errors(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         metrics = self.seed_committed_batch()
         with closing(sqlite3.connect(self.journal.path)) as connection, connection:
             connection.execute("UPDATE obs_meta SET source_id='foreign-binding'")
@@ -411,7 +416,8 @@ class ObservationJournalTests(unittest.TestCase):
     def test_existing_writer_replay_validates_pending_schema(self):
         metrics = self.seed_committed_batch()
         existing = ObservationJournal._open_existing_writer(self.journal.path,
-            kernel_path=self.journal.kernel_path, source_id=self.journal.source_id, options=self.options)
+            kernel_path=self.journal.kernel_path, source_id=self.journal.source_id,
+            options=ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2))
         with closing(sqlite3.connect(self.journal.path)) as connection, connection:
             connection.execute("CREATE TABLE obs_unexpected(value)")
         with self.assertRaisesRegex(ObservationError, "schema differs"):
@@ -420,6 +426,7 @@ class ObservationJournalTests(unittest.TestCase):
 
     def test_replay_close_error_cannot_become_a_success_or_writer_fallback(self):
         from dispatcher_sdk.observability import journal as module
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         metrics = self.seed_committed_batch()
         original = module.sqlite3.connect
         refusal = OSError("actual read connection close failed")
