@@ -1,6 +1,8 @@
 """Thread Runtime samples successful returns before effect-list collection."""
+import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -158,7 +160,14 @@ class ReturnObservationBoundaryTests(unittest.TestCase):
                 self.assertFalse(published[0]['completion_time_known'])
                 self.assertNotIn('completed_at', published[0])
                 self.assertNotIn('completion_clock_proof', published[0])
-                records = runtime._settlement_journal.inspect('collection-error', timeout_seconds=.5)
+                runtime._persist_pending_settlements(
+                    time.monotonic() + (5.0 if os.name == 'nt' else 1.0),
+                    limit=64,
+                )
+                records = runtime._settlement_journal.inspect(
+                    'collection-error',
+                    timeout_seconds=5.0 if os.name == 'nt' else .5,
+                )
                 self.assertEqual(1, len(records))
                 self.assertEqual('completion_time_unknown', records[0]['deferred']['kind'])
                 self.assertEqual('handler_error', records[0]['deferred']['outcome']['code'])

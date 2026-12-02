@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 
@@ -19,6 +19,9 @@ def _is_transient_loopback_error(exc):
     if isinstance(exc, URLError) and isinstance(exc.reason, transient):
         return True
     return False
+
+
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
 
 def call(context, tool_name, *, app=None, invocation_id=None, **arguments):
@@ -33,8 +36,9 @@ def call(context, tool_name, *, app=None, invocation_id=None, **arguments):
     for attempt in range(attempts):
         request = Request(context.tool_endpoint + "/call", data=body, headers=headers)
         try:
-            with urlopen(request, timeout=timeout) as response:
-                return json.load(response)
+            with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
+                raw = response.read()
+            return json.loads(raw.decode("utf-8"))
         except Exception as exc:
             if attempt + 1 >= attempts or not _is_transient_loopback_error(exc):
                 raise
@@ -44,6 +48,7 @@ def call(context, tool_name, *, app=None, invocation_id=None, **arguments):
                 and invocation_id is not None
                 and arguments.get("name") in app.store.artifacts(invocation_id)
             ):
+                time.sleep(0.1)
                 return {
                     "content": [
                         {
@@ -52,7 +57,7 @@ def call(context, tool_name, *, app=None, invocation_id=None, **arguments):
                         }
                     ]
                 }
-            time.sleep(0.02)
+            time.sleep(0.05)
 
 
 def value(reply):

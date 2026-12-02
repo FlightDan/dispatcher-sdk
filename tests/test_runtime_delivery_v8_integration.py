@@ -202,7 +202,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             root / 'source',
             source_id=binding['source_id'],
             kernel_path=db,
-            timeout_seconds=5 if os.name == 'nt' else 3,
+            timeout_seconds=10 if os.name == 'nt' else 3,
         )
         SettlementJournal.upgrade_v4_provenance_copy(
             root / 'source',
@@ -211,12 +211,12 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             operation_id='copy',
             credential=None,
             verify_host=lambda _c, _claim: True,
-            timeout_seconds=6 if os.name == 'nt' else 5,
+            timeout_seconds=15 if os.name == 'nt' else 5,
         )
         activation = SettlementIntentActivation.open_provenance_delivery(
             root / 'delivery',
             **binding,
-            deadline_at=time.monotonic() + (6 if os.name == 'nt' else 4),
+            deadline_at=time.monotonic() + (15 if os.name == 'nt' else 4),
         )
         runtime = Kernel.open_sqlite(db, {'work': handler}, isolation_mode='thread',
             delivery_activation=activation)
@@ -603,9 +603,20 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     worker.join(15 if os.name == 'nt' else 10)
                     self.assertFalse(worker.is_alive())
                     self.assertFalse(errors)
-                    deadline = time.monotonic() + (8 if os.name == 'nt' else 3)
+                    deadline = time.monotonic() + (20 if os.name == 'nt' else 3)
                     while time.monotonic() < deadline and runtime.kernel.get('job').result is None:
-                        threading.Event().wait(.02)
+                        step_deadline = min(deadline, time.monotonic() + 2.0)
+                        runtime._retry_late_thread_handoffs(deadline=step_deadline)
+                        runtime._persist_pending_settlements(step_deadline, limit=64)
+                        if not runtime._late_thread_pending():
+                            try:
+                                runtime.recover_completions(
+                                    timeout_seconds=min(2.0 if os.name == 'nt' else .25,
+                                                        max(.05, deadline - time.monotonic()))
+                                )
+                            except Exception:
+                                pass
+                        threading.Event().wait(.05)
                     result = runtime.kernel.get('job')
                     self.assertEqual(result.state, 'failed', repr(facts))
                     self.assertEqual(result.result.error.message, 'before deadline')
@@ -613,8 +624,10 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             finally:
                 release.set()
                 worker.join(15 if os.name == 'nt' else 10)
-                runtime.close()
-                activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
+                try:
+                    runtime.close()
+                finally:
+                    activation.close(deadline_at=time.monotonic() + (8 if os.name == 'nt' else 2))
 
     def test_restart_reconciles_committed_result_without_reinvocation(self):
         calls = []

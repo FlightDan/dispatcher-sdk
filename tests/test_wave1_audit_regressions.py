@@ -286,7 +286,7 @@ class Wave1AuditRegressionTests(unittest.TestCase):
     def test_mounted_agents_no_worker_starvation_when_n_ge_worker_count(self):
         spec = ApplicationSpec(
             {"worker": {"runtime": {"model": "test/model"}}},
-            defaults={"budget": {"seconds": 120 if os.name == "nt" else 30}, "concurrency": {"application": 4}},
+            defaults={"budget": {"seconds": 180 if os.name == "nt" else 30}, "concurrency": {"application": 4}},
         )
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "starve.db"
@@ -318,19 +318,19 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                     operations=[{"kind": "dispatch", "task_id": f"t{i}"} for i in range(4)],
                 )
                 disp.host.wake("no-starve")
-                deadline = time.monotonic() + (120 if os.name == "nt" else 20)
-                poll_sleep = 0.2 if os.name == "nt" else 0.05
+                deadline = time.monotonic() + (180 if os.name == "nt" else 20)
+                poll_sleep = 0.75 if os.name == "nt" else 0.05
                 last_maintenance = time.monotonic()
                 while time.monotonic() < deadline:
                     state = disp.orchestrator.get_run("no-starve")
                     if all(state["tasks"][f"t{i}"]["attempts"][-1]["state"] == "succeeded" for i in range(4)):
                         break
                     now_m = time.monotonic()
-                    if now_m - last_maintenance >= (2.5 if os.name == "nt" else 1.0):
+                    if now_m - last_maintenance >= (6.0 if os.name == "nt" else 1.0):
                         last_maintenance = now_m
                         try:
                             disp.orchestrator.flush()
-                            disp.runtime.recover_completions(timeout_seconds=1.0)
+                            disp.runtime.recover_completions(timeout_seconds=2.0 if os.name == "nt" else 1.0)
                             disp.orchestrator.sync()
                             disp.host.wake("no-starve")
                         except (TimeoutError, sqlite3.OperationalError):

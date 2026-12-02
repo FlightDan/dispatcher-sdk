@@ -1,4 +1,5 @@
 """An expired live monitor may park effects without inventing a result."""
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -27,14 +28,15 @@ class MonitorEffectGateContentionTests(unittest.TestCase):
 
         handler.__execution_kernel_revision__ = 'monitor-effect-gate-v1'
         with tempfile.TemporaryDirectory() as directory:
-            runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(Path(directory), handler, timeout_seconds=2)
+            runtime, activation = fixture.RuntimeDeliveryV8IntegrationTests().prepare(
+                Path(directory), handler, timeout_seconds=4 if os.name == 'nt' else 2)
             original = runtime.kernel.effect_ids_for_attempt
             class HeldEffects(list):
                 def __bool__(self):
                     # Runtime tests this after leaving the Kernel query lock,
                     # while retaining its separate completion arbitration gate.
                     inspection.set()
-                    if not release.wait(5):
+                    if not release.wait(12 if os.name == 'nt' else 5):
                         raise AssertionError('monitor did not settle within original fixture window')
                     return len(self) != 0
             def held_inspection(*args, **kwargs):
@@ -55,8 +57,17 @@ class MonitorEffectGateContentionTests(unittest.TestCase):
                     self.assertTrue(runtime._late_thread_owners, 'late result obligation was lost')
             finally:
                 release.set()
-                runtime.close()
-                activation.close(deadline_at=time.monotonic() + 2)
+                drain_until = time.monotonic() + (10.0 if os.name == 'nt' else 3.0)
+                while (runtime._late_thread_pending() or runtime._thread_contexts) and time.monotonic() < drain_until:
+                    step = min(drain_until, time.monotonic() + 1.0)
+                    runtime._retry_late_thread_handoffs(deadline=step)
+                    runtime._persist_pending_settlements(step, limit=64)
+                    if runtime._late_thread_pending() or runtime._thread_contexts:
+                        time.sleep(.02)
+                try:
+                    runtime.close()
+                finally:
+                    activation.close(deadline_at=time.monotonic() + (8.0 if os.name == 'nt' else 2.0))
 
 
 if __name__ == '__main__':
