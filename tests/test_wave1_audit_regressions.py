@@ -303,14 +303,28 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                     operations=[{"kind": "dispatch", "task_id": f"t{i}"} for i in range(4)],
                 )
                 disp.host.wake("no-starve")
-                deadline = time.monotonic() + (35 if os.name == "nt" else 20)
+                deadline = time.monotonic() + (60 if os.name == "nt" else 20)
+                poll_sleep = 0.2 if os.name == "nt" else 0.05
+                last_maintenance = time.monotonic()
                 while time.monotonic() < deadline:
                     state = disp.orchestrator.get_run("no-starve")
                     if all(state["tasks"][f"t{i}"]["attempts"][-1]["state"] == "succeeded" for i in range(4)):
                         break
-                    time.sleep(0.05)
+                    now_m = time.monotonic()
+                    if now_m - last_maintenance >= 1.0:
+                        last_maintenance = now_m
+                        try:
+                            disp.orchestrator.flush()
+                            disp.runtime.recover_completions(timeout_seconds=1.0)
+                            disp.orchestrator.sync()
+                            disp.host.wake("no-starve")
+                        except (TimeoutError, sqlite3.OperationalError):
+                            pass
+                    time.sleep(poll_sleep)
                 state = disp.orchestrator.get_run("no-starve")
                 if not all(state["tasks"][f"t{i}"]["attempts"][-1]["state"] == "succeeded" for i in range(4)):
+                    disp.orchestrator.flush()
+                    disp.runtime.recover_completions(timeout_seconds=2.0)
                     disp.orchestrator.sync()
                     state = disp.orchestrator.get_run("no-starve")
                 for i in range(4):

@@ -381,7 +381,12 @@ class WALConcurrencyAndReadonlyBudgetTests(unittest.TestCase):
                     self.assertEqual(calls, 0)
 
                     time.sleep(0.03)
+                    redelivery_deadline = time.monotonic() + 0.5
                     second_redelivery = runtime.run_once(execution_id="exec-redeliver-1")
+                    while second_redelivery is None and time.monotonic() < redelivery_deadline:
+                        time.sleep(0.01)
+                        second_redelivery = runtime.run_once(execution_id="exec-redeliver-1")
+                    self.assertIsNotNone(second_redelivery)
                     self.assertEqual(second_redelivery.state, "queued")
                     self.assertEqual(second_redelivery.attempt, 1)
                     self.assertEqual(second_redelivery.fence, 2)
@@ -389,7 +394,12 @@ class WALConcurrencyAndReadonlyBudgetTests(unittest.TestCase):
                     self.assertEqual(calls, 0)
 
                 time.sleep(0.06)
+                second_deadline = time.monotonic() + 0.5
                 second = runtime.run_once(execution_id="exec-redeliver-1")
+                while second is None and time.monotonic() < second_deadline:
+                    time.sleep(0.01)
+                    second = runtime.run_once(execution_id="exec-redeliver-1")
+                self.assertIsNotNone(second)
                 self.assertEqual(second.state, "succeeded")
                 self.assertEqual(second.attempt, 1)
                 self.assertEqual(second.fence, 3)

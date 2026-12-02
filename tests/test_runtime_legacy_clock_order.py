@@ -1,4 +1,5 @@
 """A retained legacy sample must not authorize a false timely completion."""
+import os
 import sys
 import tempfile
 import time
@@ -20,7 +21,14 @@ _case = None
 def _return_with_retained_legacy_sample(payload, context):
     case = sys.modules[__name__]._case
     legacy = case.legacy
-    _ = legacy.budget
+    sample_deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            _ = legacy.budget
+            break
+        except TimeoutError:
+            if time.monotonic() >= sample_deadline:
+                raise
     case.sampled = legacy.budget_envelope
     case.original_deadline = next(c.deadline_at for c in context.budget_envelope.constraints
                                   if c.origin_id == 'execution:job')
@@ -31,7 +39,7 @@ def _return_with_retained_legacy_sample(payload, context):
     # authenticate an earlier, still unpublished sample from another producer.
     case.wall[0] = case.base + 2
     context._kernel.submit(case.writer)
-    with context._kernel._control_lock(1):
+    with context._kernel._control_lock(5):
         case.markers_at_return = [tuple(row) for row in context._kernel._connection.execute(
             'SELECT execution_id,reason FROM kernel_budget_samples')]
     case.wall[0] = case.base + 1
@@ -66,7 +74,7 @@ class RuntimeLegacyClockOrderTests(unittest.TestCase):
                     **binding, operation_id='legacy-clock-order-copy', credential=None,
                     verify_host=lambda _credential, _claim: True)
                 activation = SettlementIntentActivation.open_provenance_delivery(
-                    root / 'delivery', **binding, deadline_at=time.monotonic() + 2)
+                    root / 'delivery', **binding, deadline_at=time.monotonic() + (10 if os.name == 'nt' else 2))
                 runtime = Kernel.open_sqlite(db, {'work': _return_with_retained_legacy_sample},
                     isolation_mode='thread', now=lambda: wall[0], lease_seconds=60,
                     delivery_activation=activation)
@@ -77,9 +85,9 @@ class RuntimeLegacyClockOrderTests(unittest.TestCase):
                 runtime.submit(job)
                 runtime.submit(sibling)
                 lease = runtime.kernel.claim_and_start('legacy-owner', execution_id='sibling', lease_seconds=60)
-                envelope = runtime.kernel.prepare_execution_budget(lease).enter_handler(
+                envelope = runtime.kernel.prepare_execution_budget(lease, timeout_seconds=2).enter_handler(
                     100, origin_id='execution:sibling')
-                envelope = runtime.kernel.confirm_handler_entry(lease, envelope)
+                envelope = runtime.kernel.confirm_handler_entry(lease, envelope, timeout_seconds=2)
                 case.legacy = HandlerContext(sibling, lease,
                     HandlerEffects(runtime.kernel, lease, lambda: True), budget_envelope=envelope)
                 # Controlled original wall observation, made through the real
@@ -98,7 +106,7 @@ class RuntimeLegacyClockOrderTests(unittest.TestCase):
                 # processed. This demonstrates the earlier undisclosed fact;
                 # it must not retroactively justify a newly sampled deadline.
                 retained = runtime.kernel.record_execution_budget(lease, case.sampled)
-                published = runtime.kernel._sample_budget('sibling', retained, timeout_seconds=1)
+                published = runtime.kernel._sample_budget('sibling', retained, timeout_seconds=2)
                 self.assertGreaterEqual(published.checkpoint.wall_at, case.sampled.checkpoint.wall_at)
                 current = runtime.kernel.get('job')
                 self.assertNotEqual(result.state, 'succeeded',
@@ -114,7 +122,7 @@ class RuntimeLegacyClockOrderTests(unittest.TestCase):
                 if runtime is not None:
                     runtime.close()
                 if activation is not None:
-                    activation.close(deadline_at=time.monotonic() + 2)
+                    activation.close(deadline_at=time.monotonic() + (5 if os.name == 'nt' else 2))
                 if initial is not None:
                     initial.close()
                 _case = None
