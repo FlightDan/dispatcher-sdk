@@ -280,15 +280,20 @@ class SupervisionMixin:
         @contextmanager
         def finish_transaction():
             entered = False
+            deadline_refused = False
             try:
                 with self._transaction(timeout_seconds=remaining(), strict_deadline=deadline,
                                        _observe_clock=False) as handle:
                     entered = True
                     yield handle
             except _TransactionAdmissionDeadlineExceeded as exc:
-                if not entered and exc.__cause__ is None:
-                    raise TimeoutError('budget receipt exhausted its original window') from None
-                raise
+                if (type(exc) is _TransactionAdmissionDeadlineExceeded
+                        and not entered and exc.__cause__ is None and exc.__context__ is None):
+                    deadline_refused = True
+                else:
+                    raise
+            if deadline_refused:
+                raise TimeoutError('budget receipt exhausted its original window')
 
         with self._control_lock(remaining()), self._entry_publication_rollback_guard():
             with finish_transaction() as (connection, _):
@@ -529,17 +534,21 @@ class SupervisionMixin:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise _BudgetSamplingAdmissionTimeout("Kernel control admission budget elapsed")
+                    deadline_refused = False
                     try:
                         token = self._begin_budget_sample(execution_id, timeout_seconds=remaining,
                                                           _owner=_owner, _lease=_lease,
                                                           _begin_failure=begin_failure)
                     except _TransactionAdmissionDeadlineExceeded as exc:
                         if (type(exc) is _TransactionAdmissionDeadlineExceeded
-                                and exc.__cause__ is None
+                                and exc.__cause__ is None and exc.__context__ is None
                                 and not hasattr(exc, 'budget_sample_token')
                                 and _owner._pending is None):
-                            raise _BudgetSamplingAdmissionTimeout("Kernel control admission budget elapsed") from None
-                        raise
+                            deadline_refused = True
+                        else:
+                            raise
+                    if deadline_refused:
+                        raise _BudgetSamplingAdmissionTimeout("Kernel control admission budget elapsed")
                     clock = self._connection.execute(
                         "SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
                     if clock is None:

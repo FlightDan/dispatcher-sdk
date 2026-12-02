@@ -415,6 +415,57 @@ class ThreadHandlerEntryGateTests(unittest.TestCase):
         persisted = self.runtime.kernel.get_execution_limits("thread-entry")["envelope"]["constraints"]
         self.assertEqual(persisted, [item.to_dict() for item in cutoff])
 
+    def test_expiry_with_clean_sampling_deadline_refusal_settles_timeout(self):
+        from dispatcher_sdk.execution_kernel.errors import (
+            _BudgetSamplingAdmissionTimeout, _TransactionAdmissionDeadlineExceeded,
+        )
+        original_begin = self.runtime.kernel._begin_budget_sample
+        original_sample = self.runtime.kernel._sample_budget
+        observed_refusals = []
+        injected = threading.Event()
+
+        def refusing_begin(execution_id, *args, **kwargs):
+            if execution_id == "thread-entry" and self.confirming.is_set() and not injected.is_set():
+                context = self.runtime._thread_contexts.get(("thread-entry", 1, 1))
+                if context is not None:
+                    injected.set()
+                    cutoff_mono = context.budget_envelope.deadline_monotonic(sample=context._sample())
+                    if cutoff_mono is not None:
+                        remaining = cutoff_mono - time.monotonic()
+                        if remaining > 0:
+                            time.sleep(remaining + .005)
+                    raise _TransactionAdmissionDeadlineExceeded("Kernel transaction control deadline elapsed")
+            return original_begin(execution_id, *args, **kwargs)
+
+        def observing_sample(*args, **kwargs):
+            try:
+                return original_sample(*args, **kwargs)
+            except _BudgetSamplingAdmissionTimeout as exc:
+                observed_refusals.append(exc)
+                raise
+
+        with patch.object(self.runtime.kernel, "_begin_budget_sample", side_effect=refusing_begin), \
+             patch.object(self.runtime.kernel, "_sample_budget", side_effect=observing_sample):
+            self.start(timeout=.25)
+            cutoff = self.runtime._thread_contexts[("thread-entry", 1, 1)].budget_envelope.constraints
+            self.assertTrue(self.worker_finished.wait(2), "entry wait ignored sampling deadline refusal")
+            self.assertFalse(self.called.is_set())
+            terminal = self.finish()
+        self.assertTrue(injected.is_set())
+        self.assertTrue(observed_refusals)
+        self.assertIsNone(observed_refusals[0].__cause__)
+        self.assertIsNone(observed_refusals[0].__context__)
+        settlement_deadline = time.monotonic() + 10
+        while terminal.state == "running" and time.monotonic() < settlement_deadline:
+            remaining = max(.001, settlement_deadline - time.monotonic())
+            self.runtime.recover_completions(timeout_seconds=min(.1, remaining))
+            with self.runtime.kernel._control_lock(max(.001, settlement_deadline - time.monotonic())):
+                terminal = self.runtime.kernel.get("thread-entry")
+        self.assertEqual(terminal.state, "timed_out")
+        self.assertEqual(terminal.result.error.code, "handler_timeout")
+        persisted = self.runtime.kernel.get_execution_limits("thread-entry")["envelope"]["constraints"]
+        self.assertEqual(persisted, [item.to_dict() for item in cutoff])
+
     def test_forward_wall_jump_releases_entry_wait_without_waiting_old_timer(self):
         self.start()
         cutoff = self.runtime._thread_contexts[("thread-entry", 1, 1)].budget_envelope.constraints
