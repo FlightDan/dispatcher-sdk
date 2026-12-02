@@ -107,6 +107,7 @@ _BASE_KERNEL_FINISH = SQLiteKernel.lifecycle_finish
 _BASE_KERNEL_APPEND = SQLiteKernel.lifecycle_append
 _BASE_KERNEL_PEEK = SQLiteKernel.lifecycle_peek
 _BASE_KERNEL_PEEK_BATCH = SQLiteKernel.lifecycle_peek_batch
+_BASE_KERNEL_GET = SQLiteKernel.get
 
 
 def _close_conn_quietly(conn: Any) -> None:
@@ -5184,7 +5185,15 @@ class InProcessRuntime:
                                         or view.remaining_work_seconds > 0):
                                     raise RuntimeError('monitor timeout clock is unconfirmed')
                                 with self.kernel._control_lock(max(0, control_deadline - time.monotonic())):
-                                    current = self.kernel.get(lease.execution_id)
+                                    if (type(self.kernel) is SQLiteKernel
+                                            and "get" not in vars(self.kernel)
+                                            and SQLiteKernel.get is _BASE_KERNEL_GET
+                                            and self.kernel._connection is self.kernel._delivery_connection_owner):
+                                        current = self.kernel._snapshot(
+                                            self.kernel._get_row(self.kernel._connection, lease.execution_id)
+                                        )
+                                    else:
+                                        current = self.kernel.get(lease.execution_id)
                                 candidate = self._outcome_result(command, lease, current.started_at, {
                                     'kind': 'timeout', 'completed_at': (
                                         published_timeout['_sdk_return_expiry_observation']['observed_at']

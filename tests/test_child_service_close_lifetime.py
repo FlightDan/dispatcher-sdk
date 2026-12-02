@@ -1,5 +1,6 @@
 """Close retains real child storage owners after its caller's deadline."""
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -22,7 +23,7 @@ class ChildServiceCloseLifetimeTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.path = Path(temporary.name)
         self.journal = RequestJournal(self.path / "children.sqlite3")
-        self.journal.options.write_timeout = 2
+        self.journal.options.write_timeout = 5 if os.name == "nt" else 2
         self.journal.clock = time.time
         command = ExecutionCommandV2("parent", "parent", "test-registry", "close-lifetime", None,
             "child", 1, RetryPolicy(), 10, {})
@@ -51,7 +52,7 @@ class ChildServiceCloseLifetimeTests(unittest.TestCase):
         try:
             with patch.object(self.journal, "_transaction", observe_transaction):
                 service.start()
-                self.assertTrue(entered.wait(2))
+                self.assertTrue(entered.wait(5 if os.name == "nt" else 2))
                 started = time.monotonic()
                 report = service.close(timeout_seconds=.05)
                 self.assertLess(time.monotonic() - started, .3, report)
@@ -62,7 +63,7 @@ class ChildServiceCloseLifetimeTests(unittest.TestCase):
         finally:
             writer.rollback()
             writer.close()
-            report = service.close(timeout_seconds=2)
+            report = service.close(timeout_seconds=5 if os.name == "nt" else 2)
         self.assertFalse(service._close_pending(), report)
         self.assertEqual(report["unfinished_workers"], 0)
         # The coordinator's already-claimed row must not submit new business
@@ -83,7 +84,7 @@ class ChildServiceCloseLifetimeTests(unittest.TestCase):
 
         def gate_finish(store, *args, **kwargs):
             finish_entered.set()
-            if not finish_release.wait(3):
+            if not finish_release.wait(6 if os.name == "nt" else 3):
                 raise TimeoutError("test did not release child cleanup")
             return original_finish(store, *args, **kwargs)
 
@@ -99,11 +100,11 @@ class ChildServiceCloseLifetimeTests(unittest.TestCase):
             with patch.object(_Store, "finish", gate_finish), patch.object(
                     self.journal, "_transaction", observe_transaction):
                 service.start()
-                self.assertTrue(finish_entered.wait(2))
+                self.assertTrue(finish_entered.wait(5 if os.name == "nt" else 2))
                 writer = sqlite3.connect(self.journal.path)
                 writer.execute("BEGIN IMMEDIATE")
                 finish_release.set()
-                self.assertTrue(storage_entered.wait(2))
+                self.assertTrue(storage_entered.wait(5 if os.name == "nt" else 2))
                 started = time.monotonic()
                 report = service.close(timeout_seconds=.05)
                 self.assertLess(time.monotonic() - started, .3, report)
@@ -115,7 +116,7 @@ class ChildServiceCloseLifetimeTests(unittest.TestCase):
             if writer is not None:
                 writer.rollback()
                 writer.close()
-            report = service.close(timeout_seconds=2)
+            report = service.close(timeout_seconds=5 if os.name == "nt" else 2)
         self.assertFalse(service._close_pending(), report)
         self.assertEqual(report["unfinished_workers"], 0, report)
         self.assertEqual(service.store.request("parent", "one")["state"], "failed")

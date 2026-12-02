@@ -364,8 +364,8 @@ class SQLiteBase:
                 for key in ("execute", "executemany", "executescript", "commit", "rollback", "cursor", "close")
             )
         )
-        same_thread_owned = bool(self._lock._is_owned())
-        if path is None or same_thread_owned or conn_patched:
+        same_thread_tx = bool(self._lock._is_owned() and self._connection.in_transaction)
+        if path is None or same_thread_tx or conn_patched:
             with self._control_lock(timeout_seconds):
                 if self._connection.in_transaction:
                     yield self._connection
