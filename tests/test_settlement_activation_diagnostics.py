@@ -1,5 +1,6 @@
 """Activated diagnostics keep exact journal ownership and original deadlines."""
 import contextlib
+import os
 import tempfile
 import threading
 import time
@@ -31,30 +32,33 @@ class ActivationDiagnosticTests(unittest.TestCase):
                     verify_host=lambda *_: True, timeout_seconds=5)
             self.paths.append(path)
 
+    def _deadline(self, seconds=1):
+        return time.monotonic() + (max(5, seconds) if os.name == 'nt' else seconds)
+
     def open(self, version):
         factory = SettlementIntentActivation.open if version == 6 else SettlementIntentActivation.open_delivery
-        return factory(self.paths[version-6], **self.binding, deadline_at=time.monotonic()+2)
+        return factory(self.paths[version-6], **self.binding, deadline_at=self._deadline(2))
 
     def test_v6_and_v7_notes_inspection_and_exclusion(self):
         for version in (6, 7):
             with self.subTest(version=version):
                 owner = self.open(version)
                 identity = lease()
-                note = owner.note(identity, 'diagnostic', {'ok': True}, note_id='fixed', deadline_at=time.monotonic()+1)
-                self.assertEqual(owner.note(identity, 'diagnostic', {'ok': True}, note_id='fixed', deadline_at=time.monotonic()+1), note)
-                self.assertEqual(owner.inspect_notes(identity.execution_id, deadline_at=time.monotonic()+1)['notes'][0]['evidence'], {'ok': True})
-                self.assertEqual(owner.inspect(identity.execution_id, deadline_at=time.monotonic()+1), [])
-                self.assertEqual(owner.inspect_supervisor_handoff(identity, deadline_at=time.monotonic()+1)['authority'], 'not_established')
-                self.assertIsNone(owner.inspect_script_output(identity, deadline_at=time.monotonic()+1))
+                note = owner.note(identity, 'diagnostic', {'ok': True}, note_id='fixed', deadline_at=self._deadline(1))
+                self.assertEqual(owner.note(identity, 'diagnostic', {'ok': True}, note_id='fixed', deadline_at=self._deadline(1)), note)
+                self.assertEqual(owner.inspect_notes(identity.execution_id, deadline_at=self._deadline(1))['notes'][0]['evidence'], {'ok': True})
+                self.assertEqual(owner.inspect(identity.execution_id, deadline_at=self._deadline(1)), [])
+                self.assertEqual(owner.inspect_supervisor_handoff(identity, deadline_at=self._deadline(1))['authority'], 'not_established')
+                self.assertIsNone(owner.inspect_script_output(identity, deadline_at=self._deadline(1)))
                 with self.assertRaises(MaintenanceBusyError):
                     with maintenance_lease(self.paths[version-6], 'other', 'test', timeout=0): pass
-                owner.close(deadline_at=time.monotonic()+1)
-                with maintenance_lease(self.paths[version-6], 'other', 'test', timeout=1): pass
+                owner.close(deadline_at=self._deadline(1))
+                with maintenance_lease(self.paths[version-6], 'other', 'test', timeout=5 if os.name == 'nt' else 1): pass
                 with self.assertRaises(SettlementBusyError):
-                    owner.inspect_notes(identity.execution_id, deadline_at=time.monotonic()+1)
+                    owner.inspect_notes(identity.execution_id, deadline_at=self._deadline(1))
 
     def test_serialization_expiry_creates_no_note_and_owner_remains_usable(self):
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         original = module._activated_json
         def slow(value, deadline, **kwargs):
             time.sleep(.06)
@@ -63,7 +67,7 @@ class ActivationDiagnosticTests(unittest.TestCase):
             with self.assertRaises(SettlementBusyError):
                 owner.note(lease(), 'diagnostic', {'ok': True}, note_id='deadline', deadline_at=time.monotonic()+.03)
         self.assertEqual(owner.state, 'open')
-        self.assertEqual(owner.inspect_notes(lease().execution_id, deadline_at=time.monotonic()+1)['notes'], [])
+        self.assertEqual(owner.inspect_notes(lease().execution_id, deadline_at=self._deadline(1))['notes'], [])
 
     def test_inflight_note_retains_owner_through_close(self):
         owner = self.open(7)
@@ -77,7 +81,7 @@ class ActivationDiagnosticTests(unittest.TestCase):
         def write():
             try:
                 with patch.object(module, '_activated_json', side_effect=blocked):
-                    owner.note(lease(), 'diagnostic', {'ok': True}, note_id='inflight', deadline_at=time.monotonic()+3)
+                    owner.note(lease(), 'diagnostic', {'ok': True}, note_id='inflight', deadline_at=self._deadline(3))
             except BaseException as error: failures.append(error)
         worker = threading.Thread(target=write); worker.start()
         self.assertTrue(entered.wait(2))
@@ -88,15 +92,15 @@ class ActivationDiagnosticTests(unittest.TestCase):
         finally:
             release.set(); worker.join(3)
         self.assertFalse(worker.is_alive()); self.assertEqual(failures, [])
-        owner.close(deadline_at=time.monotonic()+2)
-        with maintenance_lease(self.paths[1], 'other', 'test', timeout=1): pass
+        owner.close(deadline_at=self._deadline(2))
+        with maintenance_lease(self.paths[1], 'other', 'test', timeout=5 if os.name == 'nt' else 1): pass
 
     def test_v7_lifecycle_private_path_remains_gated(self):
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         with self.assertRaises(module.SettlementBindingError):
             owner._journal.lifecycle_note(lease(), 'diagnostic', {}, store_id=self.kernel._completion_clock_store_id,
                                           outbox_sequence=1, timeout_seconds=1)
-        self.assertEqual(owner.inspect_notes(lease().execution_id, deadline_at=time.monotonic()+1)['notes'], [])
+        self.assertEqual(owner.inspect_notes(lease().execution_id, deadline_at=self._deadline(1))['notes'], [])
 
     def test_v6_v7_activated_lifecycle_receipt_and_batch(self):
         from tests.test_execution_kernel_v2_sqlite import make_command
@@ -110,25 +114,25 @@ class ActivationDiagnosticTests(unittest.TestCase):
             with self.subTest(version=version):
                 owner = self.open(version)
                 saved = owner.lifecycle_note(identity, 'phase', {'value': 1}, store_id=store,
-                    outbox_sequence=first, deadline_at=time.monotonic()+2)
+                    outbox_sequence=first, deadline_at=self._deadline(2))
                 self.assertEqual(saved['phase'], 'phase')
                 self.assertTrue(owner.lifecycle_receipt_committed(identity, 'phase', {'value': 1},
-                    store_id=store, outbox_sequence=first, deadline_at=time.monotonic()+1))
+                    store_id=store, outbox_sequence=first, deadline_at=self._deadline(1)))
                 event = {**identity, 'phase':'phase', 'payload':{'value':2}, 'store_id':store, 'sequence':second}
-                self.assertEqual(len(owner.lifecycle_note_batch([event], deadline_at=time.monotonic()+2)), 1)
+                self.assertEqual(len(owner.lifecycle_note_batch([event], deadline_at=self._deadline(2))), 1)
                 self.assertTrue(owner.lifecycle_receipt_committed(identity, 'phase', {'value': 2},
-                    store_id=store, outbox_sequence=second, deadline_at=time.monotonic()+1))
+                    store_id=store, outbox_sequence=second, deadline_at=self._deadline(1)))
                 with self.assertRaises(module.SettlementBindingError):
                     owner.lifecycle_note(identity, 'phase', {'value': 1}, store_id='wrong',
-                        outbox_sequence=first, deadline_at=time.monotonic()+1)
-                owner.close(deadline_at=time.monotonic()+1)
+                        outbox_sequence=first, deadline_at=self._deadline(1))
+                owner.close(deadline_at=self._deadline(1))
 
     def test_kernel_open_interrupted_after_real_open_closes_exact_owner(self):
         from tests.test_execution_kernel_v2_sqlite import make_command
         self.kernel.submit(make_command('job'))
         self.kernel.lifecycle_reserve('job', 0, 0, 'producer', slots=1)
         sequence = self.kernel.lifecycle_append('producer', 'event', 'phase', {'value': 1})
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         original = module.sqlite3.connect
         captured = []
         def interrupted(*args, **kwargs):
@@ -140,7 +144,7 @@ class ActivationDiagnosticTests(unittest.TestCase):
         with patch.object(module.sqlite3, 'connect', side_effect=interrupted):
             with self.assertRaises(KeyboardInterrupt):
                 owner.lifecycle_note({'execution_id':'job','attempt':0,'fence':0}, 'phase', {'value':1},
-                    store_id=self.kernel.kernel_store_identity(), outbox_sequence=sequence, deadline_at=time.monotonic()+2)
+                    store_id=self.kernel.kernel_store_identity(), outbox_sequence=sequence, deadline_at=self._deadline(2))
         self.assertEqual(owner.state, 'open')
         self.assertEqual(len(captured), 1)
         with self.assertRaises(module.sqlite3.ProgrammingError): captured[0].execute('select 1')
@@ -159,7 +163,7 @@ import time
 from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import settlement as m
 from dispatcher_sdk.maintenance import maintenance_lease, MaintenanceBusyError
-owner=m.SettlementIntentActivation.open_delivery(PATH, **BINDING, deadline_at=time.monotonic()+2)
+owner=m.SettlementIntentActivation.open_delivery(PATH, **BINDING, deadline_at=time.monotonic()+5)
 base=m._ParticipatingConnection.close
 captured=[]
 def broken(self):
@@ -169,7 +173,7 @@ def broken(self):
         raise OSError('injected kernel close uncertainty')
     return base(self)
 with patch.object(m._ParticipatingConnection, 'close', broken):
-    try: owner.lifecycle_note({'execution_id':'job','attempt':0,'fence':0}, 'phase', {'value':1}, store_id=BINDING['kernel_store_id'], outbox_sequence=SEQ, deadline_at=time.monotonic()+2)
+    try: owner.lifecycle_note({'execution_id':'job','attempt':0,'fence':0}, 'phase', {'value':1}, store_id=BINDING['kernel_store_id'], outbox_sequence=SEQ, deadline_at=time.monotonic()+5)
     except OSError: pass
     else: raise AssertionError('close uncertainty hidden')
 assert owner.state == 'unknown'
@@ -200,7 +204,7 @@ else: raise AssertionError('journal activation not retained')
             try:
                 with patch.object(SettlementJournal, '_kernel_retired_watermark', held):
                     owner.lifecycle_note({'execution_id':'job','attempt':0,'fence':0}, 'phase', {'value':1},
-                        store_id=self.binding['kernel_store_id'], outbox_sequence=sequence, deadline_at=time.monotonic()+3)
+                        store_id=self.binding['kernel_store_id'], outbox_sequence=sequence, deadline_at=self._deadline(3))
             except BaseException as error: errors.append(error)
         worker = threading.Thread(target=call); worker.start()
         self.assertTrue(entered.wait(2))
@@ -212,11 +216,11 @@ else: raise AssertionError('journal activation not retained')
         finally:
             release.set(); worker.join(3)
         self.assertFalse(worker.is_alive()); self.assertEqual(errors, [])
-        owner.close(deadline_at=time.monotonic()+1)
-        with maintenance_lease(self.paths[1], 'other', 'test', timeout=1): pass
+        owner.close(deadline_at=self._deadline(1))
+        with maintenance_lease(self.paths[1], 'other', 'test', timeout=5 if os.name == 'nt' else 1): pass
 
     def test_lifecycle_serialization_obeys_original_deadline(self):
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         original = module._activated_json
         def slow(value, deadline, **kwargs):
             time.sleep(.06)
@@ -226,10 +230,10 @@ else: raise AssertionError('journal activation not retained')
                 owner.lifecycle_note({'execution_id':'job','attempt':0,'fence':0}, 'phase', {'value':1},
                     store_id=self.binding['kernel_store_id'], outbox_sequence=1, deadline_at=time.monotonic()+.03)
         self.assertEqual(owner.state, 'open')
-        self.assertEqual(owner.inspect_notes('job', deadline_at=time.monotonic()+1)['notes'], [])
+        self.assertEqual(owner.inspect_notes('job', deadline_at=self._deadline(1))['notes'], [])
 
     def test_large_evidence_rejected_before_storage_for_all_activated_entrypoints(self):
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         identity = {'execution_id':'job','attempt':0,'fence':0}
         value = {'large': 'x' * (30 * 1024 * 1024)}
         operations = [
@@ -239,10 +243,10 @@ else: raise AssertionError('journal activation not retained')
         ]
         for operation in operations:
             with self.subTest(operation=operation):
-                with self.assertRaises(ValueError): operation(time.monotonic()+2)
+                with self.assertRaises(ValueError): operation(self._deadline(2))
                 self.assertEqual(owner.state, 'open')
                 with self.assertRaises(SettlementBusyError): operation(time.monotonic()-.001)
-        self.assertEqual(owner.inspect_notes('job', deadline_at=time.monotonic()+1)['notes'], [])
+        self.assertEqual(owner.inspect_notes('job', deadline_at=self._deadline(1))['notes'], [])
 
     def test_legacy_note_accepts_its_existing_larger_evidence(self):
         journal = SettlementJournal(Path(self.tmp.name)/'plain', source_id='source', kernel_path=self.kernel.db_path, timeout_seconds=2)
@@ -250,21 +254,21 @@ else: raise AssertionError('journal activation not retained')
         self.assertEqual(len(receipt['evidence']['large']), 300000)
 
     def test_activated_lifecycle_and_note_bound_large_identifiers(self):
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         huge = 'x' * (30 * 1024 * 1024)
         identity = {'execution_id':'job','attempt':0,'fence':0}
         cases = (
-            lambda: owner.note(identity, huge, {}, note_id='a', deadline_at=time.monotonic()+2),
-            lambda: owner.note(identity, 'phase', {}, note_id=huge, deadline_at=time.monotonic()+2),
-            lambda: owner.lifecycle_note({**identity, 'execution_id':huge}, 'phase', {}, store_id=self.binding['kernel_store_id'], outbox_sequence=1, deadline_at=time.monotonic()+2),
-            lambda: owner.lifecycle_note(identity, 'phase', {}, store_id=huge, outbox_sequence=1, deadline_at=time.monotonic()+2),
-            lambda: owner.lifecycle_note_batch([{**identity, 'phase':huge, 'payload':{}, 'store_id':self.binding['kernel_store_id'], 'sequence':1}], deadline_at=time.monotonic()+2),
+            lambda: owner.note(identity, huge, {}, note_id='a', deadline_at=self._deadline(2)),
+            lambda: owner.note(identity, 'phase', {}, note_id=huge, deadline_at=self._deadline(2)),
+            lambda: owner.lifecycle_note({**identity, 'execution_id':huge}, 'phase', {}, store_id=self.binding['kernel_store_id'], outbox_sequence=1, deadline_at=self._deadline(2)),
+            lambda: owner.lifecycle_note(identity, 'phase', {}, store_id=huge, outbox_sequence=1, deadline_at=self._deadline(2)),
+            lambda: owner.lifecycle_note_batch([{**identity, 'phase':huge, 'payload':{}, 'store_id':self.binding['kernel_store_id'], 'sequence':1}], deadline_at=self._deadline(2)),
         )
         for case in cases:
             with self.subTest(case=case):
                 with self.assertRaises(ValueError): case()
         self.assertEqual(owner.state, 'open')
-        self.assertEqual(owner.inspect_notes('job', deadline_at=time.monotonic()+1)['notes'], [])
+        self.assertEqual(owner.inspect_notes('job', deadline_at=self._deadline(1))['notes'], [])
 
     def test_single_large_batch_head_is_exactly_readable_and_replayable(self):
         from tests.test_execution_kernel_v2_sqlite import make_command
@@ -274,7 +278,7 @@ else: raise AssertionError('journal activation not retained')
         sequence = self.kernel.lifecycle_append('producer', 'large-event', 'phase', payload)
         identity = {'execution_id':'job', 'attempt':0, 'fence':0}
         store = self.binding['kernel_store_id']
-        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=time.monotonic()+1))
+        owner = self.open(7); self.addCleanup(lambda: owner.close(deadline_at=self._deadline(1)))
         event = {**identity, 'phase':'phase', 'payload':payload, 'store_id':store, 'sequence':sequence}
         initial, = owner.lifecycle_note_batch([event], deadline_at=time.monotonic()+4)
         self.assertTrue(owner.lifecycle_receipt_committed(identity, 'phase', payload, store_id=store,

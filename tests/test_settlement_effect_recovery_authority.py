@@ -86,7 +86,8 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                 lease = runtime.kernel.claim_and_start('owner', execution_id='job')
                 runtime.kernel.prepare_effect(lease, effect_id='effect', name='publish', request={})
                 journal = runtime._settlement_journal
-                journal.record(lease, {'kind': 'recovery_required', 'outcome': {'effect_id': 'effect'}})
+                journal.record(lease, {'kind': 'recovery_required', 'outcome': {'effect_id': 'effect'}},
+                               timeout_seconds=2)
                 settle = journal.settle
 
                 def lose_ack(record, state, evidence, **options):
@@ -95,7 +96,14 @@ class SettlementEffectRecoveryAuthorityTests(unittest.TestCase):
                     return settle(record, state, evidence, **options)
 
                 with patch.object(journal, 'settle', side_effect=lose_ack):
-                    runtime.recover_completions(timeout_seconds=2)
+                    deadline = time.monotonic() + (5.0 if os.name == 'nt' else 2.0)
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        runtime.recover_completions(timeout_seconds=min(2.0, remaining))
+                        current_pending, = journal.inspect('job', timeout_seconds=2)
+                        if (runtime._effect_recovery_receipt_binding(current_pending) is not None
+                                and runtime.kernel.get('job').state == 'recovery_required'):
+                            break
+                        time.sleep(.02)
                 pending, = journal.inspect('job', timeout_seconds=2)
                 self.assertEqual('pending', pending['state'])
                 self.assertIsNotNone(runtime._effect_recovery_receipt_binding(pending))

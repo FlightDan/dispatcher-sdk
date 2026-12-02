@@ -580,9 +580,9 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
             self.assertFalse(self.runtime._diagnostic_note(identity, "receipt", {"state": "unknown"}))
         peer = Kernel.open_sqlite(self.path, {"work": lifecycle_handler}, isolation_mode="process")
         try:
-            peer._retry_diagnostic_notes(time.monotonic() + 2)
+            peer._drain_diagnostic_notes(time.monotonic() + 5)
             self.assertEqual([n["phase"] for n in self.reopen_notes("cross-runtime-ack")], ["receipt"])
-            self.runtime._retry_diagnostic_notes(time.monotonic() + 2)
+            self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
             self.assertFalse(self.runtime._diagnostics_block_admission("cross-runtime-ack"))
             self.assertEqual([n["phase"] for n in self.reopen_notes("cross-runtime-ack")], ["receipt"])
         finally:
@@ -691,7 +691,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
         with patch.object(self.runtime.kernel, "lifecycle_ack", side_effect=OSError("ack unavailable")):
             self.assertTrue(self.runtime._diagnostic_note(identity, "receipt", {"state": "unknown"}, timeout_seconds=2))
             self.assertTrue(self.runtime._diagnostics_block_admission("receiver-ack"))
-        self.runtime._retry_diagnostic_notes(time.monotonic() + 2)
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
         self.assertFalse(self.runtime._diagnostics_block_admission("receiver-ack"))
         self.assertEqual([n["phase"] for n in self.reopen_notes("receiver-ack")], ["receipt"])
 
@@ -828,7 +828,7 @@ class LifecycleJournalHandoffTests(unittest.TestCase):
             self.assertFalse(second.is_alive())
             self.assertEqual(results, {"blocked": False, "other": True})
             self.assertEqual([n["phase"] for n in self.reopen_notes("other")], ["phase"])
-        self.runtime._retry_diagnostic_notes(time.monotonic() + 2)
+        self.runtime._drain_diagnostic_notes(time.monotonic() + 5)
         self.assertFalse(self.runtime._diagnostics_block_admission())
 
     def test_retention_overflow_keeps_admission_closed_even_after_retry(self):

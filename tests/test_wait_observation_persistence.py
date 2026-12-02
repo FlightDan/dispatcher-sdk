@@ -317,6 +317,7 @@ class WaitObservationTests(unittest.TestCase):
         self.assertEqual((waits[0]['state'], waits[0]['started_at'], waits[0]['ended_at']), ('ended', 100, 105))
 
     def test_close_inside_wait_and_scope_replacement_never_restore_old_exemption(self):
+        self.journal.options = ObservationOptions(write_timeout=1)
         recorder = self.recorder(source_id='old', source_scope='handler')
         recorder.phase('handler_entered')
         policy = StallPolicy('owner', sample_interval=2, consecutive_windows=1,
@@ -327,7 +328,7 @@ class WaitObservationTests(unittest.TestCase):
         # and replay have separate coverage in test_stall_supervision.
         row = self.identity.to_dict()
         with recorder.wait('memory'):
-            recorder.flush()
+            self.assertEqual(recorder.flush()['state'], 'persisted')
             result = recorder.close(timeout=1)
             self.assertTrue(result['source_closed'])
         status = self.kernel.supervision_status('work')
@@ -336,7 +337,7 @@ class WaitObservationTests(unittest.TestCase):
         self.assertEqual(service._observed(row, policy, status, report), (None, 'collection_unknown', None))
         replacement = self.recorder(source_id='new', source_scope='handler')
         replacement.phase('handler_entered')
-        replacement.flush()
+        self.assertEqual(replacement.flush()['state'], 'persisted')
         report = self.journal.inspect('work')
         self.assertEqual([source['source_id'] for source in report['sources']], ['new'])
         self.assertEqual(service._observed(row, policy, status, report), (None, 'collection_unknown', None))
@@ -389,6 +390,7 @@ class WaitObservationTests(unittest.TestCase):
         self.assertEqual(service._observed(row, policy, status, report), (None, 'wait_exempt', 'memory'))
 
     def test_legacy_wait_cannot_forge_owner_and_malformed_projection_is_unknown(self):
+        self.journal.options = ObservationOptions(write_timeout=1)
         recorder = self.recorder(source_id='owner')
         recorder.phase('handler_entered')
         recorder.flush()
@@ -406,6 +408,7 @@ class WaitObservationTests(unittest.TestCase):
         self.assertEqual(service._observed(row, policy, status, report), (None, 'collection_unknown', None))
 
     def test_projected_owner_size_is_validated_before_wait_enqueue(self):
+        self.journal.options = ObservationOptions(write_timeout=1)
         recorder = self.recorder(source_id='"' * 1000)
         with recorder.wait('memory', target='x' * 2500) as receipt:
             pass
@@ -419,6 +422,7 @@ class WaitObservationTests(unittest.TestCase):
         self.assertFalse(report['complete'])
 
     def test_caller_mutation_and_legacy_direct_wait_methods_keep_original_facts(self):
+        self.journal.options = ObservationOptions(write_timeout=1)
         recorder = self.recorder()
         resources = {'nested': {'capacity': 1}}
         with recorder.wait('workspace', resources=resources):

@@ -51,6 +51,7 @@ def _call_mcp_tool(context, tool_name: str, **arguments):
         headers={
             "Authorization": "Bearer " + context.tool_token,
             "Content-Type": "application/json",
+            "Connection": "close",
         },
     )
     with urlopen(req, timeout=20) as response:

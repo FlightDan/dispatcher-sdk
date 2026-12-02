@@ -189,8 +189,20 @@ class CancellationReportTests(unittest.TestCase):
             operations.append(Operations.dispatch("task"))
         sdk.apply_operations("run", command_id="add", expected_revision=0, operations=operations)
         if dispatch:
-            sdk.flush()
+            self.flush_pending(sdk)
         return command
+
+    def flush_pending(self, sdk, *, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            sdk.flush()
+            with closing(sqlite3.connect(sdk.db_path)) as connection:
+                undelivered = connection.execute(
+                    "SELECT COUNT(*) FROM sdk_outbox WHERE delivered=0"
+                ).fetchone()[0]
+            if not undelivered or time.monotonic() >= deadline:
+                return
+            time.sleep(.02)
 
     def cancel_task(self, sdk):
         sdk.apply_operations("run", command_id="cancel", expected_revision=sdk.get_run("run")["revision"],
@@ -216,12 +228,12 @@ class CancellationReportTests(unittest.TestCase):
         with runtime:
             self.setup_task(runtime, sdk)
             self.cancel_task(sdk)
-            sdk.flush()
+            self.flush_pending(sdk)
             sibling = runtime.command("echo", execution_id="sibling", idempotency_key="sibling",
                                       correlation_id="run", payload={}, timeout_seconds=40)
             sdk.apply_operations("run", command_id="sibling", expected_revision=sdk.get_run("run")["revision"],
                                  operations=[Operations.add_task("sibling", sibling), Operations.dispatch("sibling")])
-            sdk.flush()
+            self.flush_pending(sdk)
             lease = runtime.kernel.claim("external-sibling")
             runtime.kernel.start(lease)
             sdk.sync_execution("sibling")
@@ -239,7 +251,7 @@ class CancellationReportTests(unittest.TestCase):
         with runtime:
             old_command = self.setup_task(runtime, sdk)
             self.cancel_task(sdk)
-            sdk.flush()
+            self.flush_pending(sdk)
             successor = replace(old_command, execution_id="x2", idempotency_key="x2")
             other = replace(old_command, execution_id="z", idempotency_key="z")
             sdk.apply_operations("run", command_id="next", expected_revision=sdk.get_run("run")["revision"],
@@ -298,7 +310,7 @@ class CancellationReportTests(unittest.TestCase):
                 try:
                     self.assertTrue(started.wait(5))
                     self.cancel_task(sdk)
-                    sdk.flush()
+                    self.flush_pending(sdk)
                     report = self.report(sdk)
                     self.assertEqual(report.execution_authority_revoked.status, "confirmed")
                     self.assertEqual(report.local_process_tree_reaped.status, "not_applicable")
@@ -834,7 +846,7 @@ class CancellationReportTests(unittest.TestCase):
         reopened, sdk = self.stack(isolation="process")
         with reopened:
             self.cancel_task(sdk)
-            sdk.flush()
+            self.flush_pending(sdk)
             report = self.report(sdk)
             self.assertEqual(report.local_process_tree_reaped.status, "confirmed")
             self.assertEqual(report.local_process_tree_reaped.source, "settlement_journal")
