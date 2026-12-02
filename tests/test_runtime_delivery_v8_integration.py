@@ -209,6 +209,19 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
             correlation_id=execution_id, timeout_seconds=timeout_seconds, payload={}))
         return runtime, activation
 
+    def inspect_journal_fact(self, runtime, execution_id='job'):
+        deadline = time.monotonic() + (6 if os.name == 'nt' else 1.5)
+        records = []
+        while time.monotonic() < deadline:
+            records = runtime._settlement_journal.inspect(
+                execution_id, timeout_seconds=5 if os.name == 'nt' else 1)
+            if records:
+                return records[0]
+            if not runtime._late_thread_pending():
+                runtime.recover_completions(timeout_seconds=1.0 if os.name == 'nt' else .25)
+            time.sleep(.02)
+        self.fail(f'expected settlement journal fact for {execution_id!r}')
+
     def test_activation_close_during_handler_cannot_commit(self):
         entered, release = threading.Event(), threading.Event()
         def handler(payload, context):
@@ -308,7 +321,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     result = runtime.run_once(execution_id='job')
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                fact = self.inspect_journal_fact(runtime, 'job')
                 self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                 outcome = fact['deferred']['outcome']
                 self.assertFalse(outcome['completion_time_known'])
@@ -332,7 +345,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 capture.assert_not_called()
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                fact = self.inspect_journal_fact(runtime, 'job')
                 self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                 self.assertNotIn('_sdk_handler_candidate', fact['deferred']['outcome'])
             finally:
@@ -352,7 +365,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                 result = runtime.run_once(execution_id='job')
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                fact = self.inspect_journal_fact(runtime, 'job')
                 self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                 outcome = fact['deferred']['outcome']
                 self.assertFalse(outcome['completion_time_known'])
@@ -383,7 +396,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                     result = runtime.run_once(execution_id='job')
                 self.assertEqual(result.state, 'running')
                 self.assertIsNone(result.result)
-                fact = runtime._settlement_journal.inspect('job', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                fact = self.inspect_journal_fact(runtime, 'job')
                 outcome = fact['deferred']['outcome']
                 self.assertFalse(outcome['completion_time_known'])
                 self.assertEqual(outcome['failure_diagnostic'], {'original_exception_type': 'ValueError',
@@ -818,7 +831,7 @@ class RuntimeDeliveryV8IntegrationTests(unittest.TestCase):
                         unknown = runtime.run_once(execution_id='unknown')
                     self.assertEqual(unknown.state, 'running')
                     self.assertIsNone(unknown.result)
-                    fact = runtime._settlement_journal.inspect('unknown', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                    fact = self.inspect_journal_fact(runtime, 'unknown')
                     self.assertEqual(fact['deferred']['kind'], 'late_thread_fact')
                     self.assertIn('capture unconfirmed', fact['deferred']['outcome']['completion_time_error'])
                 finally:

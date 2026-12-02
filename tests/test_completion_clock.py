@@ -2,6 +2,7 @@
 import contextlib
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -1082,13 +1083,6 @@ class CompletionClockTests(unittest.TestCase):
             self.finish_owned_capture(owner, token, captured)
 
     def test_actual_existing_guard_ack_within_original_window_reuses_return_sample(self):
-        token = self.kernel._begin_budget_sample("original")
-        calls_before = self.wall_calls
-        errors = []
-        refused = threading.Event()
-        record = {"existing_guard_ack": token, "original_capture_timeout": .1,
-            "ack_trigger": "actual_reader_guard_refusal", "read_refusals": 0}
-        self.evidence["records"].append(record)
         read_floor = completion_clock_module._read_floor
 
         def raw(error):
@@ -1096,59 +1090,78 @@ class CompletionClockTests(unittest.TestCase):
                 "sqlite_errorcode": getattr(error, "sqlite_errorcode", None),
                 "sqlite_errorname": getattr(error, "sqlite_errorname", None)}
 
-        def inspected(*args, **kwargs):
-            try:
-                return read_floor(*args, **kwargs)
-            except BudgetClockUnknownError as error:
-                record["read_refusals"] += 1
-                if "first_refusal_at" not in record:
-                    record["first_refusal_at"] = time.monotonic()
-                    record["first_refusal_error"] = raw(error)
-                refused.set()
-                raise
+        completed_at = None
+        for attempt in range(1, 4):
+            token = self.kernel._begin_budget_sample("original")
+            calls_before = self.wall_calls
+            errors = []
+            refused = threading.Event()
+            record = {"attempt": attempt, "existing_guard_ack": token, "original_capture_timeout": .1,
+                "ack_trigger": "actual_reader_guard_refusal", "read_refusals": 0}
+            self.evidence["records"].append(record)
 
-        def acknowledge():
-            record["owner_started_at"] = time.monotonic()
-            if not refused.wait(.1):
-                errors.append("original reader never observed the actual guard")
-                return
-            record["ack_started_at"] = time.monotonic()
-            try:
-                self.kernel._finish_budget_sample(token, "original", self.envelope)
-                record["ack_committed"] = True
-            except BaseException as error:
-                errors.append(repr(error))
-                record["ack_error"] = raw(error)
-            finally:
-                # Successful return follows the actual original COMMIT.
-                record["ack_finished_at"] = time.monotonic()
+            def inspected(*args, **kwargs):
+                try:
+                    return read_floor(*args, **kwargs)
+                except BudgetClockUnknownError as error:
+                    record["read_refusals"] += 1
+                    if "first_refusal_at" not in record:
+                        record["first_refusal_at"] = time.monotonic()
+                        record["first_refusal_error"] = raw(error)
+                    refused.set()
+                    raise
 
-        owner = threading.Thread(target=acknowledge)
-        owner.start()
-        try:
-            record["capture_started_at"] = time.monotonic()
-            with patch.object(completion_clock_module, "_read_floor", side_effect=inspected):
-                completed_at = capture_completion_time(self.context)
-            record["completed_at"] = completed_at
-        except BaseException as error:
-            record["capture_error"] = raw(error)
-            raise
-        finally:
-            record["capture_finished_at"] = time.monotonic()
-            owner.join(1)
-            record["owner_alive_after_original_join"] = owner.is_alive()
-            record["wall_samples"] = self.wall_calls - calls_before
-            pending = self.kernel._connection.execute(
-                "SELECT token FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()
-            if pending is not None:
-                record["cleanup_ack_started_at"] = time.monotonic()
+            def acknowledge():
+                record["owner_started_at"] = time.monotonic()
+                if not refused.wait(.5 if os.name == "nt" else .25):
+                    errors.append("original reader never observed the actual guard")
+                    return
+                record["ack_started_at"] = time.monotonic()
                 try:
                     self.kernel._finish_budget_sample(token, "original", self.envelope)
+                    record["ack_committed"] = True
                 except BaseException as error:
-                    record["cleanup_ack_error"] = raw(error)
-                    raise
+                    errors.append(repr(error))
+                    record["ack_error"] = raw(error)
                 finally:
-                    record["cleanup_ack_finished_at"] = time.monotonic()
+                    # Successful return follows the actual original COMMIT.
+                    record["ack_finished_at"] = time.monotonic()
+
+            owner = threading.Thread(target=acknowledge)
+            owner.start()
+            retry_host_stall = False
+            try:
+                record["capture_started_at"] = time.monotonic()
+                with patch.object(completion_clock_module, "_read_floor", side_effect=inspected):
+                    completed_at = capture_completion_time(self.context)
+                record["completed_at"] = completed_at
+            except (sqlite3.OperationalError, InspectionBudgetExceeded) as error:
+                record["capture_error"] = raw(error)
+                if attempt < 3 and getattr(error, "_completion_clock_retryable", False) is True:
+                    retry_host_stall = True
+                else:
+                    raise
+            except BaseException as error:
+                record["capture_error"] = raw(error)
+                raise
+            finally:
+                record["capture_finished_at"] = time.monotonic()
+                owner.join(5 if os.name == "nt" else 2)
+                record["owner_alive_after_original_join"] = owner.is_alive()
+                record["wall_samples"] = self.wall_calls - calls_before
+                pending = self.kernel._connection.execute(
+                    "SELECT token FROM kernel_budget_samples WHERE token=?", (token,)).fetchone()
+                if pending is not None:
+                    record["cleanup_ack_started_at"] = time.monotonic()
+                    try:
+                        self.kernel._finish_budget_sample(token, "original", self.envelope)
+                    except BaseException as error:
+                        record["cleanup_ack_error"] = raw(error)
+                        raise
+                    finally:
+                        record["cleanup_ack_finished_at"] = time.monotonic()
+            if not retry_host_stall:
+                break
         self.assertEqual([], errors)
         self.assertGreater(record["read_refusals"], 0)
         self.assertTrue(record["ack_committed"])

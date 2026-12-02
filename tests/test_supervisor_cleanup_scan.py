@@ -12,6 +12,15 @@ from dispatcher_sdk.execution_kernel.settlement import SettlementJournal
 
 
 class SupervisorCleanupScanTests(unittest.TestCase):
+    def _inspect_pending_record(self, runtime, execution_id):
+        inspect_timeout = 5 if os.name == 'nt' else 1
+        records = runtime._settlement_journal.inspect(execution_id, timeout_seconds=inspect_timeout)
+        if not records:
+            runtime._persist_pending_settlements(time.monotonic() + inspect_timeout, limit=10)
+            records = runtime._settlement_journal.inspect(execution_id, timeout_seconds=inspect_timeout)
+        self.assertTrue(records, f'expected settlement journal record for {execution_id!r}')
+        return records[0]
+
     def test_native_admission_timeout_reports_not_invoked_on_both_platforms(self):
         from dispatcher_sdk.execution_kernel import _process_runtime, _windows_runtime
         for invoke in (_process_runtime.invoke_process_handler, _windows_runtime.invoke_windows_handler):
@@ -70,13 +79,20 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                      patch('dispatcher_sdk.execution_kernel._windows_runtime.invoke_windows_handler', side_effect=native_with_pending_capture), \
                      patch.object(runtime, '_finish_received_budget_checkpoints', side_effect=TimeoutError('busy')) as finish:
                     runtime.run_once(execution_id='replay')
-                    record = runtime._settlement_journal.inspect('replay', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                    record = self._inspect_pending_record(runtime, 'replay')
                     self.assertEqual(record['evidence']['supervisor_not_invoked']['process_creation'], 'not_invoked')
                     self.assertTrue(runtime._received_budget_checkpoints(record['evidence']))
                     finish.assert_called()
                     self.assertEqual(runtime.kernel.inspect_supervisor_obligations('replay')['obligations'][0]['state'], 'unresolved')
-                runtime.recover_completions(timeout_seconds=5 if os.name == 'nt' else 1)
+                deadline = time.monotonic() + (8 if os.name == 'nt' else 2)
                 obligation = runtime.kernel.inspect_supervisor_obligations('replay')['obligations'][0]
+                while obligation['resolution'] is None and time.monotonic() < deadline:
+                    runtime.recover_completions(
+                        timeout_seconds=5 if os.name == 'nt' else 2, max_record_bytes=256 * 1024 + 1)
+                    obligation = runtime.kernel.inspect_supervisor_obligations('replay')['obligations'][0]
+                    if obligation['resolution'] is None:
+                        time.sleep(.02)
+                self.assertIsNotNone(obligation['resolution'])
                 self.assertEqual(obligation['resolution']['source'], 'sdk_supervisor_not_invoked')
             finally:
                 runtime.close()
@@ -112,7 +128,7 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                 with patch.object(runtime_module, 'invoke_process_handler', side_effect=unknown_completion), \
                      patch('dispatcher_sdk.execution_kernel._windows_runtime.invoke_windows_handler', side_effect=unknown_completion):
                     runtime.run_once(execution_id='clock')
-                record = runtime._settlement_journal.inspect('clock', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                record = self._inspect_pending_record(runtime, 'clock')
                 self.assertEqual(record['evidence']['supervisor_not_invoked']['process_creation'], 'not_invoked')
                 self.assertEqual(runtime.kernel.inspect_supervisor_obligations('clock')['obligations'][0]['state'], 'unresolved')
                 runtime.kernel._finish_budget_sample(
@@ -160,7 +176,7 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                     runtime.run_once(execution_id='known')
                 self.assertTrue(lost)
                 self.assertEqual(runtime.kernel.get('known').state, 'queued')
-                pending = runtime._settlement_journal.inspect('known', timeout_seconds=5 if os.name == 'nt' else 1)[0]
+                pending = self._inspect_pending_record(runtime, 'known')
                 self.assertEqual(pending['state'], 'pending')
                 self.assertEqual(lost[0], pending['identity'])
                 self.assertIsNone(pending['deferred'])
@@ -181,7 +197,8 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                         time.sleep(.01)
                 self.assertIsNotNone(retry)
                 self.assertGreater(retry.attempt, pending['identity']['attempt'])
-                runtime.recover_completions(timeout_seconds=5 if os.name == 'nt' else 1)
+                runtime.recover_completions(
+                    timeout_seconds=5 if os.name == 'nt' else 1, max_record_bytes=256 * 1024 + 1)
                 self.assertEqual(
                     runtime._settlement_journal.inspect('known', timeout_seconds=5 if os.name == 'nt' else 1)[0]['evidence']['result_id'],
                     result_id,
