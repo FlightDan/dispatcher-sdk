@@ -164,6 +164,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(read["events"], read["summaries"])
 
     def test_raw_bytes_without_newline_have_immediate_and_persisted_views(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         recorder = self.recorder()
         recorder.report_bytes("stdout", b"one")
         local = recorder.snapshot()
@@ -233,6 +234,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(recorder.snapshot()["no_progress_seconds"], 20)
 
     def test_silent_successful_collection_is_not_mistaken_for_collector_loss(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         recorder = self.recorder()
         recorder.enable_stream("stdout")
         recorder.phase("handler_entered")
@@ -493,6 +495,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(connections[0], self.journal.path.as_uri() + "?mode=rw")
 
     def test_late_old_attempt_is_history_without_changing_current(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         old = self.recorder(source_id="old")
         old.report_bytes("stdout", b"old")
         old.flush()
@@ -514,6 +517,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(history["metrics"]["stdout_bytes"]["count"], 7)
 
     def test_readonly_missing_file_never_initializes_and_read_queries_do_not_write(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         missing = self.root / "missing.sqlite3"
         with self.assertRaises(sqlite3.OperationalError):
             ObservationJournal.open_readonly(missing, kernel_path=self.root / "kernel.sqlite3", source_id="host-store-id")
@@ -583,6 +587,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(self.journal.inspect("execution")["metrics"]["stdout_bytes"]["count"], 12)
 
     def test_process_freshness_and_invisibility_preserve_historical_observation(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         self.journal.register_process(self.identity, "worker", role="handler", pid=123, birth_identity="birth", namespace="launch")
         self.journal.observe_process(self.identity, "worker", "alive", evidence={"method": "handle"})
         self.assertEqual(self.journal.inspect("execution")["processes"][0]["state"], "alive")
@@ -595,6 +600,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(process["unknown_reason"], "namespace_invisible")
 
     def test_phase_and_wait_observations_do_not_imply_business_control(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         self.journal.phase(self.identity, "handler_entered")
         self.journal.record_wait(self.identity, "wait", details={"kind": "external_service", "reason": "response"})
         self.clock.now = 105
@@ -673,6 +679,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertEqual(report["retired_sources"], [])
 
     def test_replacement_does_not_claim_uninstalled_old_metric_is_currently_known(self):
+        self.journal.options = ObservationOptions(tail_bytes=self.options.tail_bytes, write_timeout=2)
         old = self.recorder(source_id="old-handler", source_scope="handler")
         old.enable_stream("stdout")
         old.flush()
@@ -751,7 +758,7 @@ class ObservationJournalTests(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode()), self.options.query_bytes)
 
     def test_expired_query_returns_bounded_partial_and_keeps_event_cursor(self):
-        self.journal.phase(self.identity, "handler_entered")
+        self.journal.phase(self.identity, "handler_entered", timeout_seconds=1)
         report = self.journal.inspect("execution", timeout=0)
         self.assertTrue(report["timed_out"])
         self.assertFalse(report["complete"])

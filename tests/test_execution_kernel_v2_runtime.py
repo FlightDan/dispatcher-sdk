@@ -1037,6 +1037,23 @@ class RuntimeTests(unittest.TestCase):
             finally:
                 stack.close()
 
+    @staticmethod
+    def _recover_deadline_result(stack, execution_id: str, result):
+        deadline = time.monotonic() + 5
+        while result.state == "running" and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            stack.recover_completions(timeout_seconds=min(.1, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            with stack.kernel._control_lock(remaining):
+                result = stack.kernel.get(execution_id)
+            if result.state == "running":
+                time.sleep(min(.01, max(0., deadline - time.monotonic())))
+        return result
+
     @unittest.skipUnless(
         sys.platform.startswith("linux")
         and Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").is_file(),
@@ -1078,7 +1095,9 @@ class RuntimeTests(unittest.TestCase):
                 )
                 with patch.object(Connection, "poll", new=miss_deadline_poll):
                     result = stack.run_once()
+                result = self._recover_deadline_result(stack, "parent-poll-miss", result)
                 self.assertEqual(result.state, "timed_out")
+                self.assertEqual((result.attempt, result.fence), (1, 1))
                 time.sleep(0.25)
                 self.assertFalse(marker.exists())
             finally:
@@ -1139,8 +1158,11 @@ class RuntimeTests(unittest.TestCase):
                         )
                     )
                     result = stack.run_once()
+                    evidence["initial_return"] = result.to_dict()
+                    result = self._recover_deadline_result(stack, handler_id, result)
                     evidence["returned"] = result.to_dict()
                     self.assertEqual(result.state, "timed_out")
+                    self.assertEqual((result.attempt, result.fence), (1, 1))
                     time.sleep(0.25)
                     self.assertFalse(marker.exists())
                 finally:

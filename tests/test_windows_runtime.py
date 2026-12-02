@@ -1001,6 +1001,19 @@ class WindowsDirectoryCleanupTests(unittest.TestCase):
         self.assertFalse(root.exists())
         self.assertEqual(locker.wait(timeout=10), 0)
 
+    @staticmethod
+    def _remove_directory(root: Path) -> None:
+        deadline = time.monotonic() + max(5.0, windows_runtime._CLEANUP_SECONDS)
+        while root.exists():
+            try:
+                shutil.rmtree(root)
+                return
+            except PermissionError as error:
+                if getattr(error, "winerror", None) in (32, 33) and time.monotonic() < deadline:
+                    time.sleep(windows_runtime._POLL_SECONDS)
+                    continue
+                raise
+
     def test_persistent_log_lock_propagates_cleanup_failure(self):
         root = None
         locker = None
@@ -1016,7 +1029,7 @@ class WindowsDirectoryCleanupTests(unittest.TestCase):
             if locker is not None:
                 self.close_locker(locker)
             if root is not None:
-                shutil.rmtree(root)
+                self._remove_directory(root)
 
 
 @unittest.skipUnless(os.name == "nt", "requires real native Windows Job Objects")

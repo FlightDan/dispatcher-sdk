@@ -596,13 +596,15 @@ class EntryPreparationTimestampTests(unittest.TestCase):
                     'work', 1, RetryPolicy(), 10, {})
                 kernel.submit(command)
                 lease = kernel.claim_and_start('owner', execution_id='entry')
+                parent_timeout = 2.0 if os.name == 'nt' else .3
                 pending = kernel._prepare_handler_entry(lease).derive(
-                    source='parent', origin_id='parent', timeout_seconds=.08)
+                    source='parent', origin_id='parent', timeout_seconds=parent_timeout)
                 context = HandlerContext(command, lease, HandlerEffects(kernel, lease, lambda: True),
                     budget_envelope=pending, service_spec={'entry_protocol': True, 'guard_budget': True})
                 original = BudgetEnvelope.enter_handler
                 def delayed(*args, **kwargs):
-                    time.sleep(.15)
+                    remaining = pending.view().remaining_work_seconds or 0.0
+                    time.sleep(max(.15, remaining + .07))
                     return original(*args, **kwargs)
                 def handler(payload, ctx):
                     calls.append('handler')

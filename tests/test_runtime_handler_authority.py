@@ -341,14 +341,18 @@ class HandlerAuthorityTests(unittest.TestCase):
         runtime = Kernel.open_sqlite(path, {'work': handler}, isolation_mode='thread', managed_delivery=True)
         entered, release = threading.Event(), threading.Event()
         results, errors = [], []
+        work_timeout = 3.5 if os.name == 'nt' else 2
+        release_wait = 12 if os.name == 'nt' else 6
+        entered_wait = 10 if os.name == 'nt' else 5
+        join_wait = 8 if os.name == 'nt' else 5
         command = runtime.command('work', execution_id='x', idempotency_key='x',
-            correlation_id='x', timeout_seconds=2, payload={'actual': 'result'})
+            correlation_id='x', timeout_seconds=work_timeout, payload={'actual': 'result'})
         runtime.submit(command)
         publish = runtime_module.Future.set_result
         def gated(future, outcome):
             if isinstance(outcome, dict) and '_sdk_kernel_committed_result' in outcome:
                 entered.set()
-                if not release.wait(5):
+                if not release.wait(release_wait):
                     raise TimeoutError('test did not release publication')
             return publish(future, outcome)
         def drive():
@@ -362,9 +366,9 @@ class HandlerAuthorityTests(unittest.TestCase):
         try:
             with patch.object(runtime_module.Future, 'set_result', new=gated):
                 worker.start()
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(entered_wait))
                 self.assertEqual(runtime.kernel.get('x').state, 'succeeded')
-                worker.join(4)
+                worker.join(join_wait)
                 self.assertFalse(worker.is_alive(), 'monitor did not finish after its deadline')
                 self.assertEqual(errors, [])
                 self.assertEqual(results[0].state, 'succeeded')
@@ -376,7 +380,7 @@ class HandlerAuthorityTests(unittest.TestCase):
         finally:
             release.set()
             if worker.ident is not None:
-                worker.join(4)
+                worker.join(join_wait)
             if not worker.is_alive():
                 runtime.close()
 

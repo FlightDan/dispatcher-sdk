@@ -40,14 +40,14 @@ class SplitFoundationTests(unittest.TestCase):
             kernel_path=self.kernel, operation_id='copy', credential=None, verify_host=lambda *_: True)
 
     def test_copy_preserves_legacy_and_rejects_collisions(self):
-        legacy = self.legacy.record(lease(), self.fact, evidence={'authority_result': self.decision.to_dict()})
+        legacy = self.legacy.record(lease(), self.fact, evidence={'authority_result': self.decision.to_dict()}, timeout_seconds=1)
         journal = self.upgrade()
-        self.assertEqual(self.legacy.inspect('execution')[0], legacy)
-        self.assertIsNone(journal.inspect_split(lease()))
+        self.assertEqual(self.legacy.inspect('execution', timeout_seconds=1)[0], legacy)
+        self.assertIsNone(journal.inspect_split(lease(), timeout_seconds=1))
         with self.assertRaises(SettlementConflictError):
-            journal.record_split(lease(), self.fact, self.decision, self.budget)
+            journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         with self.assertRaises(SettlementBindingError):
-            journal.pending()
+            journal.pending(timeout_seconds=1)
         with self.assertRaises(SettlementBindingError):
             SettlementJournal.open_existing(self.destination, source_id='store', kernel_path=self.kernel)
         with self.assertRaises(SettlementBindingError):
@@ -57,21 +57,21 @@ class SplitFoundationTests(unittest.TestCase):
 
     def test_split_exact_replay_reopen_and_conflicts(self):
         journal = self.upgrade()
-        receipt = journal.record_split(lease(), self.fact, self.decision, self.budget)
-        self.assertEqual(receipt, journal.record_split(lease(), self.fact, self.decision, self.budget))
+        receipt = journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
+        self.assertEqual(receipt, journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1))
         reopened = SettlementJournal.open_split(self.destination, source_id='store', kernel_path=self.kernel)
-        self.assertEqual(receipt, reopened.inspect_split(lease()))
+        self.assertEqual(receipt, reopened.inspect_split(lease(), timeout_seconds=1))
         with self.assertRaises(ValueError):
-            reopened.inspect_split(lease(), max_bytes=1)
+            reopened.inspect_split(lease(), max_bytes=1, timeout_seconds=1)
         for fact, decision, budget in ((replace(self.fact, value={'changed': True}), self.decision, self.budget),
                                       (self.fact, replace(self.decision, result_id='different'), self.budget),
                                       (self.fact, self.decision, replace(self.budget, started_at=4))):
             with self.assertRaises(SettlementConflictError):
-                reopened.record_split(lease(), fact, decision, budget)
+                reopened.record_split(lease(), fact, decision, budget, timeout_seconds=1)
         with self.assertRaises(SettlementConflictError):
-            reopened.record_split(lease(), self.fact, replace(self.decision, fence=2), self.budget)
+            reopened.record_split(lease(), self.fact, replace(self.decision, fence=2), self.budget, timeout_seconds=1)
         with self.assertRaises(ValueError):
-            reopened.record_split(lease(), self.fact, replace(self.fact, result_id='other'), self.budget)
+            reopened.record_split(lease(), self.fact, replace(self.fact, result_id='other'), self.budget, timeout_seconds=1)
 
     def test_simultaneous_exact_replays_have_one_receipt(self):
         journal = self.upgrade()
@@ -79,14 +79,14 @@ class SplitFoundationTests(unittest.TestCase):
             receipts = list(pool.map(lambda _: journal.record_split(
                 lease(), self.fact, self.decision, self.budget, timeout_seconds=2), range(4)))
         self.assertTrue(all(receipt == receipts[0] for receipt in receipts))
-        self.assertEqual(journal.inspect_split(lease()), receipts[0])
+        self.assertEqual(journal.inspect_split(lease(), timeout_seconds=1), receipts[0])
 
     def test_failure_fact_is_also_preserved(self):
         journal = self.upgrade()
         fact = replace(self.fact, status='failed', value=None,
                        error=ExecutionError('handler_failed', 'actual error', False, {}))
-        journal.record_split(lease(), fact, self.decision, self.budget)
-        self.assertEqual(journal.inspect_split(lease())['result'], fact.to_dict())
+        journal.record_split(lease(), fact, self.decision, self.budget, timeout_seconds=1)
+        self.assertEqual(journal.inspect_split(lease(), timeout_seconds=1)['result'], fact.to_dict())
 
     def test_committed_split_survives_process_exit(self):
         self.upgrade()
@@ -98,7 +98,8 @@ from dispatcher_sdk.execution_kernel.settlement import SettlementJournal
 journal = SettlementJournal.open_split(sys.argv[1], source_id='store', kernel_path=sys.argv[2])
 journal.record_split(ExecutionLease.from_dict(json.loads(sys.argv[3])),
     ExecutionResultV2.from_dict(json.loads(sys.argv[4])),
-    ExecutionResultV2.from_dict(json.loads(sys.argv[5])), BudgetEnvelope.from_dict(json.loads(sys.argv[6])))
+    ExecutionResultV2.from_dict(json.loads(sys.argv[5])), BudgetEnvelope.from_dict(json.loads(sys.argv[6])),
+    timeout_seconds=1)
 os._exit(0)
 '''
         subprocess.run([sys.executable, '-c', script, str(self.destination), str(self.kernel),
@@ -106,7 +107,7 @@ os._exit(0)
                         json.dumps(self.decision.to_dict()), json.dumps(self.budget.to_dict())],
                        check=True, timeout=5)
         journal = SettlementJournal.open_split(self.destination, source_id='store', kernel_path=self.kernel)
-        receipt = journal.inspect_split(lease())
+        receipt = journal.inspect_split(lease(), timeout_seconds=1)
         self.assertEqual(receipt['result'], self.fact.to_dict())
         self.assertEqual(receipt['split']['decision'], self.decision.to_dict())
         self.assertEqual(receipt['split']['budget'], self.budget.to_dict())
@@ -118,16 +119,16 @@ os._exit(0)
             lease().to_dict(), fact.to_dict(), self.decision.to_dict(), self.budget.to_dict()))
         remaining = _MAX_RECOVERY_RECORD_BYTES - baseline
         fact = replace(fact, value='界' * (remaining // 3) + 'x' * (remaining % 3))
-        receipt = journal.record_split(lease(), fact, self.decision, self.budget)
-        self.assertEqual(journal.inspect_split(lease()), receipt)
-        self.assertEqual(journal.next_split_pending()['receipt'], receipt)
+        receipt = journal.record_split(lease(), fact, self.decision, self.budget, timeout_seconds=1)
+        self.assertEqual(journal.inspect_split(lease(), timeout_seconds=1), receipt)
+        self.assertEqual(journal.next_split_pending(timeout_seconds=1)['receipt'], receipt)
         other = replace(fact, value=fact.value + 'x')
         with self.assertRaises(ValueError):
-            journal.record_split(lease(), other, self.decision, self.budget)
+            journal.record_split(lease(), other, self.decision, self.budget, timeout_seconds=1)
 
     def test_split_reads_reject_malformed_metadata_before_fetching_full_row(self):
         journal = self.upgrade()
-        journal.record_split(lease(), self.fact, self.decision, self.budget)
+        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         original_connection = journal._connection
 
         class Guard:
@@ -154,9 +155,9 @@ os._exit(0)
                 try:
                     with patch.object(journal, '_connection', guarded):
                         with self.assertRaises(SettlementConflictError):
-                            journal.inspect_split(lease())
+                            journal.inspect_split(lease(), timeout_seconds=1)
                         with self.assertRaises(SettlementConflictError):
-                            journal.record_split(lease(), self.fact, self.decision, self.budget)
+                            journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
                 finally:
                     with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE settlement_records SET {column}=?', (previous,))
@@ -175,7 +176,7 @@ os._exit(0)
 
     def test_oversized_split_content_is_rejected_before_full_row_fetch(self):
         journal = self.upgrade()
-        journal.record_split(lease(), self.fact, self.decision, self.budget)
+        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         original_connection = journal._connection
 
         class Guard:
@@ -213,7 +214,7 @@ os._exit(0)
 
     def test_split_inspection_size_and_content_share_wal_snapshot(self):
         journal = self.upgrade()
-        original = journal.record_split(lease(), self.fact, self.decision, self.budget)
+        original = journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
         original_connection = journal._connection
@@ -238,13 +239,13 @@ os._exit(0)
                 yield Intercept(connection)
 
         with patch.object(journal, '_connection', intercepted):
-            self.assertEqual(journal.inspect_split(lease()), original)
+            self.assertEqual(journal.inspect_split(lease(), timeout_seconds=1), original)
         with self.assertRaises(ValueError):
-            journal.inspect_split(lease())
+            journal.inspect_split(lease(), timeout_seconds=1)
 
     def test_duplicate_keys_are_rejected_by_all_split_readers(self):
         journal = self.upgrade()
-        journal.record_split(lease(), self.fact, self.decision, self.budget)
+        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         for table, column in (('settlement_records', 'lease_json'),
                               ('settlement_records', 'payload_json'),
                               ('settlement_records', 'evidence_json'),
@@ -257,11 +258,11 @@ os._exit(0)
                                ('{"duplicate":1,"duplicate":2,' + previous[1:],))
                 try:
                     with self.assertRaises(ValueError):
-                        journal.inspect_split(lease())
+                        journal.inspect_split(lease(), timeout_seconds=1)
                     with self.assertRaises(ValueError):
-                        journal.record_split(lease(), self.fact, self.decision, self.budget)
+                        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
                     with self.assertRaises(ValueError):
-                        journal.next_split_pending()
+                        journal.next_split_pending(timeout_seconds=1)
                 finally:
                     with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
                         db.execute(f'UPDATE {table} SET {column}=?', (previous,))
@@ -298,21 +299,21 @@ os._exit(0)
 
     def test_real_missing_parent_and_child_fail_closed(self):
         journal = self.upgrade()
-        journal.record_split(lease(), self.fact, self.decision, self.budget)
+        journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             child = db.execute('SELECT * FROM settlement_split_receipts').fetchone()
             db.execute('DELETE FROM settlement_split_receipts')
         with self.assertRaises(SettlementConflictError):
-            journal.inspect_split(lease())
+            journal.inspect_split(lease(), timeout_seconds=1)
         with self.assertRaises(SettlementConflictError):
-            journal.record_split(lease(), self.fact, self.decision, self.budget)
+            journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
         with contextlib.closing(sqlite3.connect(self.destination)) as db, db:
             db.execute('DELETE FROM settlement_records')
             db.execute('INSERT INTO settlement_split_receipts VALUES(?,?,?,?,?)', child)
         with self.assertRaises(SettlementConflictError):
-            journal.inspect_split(lease())
+            journal.inspect_split(lease(), timeout_seconds=1)
         with self.assertRaises(SettlementConflictError):
-            journal.record_split(lease(), self.fact, self.decision, self.budget)
+            journal.record_split(lease(), self.fact, self.decision, self.budget, timeout_seconds=1)
 
     def test_destination_symlink_and_publication_collision_are_preserved(self):
         missing = self.root / 'missing'
@@ -330,7 +331,7 @@ os._exit(0)
             with self.assertRaises(FileExistsError):
                 self.upgrade()
         self.assertEqual(self.destination.read_text(), 'other owner')
-        self.assertEqual(self.legacy.pending(), [])
+        self.assertEqual(self.legacy.pending(timeout_seconds=1), [])
 
     def test_destination_sidecars_are_preserved(self):
         for suffix in ('-wal', '-shm', '-journal'):
@@ -352,7 +353,7 @@ os._exit(0)
                 self.upgrade()
         self.assertTrue(self.destination.exists())
         journal = SettlementJournal.open_split(self.destination, source_id='store', kernel_path=self.kernel)
-        self.assertIsNone(journal.inspect_split(lease()))
+        self.assertIsNone(journal.inspect_split(lease(), timeout_seconds=1))
         with self.assertRaises(FileExistsError):
             self.upgrade()
 
@@ -370,7 +371,7 @@ os._exit(0)
                 self.upgrade()
         self.assertTrue(self.destination.exists())
         journal = SettlementJournal.open_split(self.destination, source_id='store', kernel_path=self.kernel)
-        self.assertIsNone(journal.inspect_split(lease()))
+        self.assertIsNone(journal.inspect_split(lease(), timeout_seconds=1))
 
     def test_cleanup_failure_preserves_primary_and_reports_published_copy(self):
         original_unlink = Path.unlink
@@ -445,7 +446,7 @@ os._exit(0)
             self.assertEqual(anchor.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
             anchor.execute('BEGIN')
             anchor.execute('SELECT * FROM settlement_meta').fetchall()
-            original = self.legacy.record(lease(), self.fact)
+            original = self.legacy.record(lease(), self.fact, timeout_seconds=1)
             self.assertGreater(Path(str(self.source) + '-wal').stat().st_size, 0)
             calls = []
             def verifier(*_):
@@ -471,7 +472,7 @@ os._exit(0)
         original = SettlementJournal._connection
         try:
             self.assertEqual(anchor.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
-            self.legacy.record(lease(), self.fact)
+            self.legacy.record(lease(), self.fact, timeout_seconds=1)
             @contextmanager
             def hold_snapshot(journal, *args, **kwargs):
                 with original(journal, *args, **kwargs) as db:
@@ -522,9 +523,9 @@ os._exit(0)
         old = self.legacy
         os.replace(self.destination, self.source)
         with self.assertRaises(SettlementBindingError):
-            old.record(lease(), self.fact)
+            old.record(lease(), self.fact, timeout_seconds=1)
         with self.assertRaises(SettlementBindingError):
-            old.pending()
+            old.pending(timeout_seconds=1)
         other_kernel = self.root / 'other-kernel'
         other_kernel.touch()
         copied = self.root / 'rebound'

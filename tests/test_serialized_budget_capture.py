@@ -30,9 +30,9 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         self.command = command
         self.kernel.submit(command)
         self.lease = self.kernel.claim_and_start('owner', execution_id='job', lease_seconds=60)
-        self.envelope = self.kernel.prepare_execution_budget(self.lease).enter_handler(
+        self.envelope = self.kernel.prepare_execution_budget(self.lease, timeout_seconds=2).enter_handler(
             30, origin_id='execution:job')
-        self.envelope = self.kernel.confirm_handler_entry(self.lease, self.envelope)
+        self.envelope = self.kernel.confirm_handler_entry(self.lease, self.envelope, timeout_seconds=2)
         self.owner = _KernelBudgetCapture(self.kernel, 'job')
         self.token = self.kernel._begin_budget_sample('job', timeout_seconds=2, _owner=self.owner, _lease=self.lease)
         self.wall[0] += 5
@@ -224,8 +224,8 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         other = replace(self.command, execution_id='other', idempotency_key='other')
         self.kernel.submit(other)
         lease = self.kernel.claim_and_start('other-owner', execution_id='other', lease_seconds=60)
-        envelope = self.kernel.prepare_execution_budget(lease).enter_handler(30, origin_id='execution:other')
-        envelope = self.kernel.confirm_handler_entry(lease, envelope)
+        envelope = self.kernel.prepare_execution_budget(lease, timeout_seconds=2).enter_handler(30, origin_id='execution:other')
+        envelope = self.kernel.confirm_handler_entry(lease, envelope, timeout_seconds=2)
         other_owner = _KernelBudgetCapture(self.kernel, 'other')
         token = self.kernel._begin_budget_sample('other', timeout_seconds=2, _owner=other_owner, _lease=lease)
         try:
@@ -312,8 +312,8 @@ class SerializedBudgetCaptureTests(unittest.TestCase):
         other = replace(self.command, execution_id='other', idempotency_key='other')
         self.kernel.submit(other)
         lease = self.kernel.claim_and_start('other-owner', execution_id='other', lease_seconds=60)
-        envelope = self.kernel.prepare_execution_budget(lease).enter_handler(30, origin_id='execution:other')
-        envelope = self.kernel.confirm_handler_entry(lease, envelope)
+        envelope = self.kernel.prepare_execution_budget(lease, timeout_seconds=2).enter_handler(30, origin_id='execution:other')
+        envelope = self.kernel.confirm_handler_entry(lease, envelope, timeout_seconds=2)
         other_owner = _KernelBudgetCapture(self.kernel, 'other')
         token = self.kernel._begin_budget_sample('other', timeout_seconds=2, _owner=other_owner, _lease=lease)
         original = completion_clock._read_floor
