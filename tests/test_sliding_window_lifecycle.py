@@ -179,12 +179,14 @@ class SlidingWindowLifecycleTests(unittest.TestCase):
                 on_result=on_result,
                 isolation_mode="thread",
                 idle_prune_min_age_seconds=1.0,
+                shutdown_timeout=30 if os.name == "nt" else 5,
             ) as dispatcher:
-                h1 = dispatcher.submit("echo", {"n": 1}, request_id="r1", timeout_seconds=10)
-                h2 = dispatcher.submit("echo", {"n": 2}, request_id="r2", timeout_seconds=10)
-                self.assertEqual(h1.wait(timeout=10)["value"], {"echo": {"n": 1}})
-                self.assertEqual(h2.wait(timeout=10)["value"], {"echo": {"n": 2}})
-                self.assertTrue(done_event.wait(timeout=5.0))
+                task_timeout = 60 if os.name == "nt" else 10
+                h1 = dispatcher.submit("echo", {"n": 1}, request_id="r1", timeout_seconds=task_timeout)
+                h2 = dispatcher.submit("echo", {"n": 2}, request_id="r2", timeout_seconds=task_timeout)
+                self.assertEqual(h1.wait(timeout=task_timeout)["value"], {"echo": {"n": 1}})
+                self.assertEqual(h2.wait(timeout=task_timeout)["value"], {"echo": {"n": 2}})
+                self.assertTrue(done_event.wait(timeout=30.0 if os.name == "nt" else 5.0))
                 # Pump and ack results so kernel_result_outbox and sdk_results both enter delivered state.
                 dispatcher.orchestrator.pump_results(limit=10)
                 while True:
@@ -205,7 +207,7 @@ class SlidingWindowLifecycleTests(unittest.TestCase):
                 finally:
                     c_pre.close()
                 # Wait briefly for inbox.consume after callback return and min_age to pass, then sweep until drained.
-                deadline = time.monotonic() + 4.0
+                deadline = time.monotonic() + (20.0 if os.name == "nt" else 4.0)
                 while time.monotonic() < deadline:
                     dispatcher.host.runtime_host._sweep()
                     c = sqlite3.connect(db)

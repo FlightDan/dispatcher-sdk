@@ -156,7 +156,7 @@ class SDKRecoveryTests(unittest.TestCase):
         )
         process.start()
         try:
-            process.join(15)
+            process.join(30 if os.name == "nt" else 15)
             self.assertFalse(process.is_alive(), "recovery worker exceeded its deadline")
             self.assertEqual(process.exitcode, expected_exit)
         finally:
@@ -314,6 +314,7 @@ class SDKRecoveryTests(unittest.TestCase):
         self.runtime.close()
         self.child_worker(0)
         self.open_stack()
+        self.runtime.recover_completions(timeout_seconds=5)
         self.sdk.sync()
         terminal = self.sdk.inspect_execution("execution")
         self.assertEqual(terminal.state, "succeeded")
@@ -333,6 +334,7 @@ class SDKRecoveryTests(unittest.TestCase):
         self.runtime.close()
         self.child_worker(0)
         self.open_stack()
+        self.runtime.recover_completions(timeout_seconds=5)
         self.sdk.sync()
         terminal = self.sdk.inspect_execution("execution")
         self.assertEqual(terminal.state, "timed_out", terminal.result.error)

@@ -38,6 +38,12 @@ def _uses_builtin_effects(context) -> bool:
 def _poll_active(context, app) -> bool:
     if app._closing.is_set():
         return False
+    shared_host = getattr(app, "_shared_runtime_host", None)
+    if (
+        shared_host is not None
+        and getattr(getattr(shared_host, "_stop_event", None), "is_set", lambda: False)()
+    ):
+        return False
     effects = context.effects
     if _uses_builtin_effects(context):
         return bool(

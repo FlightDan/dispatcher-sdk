@@ -868,6 +868,15 @@ class Dispatcher:
                 self._state = "stopping"
                 self._stop.set()
             self._notify_task_wakeup()
+            for mounted in tuple(self._mounted_agents):
+                app_obj = getattr(mounted, "app", None)
+                if app_obj is not None:
+                    closing = getattr(app_obj, "_closing", None)
+                    if closing is not None:
+                        closing.set()
+                    notify = getattr(app_obj, "_notify_invocation_wakeup", None)
+                    if callable(notify):
+                        notify()
             if self._managed_stall_supervisor is not None:
                 try:
                     self._managed_stall_supervisor.close(timeout=max(0., deadline-time.monotonic()))

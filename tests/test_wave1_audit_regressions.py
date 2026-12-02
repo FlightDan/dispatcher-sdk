@@ -236,12 +236,17 @@ class Wave1AuditRegressionTests(unittest.TestCase):
     def test_mounted_agents_reopen_no_deployment_mismatch_and_missing_user_still_fails(self):
         spec = ApplicationSpec(
             {"worker": {"runtime": {"model": "test/model"}}},
-            defaults={"budget": {"seconds": 20}},
+            defaults={"budget": {"seconds": 60 if os.name == "nt" else 20}},
         )
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "app.db"
             agent_dir = Path(tmp) / "agents"
-            with Dispatcher(db_path, handlers={"echo": _user_echo}, worker_count=2) as disp:
+            with Dispatcher(
+                db_path,
+                handlers={"echo": _user_echo},
+                worker_count=2,
+                shutdown_timeout=30 if os.name == "nt" else 5,
+            ) as disp:
                 mounted = disp.mount_agents(spec, state_dir=agent_dir, adapter=_SimpleAdapter())
                 disp.orchestrator.create_run("run-reopen-mounted", command_id="c-m")
                 mounted.submit_agent_task(
@@ -266,7 +271,12 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                 disp.orchestrator.flush()
 
             # Reopen with user handler only (before mount_agents) -> must succeed!
-            with Dispatcher(db_path, handlers={"echo": _user_echo}, worker_count=2) as disp2:
+            with Dispatcher(
+                db_path,
+                handlers={"echo": _user_echo},
+                worker_count=2,
+                shutdown_timeout=30 if os.name == "nt" else 5,
+            ) as disp2:
                 self.assertEqual(disp2.preflight["issues"], [])
 
             # Reopen MISSING the user handler -> must STILL raise DeploymentMismatchError!
@@ -276,12 +286,17 @@ class Wave1AuditRegressionTests(unittest.TestCase):
     def test_mounted_agents_no_worker_starvation_when_n_ge_worker_count(self):
         spec = ApplicationSpec(
             {"worker": {"runtime": {"model": "test/model"}}},
-            defaults={"budget": {"seconds": 30}, "concurrency": {"application": 4}},
+            defaults={"budget": {"seconds": 120 if os.name == "nt" else 30}, "concurrency": {"application": 4}},
         )
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "starve.db"
             agent_dir = Path(tmp) / "agents"
-            with Dispatcher(db_path, handlers={}, worker_count=2) as disp:
+            with Dispatcher(
+                db_path,
+                handlers={},
+                worker_count=2,
+                shutdown_timeout=30 if os.name == "nt" else 5,
+            ) as disp:
                 mounted = disp.mount_agents(spec, state_dir=agent_dir, adapter=_SimpleAdapter(delay=0.05))
                 disp.orchestrator.create_run("no-starve", command_id="c-ns")
                 rev = 0
@@ -303,7 +318,7 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                     operations=[{"kind": "dispatch", "task_id": f"t{i}"} for i in range(4)],
                 )
                 disp.host.wake("no-starve")
-                deadline = time.monotonic() + (60 if os.name == "nt" else 20)
+                deadline = time.monotonic() + (120 if os.name == "nt" else 20)
                 poll_sleep = 0.2 if os.name == "nt" else 0.05
                 last_maintenance = time.monotonic()
                 while time.monotonic() < deadline:

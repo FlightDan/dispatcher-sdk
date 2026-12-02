@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
 import time
@@ -39,11 +40,17 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
     )
     deadline_at = context.command.deadline_at
     last_heartbeat = 0.0
+    last_recover = 0.0
     controller_thread: threading.Thread | None = None
     controller_started_for: str | None = None
     hostless = getattr(app, "_shared_runtime_host", None) is None
+    cond = getattr(app, "_invocation_wakeup", None)
     try:
         while True:
+            seq = None
+            if cond is not None:
+                with cond:
+                    seq = getattr(app, "_invocation_seq", 0)
             if hostless:
                 try:
                     app._pump()
@@ -96,7 +103,7 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
             if host_stopping:
                 raise RuntimeError(f"mounted agent task {inv['invocation_id']} interrupted by host shutdown")
             now_m = time.monotonic()
-            if context.activity is not None and now_m - last_heartbeat >= 0.2:
+            if context.activity is not None and now_m - last_heartbeat >= 2.0:
                 try:
                     context.activity.heartbeat()
                 except Exception:
@@ -130,6 +137,7 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
             progressed = False
             needs_reconcile = False
             needs_flush = False
+            needs_recover = False
             for row in run_rows:
                 if row.get("state") in _TERMINAL:
                     continue
@@ -151,6 +159,14 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                         pass
                 elif snap.result is not None or snap.state in {"cancelled", "recovery_required"}:
                     needs_reconcile = True
+                elif snap.state == "running" and snap.result is None:
+                    needs_recover = True
+            if needs_recover and time.monotonic() - last_recover >= 0.5:
+                last_recover = time.monotonic()
+                try:
+                    runtime.recover_completions(timeout_seconds=0.25, _exclude_inflight=True)
+                except Exception:
+                    pass
             if not hostless and needs_flush:
                 try:
                     app.orchestrator.flush()
@@ -180,7 +196,13 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                     app._reconcile_one(invocation.invocation_id)
                 except Exception:
                     pass
-            time.sleep(0.01 if hostless or progressed else 0.02)
+            wait_for = 0.01 if hostless or progressed else (0.1 if os.name == "nt" else 0.03)
+            if cond is not None and not hostless and not progressed:
+                with cond:
+                    if getattr(app, "_invocation_seq", 0) == seq:
+                        cond.wait(wait_for)
+            else:
+                time.sleep(wait_for)
     finally:
         if controller_thread is not None and controller_thread.is_alive():
             controller_thread.join(timeout=1.0)

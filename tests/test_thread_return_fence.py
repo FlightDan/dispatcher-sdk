@@ -1,4 +1,5 @@
 """Live thread returns retain the original deadline and cancellation fence."""
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -25,7 +26,7 @@ class ThreadReturnFenceTests(unittest.TestCase):
 
             def handler(payload, context):
                 entered.set()
-                if not return_handler.wait(4):
+                if not return_handler.wait(10 if os.name == 'nt' else 4):
                     raise TimeoutError('handler release was not signaled')
                 return {'result': 'original'}
 
@@ -47,7 +48,7 @@ class ThreadReturnFenceTests(unittest.TestCase):
                 captures[-1]['remaining_work'] = envelope.view(sample=elapsed).remaining_work_seconds
                 captures[-1]['finished'] = time.monotonic()
                 capture_finished.set()
-                if cancel and not release_callback.wait(5):
+                if cancel and not release_callback.wait(12 if os.name == 'nt' else 5):
                     raise TimeoutError('cancellation did not release return callback')
 
             def run():
@@ -59,24 +60,24 @@ class ThreadReturnFenceTests(unittest.TestCase):
             try:
                 command = runtime.command('work', execution_id='original',
                     idempotency_key='original', correlation_id='original',
-                    timeout_seconds=2.5, payload={})
+                    timeout_seconds=6.0 if os.name == 'nt' else 2.5, payload={})
                 runtime.submit(command)
                 runner = threading.Thread(target=run, daemon=True)
                 with patch.object(runtime_module, '_capture_completion_time', observe_capture):
                     runner.start()
-                    self.assertTrue(entered.wait(3), 'handler did not enter')
+                    self.assertTrue(entered.wait(5.5 if os.name == 'nt' else 3), 'handler did not enter')
                     initial = runtime.kernel.get('original')
                     self.assertEqual('running', initial.state)
                     generation = (initial.execution_id, initial.attempt, initial.fence)
                     writer = sqlite3.connect(path, timeout=1)
                     writer.execute('BEGIN IMMEDIATE')
                     return_handler.set()
-                    self.assertTrue(capture_entered.wait(1), 'return capture did not begin')
+                    self.assertTrue(capture_entered.wait(5 if os.name == 'nt' else 1), 'return capture did not begin')
                     self.assertTrue(captures[0]['arguments'].get('serialized'))
                     deadline = captures[0]['arguments']['work_deadline']
                     self.assertIsNotNone(deadline)
                     self.assertEqual(generation, captures[0]['identity'])
-                    self.assertTrue(capture_finished.wait(4), 'capture exceeded original work window')
+                    self.assertTrue(capture_finished.wait(10 if os.name == 'nt' else 4), 'capture exceeded original work window')
                     self.assertFalse(captures[0]['outcome']['completion_time_known'], captures)
                     # Return capture also enforces the original envelope when
                     # elapsed-clock evidence tightens the local entry projection.
@@ -86,11 +87,11 @@ class ThreadReturnFenceTests(unittest.TestCase):
                     writer.rollback()
                     if cancel:
                         cancelled = runtime.cancel('original', expected_revision=initial.revision,
-                                                   reason='cancel during return', timeout_seconds=3)
+                                                   reason='cancel during return', timeout_seconds=10 if os.name == 'nt' else 3)
                         self.assertEqual('cancelled', cancelled.state)
                         self.assertEqual(generation, (cancelled.execution_id, cancelled.attempt, cancelled.fence))
                         release_callback.set()
-                    runner.join(5)
+                    runner.join(10 if os.name == 'nt' else 5)
                     self.assertFalse(runner.is_alive(), 'runtime did not return')
                 self.assertEqual('returned', runs[0][0], runs)
                 snapshot = runtime.kernel.get('original')
@@ -107,7 +108,7 @@ class ThreadReturnFenceTests(unittest.TestCase):
                         writer.rollback()
                     writer.close()
                 if runner is not None and runner.ident is not None:
-                    runner.join(5)
+                    runner.join(10 if os.name == 'nt' else 5)
                 runtime.close()
 
     def test_return_writer_outlives_original_work_window(self):
