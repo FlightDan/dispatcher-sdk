@@ -41,6 +41,7 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
     deadline_at = context.command.deadline_at
     last_heartbeat = 0.0
     last_recover = 0.0
+    queued_since: dict[str, float] = {}
     controller_thread: threading.Thread | None = None
     controller_started_for: str | None = None
     hostless = getattr(app, "_shared_runtime_host", None) is None
@@ -152,19 +153,36 @@ def _execute_agent_task(payload: dict[str, Any], context: Any) -> dict[str, Any]
                 if snap is None:
                     needs_flush = True
                 elif snap.state == "queued":
-                    try:
-                        if runtime.run_once(execution_id=exec_id) is not None:
-                            progressed = True
-                    except Exception:
-                        pass
+                    host_saturated = (
+                        hostless
+                        or shared_host is None
+                        or len(getattr(shared_host, "_futures", ()))
+                        >= int(getattr(shared_host, "worker_count", 0) or 0)
+                        or (now_m - queued_since.setdefault(exec_id, now_m))
+                        >= (0.5 if os.name == "nt" else 0.15)
+                    )
+                    if host_saturated:
+                        try:
+                            if runtime.run_once(execution_id=exec_id) is not None:
+                                progressed = True
+                        except Exception:
+                            pass
+                    elif shared_host is not None:
+                        shared_host.wake(inv["run_id"])
                 elif snap.result is not None or snap.state in {"cancelled", "recovery_required"}:
+                    queued_since.pop(exec_id, None)
                     needs_reconcile = True
                 elif snap.state == "running" and snap.result is None:
+                    queued_since.pop(exec_id, None)
                     needs_recover = True
-            if needs_recover and time.monotonic() - last_recover >= 0.5:
+            recover_interval = 1.0 if os.name == "nt" else 0.5
+            if needs_recover and time.monotonic() - last_recover >= recover_interval:
                 last_recover = time.monotonic()
                 try:
-                    runtime.recover_completions(timeout_seconds=0.25, _exclude_inflight=True)
+                    runtime.recover_completions(
+                        timeout_seconds=1.0 if os.name == "nt" else 0.25,
+                        _exclude_inflight=True,
+                    )
                 except Exception:
                     pass
             if not hostless and needs_flush:

@@ -23,6 +23,7 @@ from types import MappingProxyType
 from uuid import UUID, uuid4
 
 from .._sqlite_admission import inprocess_write_gate, retry_sqlite_admission
+from .._sqlite_errors import is_sqlite_contention
 from ..maintenance import (MaintenanceBusyError, maintenance_lease, storage_participant,
                            _ParticipationCleanupReceipt,
                            _acquire, _assert_not_retired, _coordination_paths,
@@ -1783,6 +1784,7 @@ class SettlementJournal:
                 yield connection
                 if time.monotonic() >= deadline:
                     raise SettlementBusyError("settlement journal operation budget elapsed")
+                connection.set_progress_handler(None, 0)
                 if write:
                     def commit():
                         # Admission can expire without calling SQLite at all. Mark
@@ -1790,8 +1792,23 @@ class SettlementJournal:
                         # failed/interrupted attempts retain it until proven success.
                         if _evidence is not None:
                             _evidence.commit_uncertain = True
-                        return connection.commit()
-                    admit(commit, commit=True)
+                        try:
+                            return connection.commit()
+                        except sqlite3.OperationalError as exc:
+                            if is_sqlite_contention(exc) and connection.in_transaction:
+                                if _evidence is not None:
+                                    _evidence.commit_uncertain = False
+                            raise
+                    try:
+                        admit(commit, commit=True)
+                    except BaseException:
+                        if _evidence is not None and not _evidence.commit_uncertain and connection.in_transaction:
+                            try:
+                                connection.rollback()
+                            except BaseException:
+                                _evidence.commit_uncertain = True
+                                raise
+                        raise
                 elif connection.in_transaction:
                     connection.rollback()
                 if _evidence is not None:
@@ -1806,6 +1823,10 @@ class SettlementJournal:
                     raise SettlementBusyError(str(exc)) from exc
                 raise
             finally:
+                try:
+                    connection.set_progress_handler(None, 0)
+                except Exception:
+                    pass
                 # Closing rolls back an uncommitted write even after a failed COMMIT.
                 if use_intent:
                     _close_intent_preserving_interrupt(connection)

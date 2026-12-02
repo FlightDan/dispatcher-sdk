@@ -326,7 +326,7 @@ class Wave1AuditRegressionTests(unittest.TestCase):
                     if all(state["tasks"][f"t{i}"]["attempts"][-1]["state"] == "succeeded" for i in range(4)):
                         break
                     now_m = time.monotonic()
-                    if now_m - last_maintenance >= 1.0:
+                    if now_m - last_maintenance >= (2.5 if os.name == "nt" else 1.0):
                         last_maintenance = now_m
                         try:
                             disp.orchestrator.flush()

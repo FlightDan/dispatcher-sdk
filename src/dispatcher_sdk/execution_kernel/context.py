@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import threading
 import time
@@ -299,7 +300,7 @@ class HandlerContext:
                 if self._budget_capture is None:
                     self._budget_capture = _KernelBudgetCapture(self._kernel, self.command.execution_id,
                         sample=lambda: self._sample(), lease=self.lease)
-                timeout = .1 if timeout_seconds is None else timeout_seconds
+                timeout = (1.0 if os.name == "nt" else .1) if timeout_seconds is None else timeout_seconds
                 deadline = time.monotonic() + timeout
                 if self._budget_capture._pending is not None:
                     envelope = self._budget_capture.finish_pending(envelope, timeout_seconds=timeout)

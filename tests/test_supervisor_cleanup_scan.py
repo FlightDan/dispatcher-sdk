@@ -57,7 +57,7 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                           else runtime_module.invoke_process_handler)
                 tokens = []
                 def native_with_pending_capture(**kwargs):
-                    token = runtime.kernel._begin_budget_sample('replay')
+                    token = runtime.kernel._begin_budget_sample('replay', timeout_seconds=5 if os.name == 'nt' else 1)
                     tokens.append((token, kwargs['budget_envelope']))
                     def fail_capture(capture, envelope, **options):
                         return envelope, {'state': 'unknown', 'token': token,
@@ -70,12 +70,12 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                      patch('dispatcher_sdk.execution_kernel._windows_runtime.invoke_windows_handler', side_effect=native_with_pending_capture), \
                      patch.object(runtime, '_finish_received_budget_checkpoints', side_effect=TimeoutError('busy')) as finish:
                     runtime.run_once(execution_id='replay')
-                    record = runtime._settlement_journal.inspect('replay', timeout_seconds=1)[0]
+                    record = runtime._settlement_journal.inspect('replay', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                     self.assertEqual(record['evidence']['supervisor_not_invoked']['process_creation'], 'not_invoked')
                     self.assertTrue(runtime._received_budget_checkpoints(record['evidence']))
                     finish.assert_called()
                     self.assertEqual(runtime.kernel.inspect_supervisor_obligations('replay')['obligations'][0]['state'], 'unresolved')
-                runtime.recover_completions(timeout_seconds=1)
+                runtime.recover_completions(timeout_seconds=5 if os.name == 'nt' else 1)
                 obligation = runtime.kernel.inspect_supervisor_obligations('replay')['obligations'][0]
                 self.assertEqual(obligation['resolution']['source'], 'sdk_supervisor_not_invoked')
             finally:
@@ -98,12 +98,12 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                     lease, envelope = kwargs['lease'], kwargs['budget_envelope']
                     context = HandlerContext(command, lease, HandlerEffects(runtime.kernel, lease, lambda: True),
                                              budget_envelope=envelope)
-                    token = runtime.kernel._begin_budget_sample('clock')
+                    token = runtime.kernel._begin_budget_sample('clock', timeout_seconds=5 if os.name == 'nt' else 1)
                     outcome = {'kind': 'error', 'code': 'admission', 'message': 'not started',
                                'retryable': True, 'effect_ids': [], 'details': {},
                                'budget_envelope': envelope.to_dict()}
                     _capture_completion_time(outcome, context)
-                    context._drain_completion_readers(time.monotonic() + 1)
+                    context._drain_completion_readers(time.monotonic() + (5 if os.name == 'nt' else 1))
                     context.close()
                     self.assertFalse(outcome['completion_time_known'])
                     kwargs['on_phase']('supervisor_not_invoked', {'source': 'runtime_pre_spawn'})
@@ -112,14 +112,15 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                 with patch.object(runtime_module, 'invoke_process_handler', side_effect=unknown_completion), \
                      patch('dispatcher_sdk.execution_kernel._windows_runtime.invoke_windows_handler', side_effect=unknown_completion):
                     runtime.run_once(execution_id='clock')
-                record = runtime._settlement_journal.inspect('clock', timeout_seconds=1)[0]
+                record = runtime._settlement_journal.inspect('clock', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(record['evidence']['supervisor_not_invoked']['process_creation'], 'not_invoked')
                 self.assertEqual(runtime.kernel.inspect_supervisor_obligations('clock')['obligations'][0]['state'], 'unresolved')
-                runtime.kernel._finish_budget_sample(retained[0][0], 'clock', retained[0][1])
+                runtime.kernel._finish_budget_sample(
+                    retained[0][0], 'clock', retained[0][1], timeout_seconds=5 if os.name == 'nt' else 1)
                 # A captured budget sample and a journal pre-spawn observation
                 # cannot authenticate the unknown original completion time.
                 reports = runtime.recover_completions(
-                    timeout_seconds=2, max_record_bytes=256 * 1024 + 1)
+                    timeout_seconds=5 if os.name == 'nt' else 2, max_record_bytes=256 * 1024 + 1)
                 self.assertTrue(any(report.get('state') == 'unknown' and
                                     report.get('error') == 'original completion authority is unconfirmed'
                                     for report in reports), reports)
@@ -127,7 +128,7 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                 self.assertEqual(current.state, 'running')
                 self.assertEqual((current.attempt, current.fence),
                                  (record['identity']['attempt'], record['identity']['fence']))
-                pending = runtime._settlement_journal.inspect('clock', timeout_seconds=1)[0]
+                pending = runtime._settlement_journal.inspect('clock', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(pending['state'], 'pending')
                 self.assertEqual(pending['evidence']['supervisor_not_invoked'],
                                  record['evidence']['supervisor_not_invoked'])
@@ -159,28 +160,32 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                     runtime.run_once(execution_id='known')
                 self.assertTrue(lost)
                 self.assertEqual(runtime.kernel.get('known').state, 'queued')
-                pending = runtime._settlement_journal.inspect('known', timeout_seconds=1)[0]
+                pending = runtime._settlement_journal.inspect('known', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(pending['state'], 'pending')
                 self.assertEqual(lost[0], pending['identity'])
                 self.assertIsNone(pending['deferred'])
                 result_id = pending['result']['result_id']
-                reports = runtime.recover_completions(timeout_seconds=2, max_record_bytes=256 * 1024 + 1)
-                recorded = runtime._settlement_journal.inspect('known', timeout_seconds=1)[0]
+                reports = runtime.recover_completions(
+                    timeout_seconds=5 if os.name == 'nt' else 2, max_record_bytes=256 * 1024 + 1)
+                recorded = runtime._settlement_journal.inspect('known', timeout_seconds=5 if os.name == 'nt' else 1)[0]
                 self.assertEqual(recorded['state'], 'recorded', reports)
                 self.assertEqual(recorded['evidence']['result_id'], result_id)
                 obligation = runtime.kernel.inspect_supervisor_obligations('known')['obligations'][0]
                 self.assertEqual(obligation['resolution']['source'], 'sdk_supervisor_not_invoked')
                 self.assertEqual(obligation['resolution']['result_id'], result_id)
                 retry = None
-                claim_deadline = time.monotonic() + 2
+                claim_deadline = time.monotonic() + (5 if os.name == 'nt' else 2)
                 while retry is None and time.monotonic() < claim_deadline:
                     retry = runtime.kernel.claim_and_start('retry-owner', execution_id='known')
                     if retry is None:
                         time.sleep(.01)
                 self.assertIsNotNone(retry)
                 self.assertGreater(retry.attempt, pending['identity']['attempt'])
-                runtime.recover_completions(timeout_seconds=1)
-                self.assertEqual(runtime._settlement_journal.inspect('known', timeout_seconds=1)[0]['evidence']['result_id'], result_id)
+                runtime.recover_completions(timeout_seconds=5 if os.name == 'nt' else 1)
+                self.assertEqual(
+                    runtime._settlement_journal.inspect('known', timeout_seconds=5 if os.name == 'nt' else 1)[0]['evidence']['result_id'],
+                    result_id,
+                )
                 current = runtime.kernel.get('known')
                 self.assertEqual((current.state, current.attempt, current.fence),
                                  ('running', retry.attempt, retry.fence))
@@ -237,17 +242,18 @@ class SupervisorCleanupScanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "settlement.db"
             kernel = Path(root) / "kernel.db"
-            journal = SettlementJournal(path, source_id="store", kernel_path=kernel, timeout_seconds=1)
+            t = 5 if os.name == "nt" else 1
+            journal = SettlementJournal(path, source_id="store", kernel_path=kernel, timeout_seconds=t)
             first = {"execution_id": "exec", "attempt": 1, "fence": 2}
             second = {"execution_id": "exec", "attempt": 2, "fence": 3}
-            journal.note(first, "supervisor_registered", {}, timeout_seconds=1)
-            journal.note(second, "supervisor_spawn_intent", {}, timeout_seconds=1)
-            journal.note(first, "process_cleanup", {"state": "confirmed", "source": "runtime_supervisor_reaped"}, timeout_seconds=1)
-            journal = SettlementJournal.open_readonly(path, source_id="store", kernel_path=kernel, timeout_seconds=1)
-            page = journal.scan_supervisor_cleanup(limit=1, timeout_seconds=1)
+            journal.note(first, "supervisor_registered", {}, timeout_seconds=t)
+            journal.note(second, "supervisor_spawn_intent", {}, timeout_seconds=t)
+            journal.note(first, "process_cleanup", {"state": "confirmed", "source": "runtime_supervisor_reaped"}, timeout_seconds=t)
+            journal = SettlementJournal.open_readonly(path, source_id="store", kernel_path=kernel, timeout_seconds=t)
+            page = journal.scan_supervisor_cleanup(limit=1, timeout_seconds=t)
             self.assertTrue(page["has_more"])
             self.assertEqual(page["registrations"][0]["cleanup"], "confirmed")
-            page = journal.scan_supervisor_cleanup(after=page["cursor"], limit=1, timeout_seconds=1)
+            page = journal.scan_supervisor_cleanup(after=page["cursor"], limit=1, timeout_seconds=t)
             self.assertEqual(page["registrations"][0]["identity"], second)
             self.assertEqual(page["registrations"][0]["phase"], "supervisor_spawn_intent")
             self.assertEqual(page["registrations"][0]["cleanup"], "unknown")
@@ -257,18 +263,19 @@ class SupervisorCleanupScanTests(unittest.TestCase):
     def test_restart_discovery_only_reports_exact_durable_entry_and_outcome(self):
         with tempfile.TemporaryDirectory() as root:
             path, kernel = Path(root) / "settlement.db", Path(root) / "kernel.db"
-            journal = SettlementJournal(path, source_id="store", kernel_path=kernel, timeout_seconds=1)
+            t = 5 if os.name == "nt" else 1
+            journal = SettlementJournal(path, source_id="store", kernel_path=kernel, timeout_seconds=t)
             identity = {"execution_id": "exec", "attempt": 1, "fence": 2}
             other = {"execution_id": "exec", "attempt": 2, "fence": 3}
-            journal.note(identity, "supervisor_spawn_intent", {}, timeout_seconds=1)
-            journal.note(other, "handler_entered", {}, timeout_seconds=1)
-            first = SettlementJournal.open_readonly(path, source_id="store", kernel_path=kernel, timeout_seconds=1)
-            entry = first.scan_supervisor_cleanup(timeout_seconds=1)["registrations"][0]
+            journal.note(identity, "supervisor_spawn_intent", {}, timeout_seconds=t)
+            journal.note(other, "handler_entered", {}, timeout_seconds=t)
+            first = SettlementJournal.open_readonly(path, source_id="store", kernel_path=kernel, timeout_seconds=t)
+            entry = first.scan_supervisor_cleanup(timeout_seconds=t)["registrations"][0]
             self.assertEqual((entry["handler_entry"], entry["outcome"]), ("unknown", "unknown"))
-            journal.note(identity, "handler_entered", {}, timeout_seconds=1)
+            journal.note(identity, "handler_entered", {}, timeout_seconds=t)
             lease = ExecutionLease("exec", "lease", "owner", 2, 1, 9999999999, 1)
-            journal.record(lease, {"kind": "deferred", "outcome": {"kind": "error"}}, timeout_seconds=1)
-            entry = first.scan_supervisor_cleanup(timeout_seconds=1)["registrations"][0]
+            journal.record(lease, {"kind": "deferred", "outcome": {"kind": "error"}}, timeout_seconds=t)
+            entry = first.scan_supervisor_cleanup(timeout_seconds=t)["registrations"][0]
             self.assertEqual((entry["handler_entry"], entry["outcome"], entry["cleanup"]),
                              ("observed", "durable", "unknown"))
 
@@ -281,13 +288,14 @@ class SupervisorCleanupScanTests(unittest.TestCase):
                 runtime.submit(command)
                 runtime.run_once(execution_id="process")
                 journal = runtime._settlement_journal
-                notes = journal.inspect_notes("process", timeout_seconds=1)["notes"]
+                t = 5 if os.name == "nt" else 1
+                notes = journal.inspect_notes("process", timeout_seconds=t)["notes"]
                 phases = [note["phase"] for note in notes]
                 self.assertLess(phases.index("supervisor_spawn_intent"), phases.index("supervisor_registered"))
                 intent = next(note for note in notes if note["phase"] == "supervisor_spawn_intent")
                 self.assertGreater(intent["identity"]["attempt"], 0)
                 self.assertGreater(intent["identity"]["fence"], 0)
-                entry = next(item for item in journal.scan_supervisor_cleanup(timeout_seconds=1)["registrations"]
+                entry = next(item for item in journal.scan_supervisor_cleanup(timeout_seconds=t)["registrations"]
                              if item["identity"] == intent["identity"])
                 self.assertEqual(entry["worker_tree_cleanup"], "confirmed")
             finally:

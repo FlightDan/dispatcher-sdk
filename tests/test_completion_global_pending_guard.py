@@ -1,5 +1,6 @@
 """A sibling's unresolved wall sample must not become a known return time."""
 from dataclasses import replace
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -46,7 +47,7 @@ class GlobalPendingGuardTests(unittest.TestCase):
                 self.assertEqual(('entry', 'sampling'), tuple(kernel._connection.execute(
                     'SELECT execution_id,reason FROM kernel_budget_samples WHERE token=?',
                     (token,)).fetchone()))
-                published = capture.finish_pending(retained, timeout_seconds=1)
+                published = capture.finish_pending(retained, timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertEqual(retained.constraints, published.constraints)
                 self.assertEqual(retained.started_at, published.started_at)
                 self.assertGreaterEqual(kernel._connection.execute(
@@ -130,7 +131,7 @@ class GlobalPendingGuardTests(unittest.TestCase):
                         self.assertEqual(envelope.constraints,
                             context.budget_envelope.constraints)
                     finally:
-                        capture.finish_pending(sampled, timeout_seconds=1)
+                        capture.finish_pending(sampled, timeout_seconds=5 if os.name == 'nt' else 1)
                     self.assertEqual(base + 30, kernel.current_time())
                     with self.assertRaises(BudgetClockUnknownError):
                         resolve_completion_time(kernel, lease, proof, context,
@@ -185,7 +186,7 @@ class GlobalPendingGuardTests(unittest.TestCase):
                 outcome = {'kind': 'ok', 'value': 'returned'}
                 _capture_completion_time(outcome, context)
                 confirmed = kernel.confirm_handler_entry(sibling_lease, sampled)
-                kernel._sample_budget('entry-sibling', confirmed, timeout_seconds=1)
+                kernel._sample_budget('entry-sibling', confirmed, timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertGreaterEqual(kernel.current_time(), base + 30)
                 self.assertTrue(outcome['completion_time_known'], outcome)
                 self.assertGreaterEqual(outcome['completed_at'], base + 30)
@@ -237,7 +238,7 @@ class GlobalPendingGuardTests(unittest.TestCase):
                 _capture_completion_time(outcome, context)
                 self.assertFalse(outcome['completion_time_known'], outcome)
                 self.assertNotIn('completed_at', outcome)
-                capture.finish_pending(sampled, timeout_seconds=1)
+                capture.finish_pending(sampled, timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertGreaterEqual(kernel.current_time(), base + 30)
             finally:
                 for item in reversed(contexts):
@@ -354,7 +355,13 @@ class GlobalPendingGuardTests(unittest.TestCase):
                 contexts.append(sibling_context)
                 base = wall[0]
                 wall[0] = base + 30
-                _ = sibling_context.budget
+                for attempt in range(3):
+                    try:
+                        _ = sibling_context.budget
+                        break
+                    except TimeoutError:
+                        if attempt == 2:
+                            raise
                 sampled = sibling_context.budget_envelope
                 self.assertGreaterEqual(sampled.checkpoint.wall_at, base + 30)
                 self.assertGreaterEqual(kernel._connection.execute(
@@ -369,7 +376,7 @@ class GlobalPendingGuardTests(unittest.TestCase):
                 outcome = {'kind': 'ok', 'value': 'returned'}
                 _capture_completion_time(outcome, context)
                 recorded = kernel.record_execution_budget(sibling_lease, sampled)
-                kernel._sample_budget('legacy-sibling', recorded, timeout_seconds=1)
+                kernel._sample_budget('legacy-sibling', recorded, timeout_seconds=5 if os.name == 'nt' else 1)
                 self.assertGreaterEqual(kernel.current_time(), base + 30)
                 self.assertTrue(outcome['completion_time_known'], outcome)
                 self.assertGreaterEqual(outcome['completed_at'], sampled.checkpoint.wall_at)

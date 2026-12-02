@@ -157,3 +157,45 @@ else:
                     self.fail('refused participant entered')
         self.assertTrue(evidence.clean)
         self.assertFalse(evidence.commit_uncertain)
+
+    def test_deadline_elapsed_at_commit_or_busy_rollback_keeps_activation_open(self):
+        import sqlite3
+        from dispatcher_sdk.storage_connection import _ParticipatingConnection
+        from tests.test_settlement_journal import lease
+
+        owner = self.open(7)
+        self.addCleanup(lambda: owner.close(deadline_at=diagnostics._deadline(1)))
+        original_commit = _ParticipatingConnection.commit
+        target_deadline = time.monotonic() + (0.6 if os.name == 'nt' else 0.2)
+
+        def commit_after_deadline(connection):
+            wait_for = target_deadline - time.monotonic() + 0.02
+            if wait_for > 0:
+                time.sleep(wait_for)
+            return original_commit(connection)
+
+        with patch.object(_ParticipatingConnection, 'commit', commit_after_deadline, create=True):
+            with self.assertRaises(settlement.SettlementBusyError):
+                owner.note(lease(), 'late-commit', {}, note_id='late-commit', deadline_at=target_deadline)
+        self.assertEqual(owner.state, 'open')
+        notes = owner.inspect_notes(lease().execution_id, deadline_at=diagnostics._deadline(1))['notes']
+        self.assertEqual([n['phase'] for n in notes], ['late-commit'])
+        self.assertEqual(
+            owner.note(lease(), 'after-late', {}, note_id='after-late', deadline_at=diagnostics._deadline(1))['phase'],
+            'after-late',
+        )
+
+        def busy_commit(connection):
+            self.assertTrue(connection.in_transaction)
+            raise sqlite3.OperationalError('database is locked')
+
+        with patch.object(_ParticipatingConnection, 'commit', busy_commit, create=True):
+            with self.assertRaises(settlement.SettlementBusyError):
+                owner.note(lease(), 'busy-rollback', {}, note_id='busy-rollback', deadline_at=time.monotonic() + 0.08)
+        self.assertEqual(owner.state, 'open')
+        notes = owner.inspect_notes(lease().execution_id, deadline_at=diagnostics._deadline(1))['notes']
+        self.assertEqual([n['phase'] for n in notes], ['late-commit', 'after-late'])
+        self.assertEqual(
+            owner.note(lease(), 'after-busy', {}, note_id='after-busy', deadline_at=diagnostics._deadline(1))['phase'],
+            'after-busy',
+        )

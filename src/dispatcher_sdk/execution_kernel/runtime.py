@@ -7236,7 +7236,9 @@ class InProcessRuntime:
                         if can_direct_reconcile:
                             try:
                                 self._delivery_activation.reconcile_committed_delivery(
-                                    self.kernel, delivery_intent_id, deadline_at=time.monotonic() + .25
+                                    self.kernel,
+                                    delivery_intent_id,
+                                    deadline_at=time.monotonic() + (1.0 if os.name == "nt" else .25),
                                 )
                             except Exception:
                                 self.recover_completions(timeout_seconds=.25, _exclude_inflight=True)
