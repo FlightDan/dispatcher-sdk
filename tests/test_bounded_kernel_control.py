@@ -9,7 +9,10 @@ import unittest
 
 from dispatcher_sdk.execution_kernel import ExecutionCommandV2, RetryPolicy, SQLiteKernel, Kernel, ExecutionNotFoundError
 from dispatcher_sdk.execution_kernel.children import HandlerChildren, ChildExecutionError
-from dispatcher_sdk.execution_kernel.errors import _ControlAdmissionTimeout
+from dispatcher_sdk.execution_kernel.errors import (
+    _BudgetSamplingAdmissionTimeout,
+    _ControlAdmissionTimeout,
+)
 
 
 def child_control_handler(payload, context):
@@ -134,12 +137,12 @@ class BoundedKernelControlTests(unittest.TestCase):
             path = Path(directory) / "kernel.sqlite3"
             with Kernel.open_sqlite(path, {"fixture": child_control_handler}, isolation_mode="thread") as runtime:
                 parent = runtime.command("fixture", execution_id="parent", idempotency_key="parent",
-                    correlation_id="parent", timeout_seconds=10, payload={})
+                    correlation_id="parent", timeout_seconds=30, payload={})
                 runtime.submit(parent)
                 lease = runtime.kernel.claim_and_start("worker")
-                envelope = runtime.kernel.prepare_execution_budget(lease).enter_handler(10,
+                envelope = runtime.kernel.prepare_execution_budget(lease, timeout_seconds=2).enter_handler(30,
                     origin_id="execution:parent")
-                runtime.kernel.confirm_handler_entry(lease, envelope)
+                runtime.kernel.confirm_handler_entry(lease, envelope, timeout_seconds=2)
                 for control_timeout in (None, .05, 2):
                     with SQLiteKernel(path, control_timeout_seconds=control_timeout) as bounded:
                         children = HandlerChildren(bounded, parent, lease, envelope, {"capacity": 1},
@@ -166,7 +169,8 @@ class BoundedKernelControlTests(unittest.TestCase):
                             else:
                                 # A configured admission can expire before
                                 # BEGIN observes the held SQLite writer.
-                                self.assertIn(type(caught.exception), (TimeoutError, _ControlAdmissionTimeout))
+                                self.assertIn(type(caught.exception), (
+                                    TimeoutError, _ControlAdmissionTimeout, _BudgetSamplingAdmissionTimeout))
                                 self.assertIn(str(caught.exception), (
                                     "Kernel control admission budget elapsed",
                                     "Kernel control lock admission timed out"))

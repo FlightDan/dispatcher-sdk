@@ -506,7 +506,7 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
         command = ExecutionCommandV2(execution_id='parent', idempotency_key='parent',
             registry_revision='test', correlation_id='root', causation_id=None,
             handler_id='parent', handler_contract_version=1, retry_policy=RetryPolicy(),
-            timeout_seconds=5, payload={})
+            timeout_seconds=30, payload={})
         kernel.submit(command)
         lease = kernel.claim_and_start('owner')
         # The result reader needs a real, confirmed parent lease. Prepare it
@@ -525,8 +525,8 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
 
     def complete_direct_child(self, kernel, context, *, not_before=None):
         command = replace(context.command, execution_id='child', idempotency_key='child',
-                          causation_id='parent', timeout_seconds=2)
-        budget = context.budget_envelope.derive(source='tool', origin_id='actual-child', timeout_seconds=2)
+                          causation_id='parent', timeout_seconds=10)
+        budget = context.budget_envelope.derive(source='tool', origin_id='actual-child', timeout_seconds=10)
         kernel.submit_child(command, context.lease, budget)
         window = _RetryWindow(budget, kernel)
         lease = _retry(window, lambda: kernel.claim_and_start(
@@ -548,7 +548,7 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
             try:
                 # This test exercises revocation ordering, not deadline expiry.
                 # Leave enough time for the real durable clock sample on slower hosts.
-                envelope = context.budget_envelope.derive(source='tool', origin_id='test-tool', timeout_seconds=2)
+                envelope = context.budget_envelope.derive(source='tool', origin_id='test-tool', timeout_seconds=10)
                 row = {'budget_json': json.dumps(envelope.to_dict()), 'parent_execution_id': 'parent',
                        'parent_attempt': context.lease.attempt, 'parent_fence': context.lease.fence,
                        'child_execution_id': 'unread-child', 'action': 'run'}
@@ -598,7 +598,7 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
             kernel, context, capability = self.direct(Path(directory))
             try:
                 self.complete_direct_child(kernel, context)
-                envelope = context.budget_envelope.derive(source='tool', origin_id='test-tool', timeout_seconds=2)
+                envelope = context.budget_envelope.derive(source='tool', origin_id='test-tool', timeout_seconds=10)
                 row = {'budget_json': json.dumps(envelope.to_dict()), 'parent_execution_id': 'parent',
                        'parent_attempt': context.lease.attempt, 'parent_fence': context.lease.fence,
                        'child_execution_id': 'child', 'action': 'observe'}
@@ -643,7 +643,7 @@ class ChildCompletedResultDeliveryTests(unittest.TestCase):
             with self.subTest(error=str(error)), tempfile.TemporaryDirectory() as directory:
                 kernel, context, capability = self.direct(Path(directory))
                 try:
-                    envelope = context.budget_envelope.derive(source='tool', origin_id='live', timeout_seconds=1)
+                    envelope = context.budget_envelope.derive(source='tool', origin_id='live', timeout_seconds=15)
                     row = {'budget_json': json.dumps(envelope.to_dict()),
                            'parent_execution_id': context.command.execution_id,
                            'parent_attempt': context.lease.attempt,

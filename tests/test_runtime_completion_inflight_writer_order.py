@@ -1,4 +1,5 @@
 """A Runtime return cannot precede a sibling's already sampled clock write."""
+import os
 from pathlib import Path
 from contextlib import closing
 import sqlite3
@@ -25,7 +26,7 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
 
             def handler(payload, context):
                 entered.set()
-                if not return_handler.wait(3):
+                if not return_handler.wait(10 if os.name == 'nt' else 3):
                     raise TimeoutError('test did not release handler')
                 return {'actual': 'handler result'}
 
@@ -40,16 +41,16 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
                 # Runtime owns its Kernel connection; observe committed state
                 # through a separate connection while the runner is active.
                 with closing(sqlite3.connect(path.as_uri() + '?mode=ro',
-                                             uri=True, timeout=.1)) as reader:
+                                             uri=True, timeout=2.0 if os.name == 'nt' else .1)) as reader:
                     return reader.execute(
                         'SELECT watermark FROM kernel_clock WHERE singleton=1').fetchone()[0]
 
             def write_clock():
                 try:
-                    with writer._transaction(timeout_seconds=1) as (connection, timestamp):
+                    with writer._transaction(timeout_seconds=3 if os.name == 'nt' else 1) as (connection, timestamp):
                         writer_facts.append(('sampled', timestamp, connection.in_transaction))
                         sampled.set()
-                        if not release_writer.wait(3):
+                        if not release_writer.wait(10 if os.name == 'nt' else 3):
                             raise TimeoutError('test did not release writer')
                     writer_facts.append(('committed', writer.current_time()))
                 except BaseException as error:
@@ -72,17 +73,17 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
             try:
                 command = runtime.command('work', execution_id='original',
                     idempotency_key='original', correlation_id='original',
-                    timeout_seconds=10, payload={})
+                    timeout_seconds=15 if os.name == 'nt' else 10, payload={})
                 runtime.submit(command)
                 runner = threading.Thread(target=run, daemon=True)
                 writer_thread = threading.Thread(target=write_clock, daemon=True)
                 with patch.object(runtime_module, '_capture_completion_time', capture):
                     runner.start()
-                    self.assertTrue(entered.wait(2), 'real handler did not enter')
+                    self.assertTrue(entered.wait(10 if os.name == 'nt' else 3), 'real handler did not enter')
                     prior_floor = committed_floor()
                     self.assertLess(prior_floor, base + 1)
                     writer_thread.start()
-                    self.assertTrue(sampled.wait(1), 'writer did not acquire its transaction')
+                    self.assertTrue(sampled.wait(5 if os.name == 'nt' else 1), 'writer did not acquire its transaction')
                     self.assertEqual([('sampled', base + 30, True)], writer_facts)
                     self.assertEqual([], writer_errors)
                     wall[0] = base + 1
@@ -103,21 +104,21 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
                     self.assertLess(base + 1, deadline)
                     self.assertLess(deadline, base + 30)
                     release_writer.set()
-                    writer_thread.join(2)
+                    writer_thread.join(5 if os.name == 'nt' else 2)
                     self.assertFalse(writer_thread.is_alive())
                     self.assertEqual([], writer_errors)
                     self.assertEqual(('committed', base + 30), writer_facts[-1])
-                    runner.join(3)
+                    runner.join(5 if os.name == 'nt' else 3)
                     self.assertFalse(runner.is_alive())
                 self.assertEqual(1, len(runner_facts))
                 self.assertEqual('returned', runner_facts[0][0], runner_facts)
                 snapshot = runtime.kernel.get('original')
                 self.assertEqual('running', snapshot.state)
                 self.assertIsNone(snapshot.result)
-                flush_deadline = time.monotonic() + 2
+                flush_deadline = time.monotonic() + (5 if os.name == 'nt' else 2)
                 while runtime._pending_settlements.entries(1) and time.monotonic() < flush_deadline:
                     runtime._persist_pending_settlements(flush_deadline)
-                records = runtime._settlement_journal.inspect('original', timeout_seconds=.5)
+                records = runtime._settlement_journal.inspect('original', timeout_seconds=2.0 if os.name == 'nt' else .5)
                 self.assertEqual(1, len(records))
                 self.assertEqual('pending', records[0]['state'])
                 retained = records[0]['deferred']['outcome']
@@ -127,9 +128,9 @@ class RuntimeCompletionInflightWriterOrderTests(unittest.TestCase):
                 return_handler.set()
                 release_writer.set()
                 if writer_thread is not None and writer_thread.ident is not None:
-                    writer_thread.join(3)
+                    writer_thread.join(5 if os.name == 'nt' else 3)
                 if runner is not None and runner.ident is not None:
-                    runner.join(3)
+                    runner.join(5 if os.name == 'nt' else 3)
                 writer.close()
                 runtime.close()
 

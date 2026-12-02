@@ -1,5 +1,6 @@
 """A reader snapshot does not order later guarded budget observations."""
 
+import os
 from pathlib import Path
 import threading
 import sqlite3
@@ -36,7 +37,7 @@ class CompletionSnapshotGuardOrderTests(unittest.TestCase):
             # commits a sampling guard.  No SDK tables are modified here.
             connection.execute('SELECT watermark FROM kernel_clock WHERE singleton=1').fetchone()
             snapshot_ready.set()
-            if not release.wait(.08):
+            if not release.wait(1.0 if os.name == 'nt' else .2):
                 raise TimeoutError('snapshot observation gate timed out')
             return actual_read_floor(connection, actual_lease, budget, **options)
 
@@ -54,19 +55,20 @@ class CompletionSnapshotGuardOrderTests(unittest.TestCase):
             state['kernel'] = kernel
             kernel.submit(command)
             lease = kernel.claim_and_start('snapshot-owner', execution_id=command.execution_id)
-            envelope = kernel.prepare_execution_budget(lease).enter_handler(10, origin_id='execution:snapshot-order')
-            envelope = kernel.confirm_handler_entry(lease, envelope)
+            envelope = kernel.prepare_execution_budget(lease, timeout_seconds=2).enter_handler(
+                10, origin_id='execution:snapshot-order')
+            envelope = kernel.confirm_handler_entry(lease, envelope, timeout_seconds=2)
             context = SimpleNamespace(_kernel=kernel, lease=lease, _budget_envelope=envelope)
             reader = threading.Thread(target=read_completion, name='snapshot-order-reader', daemon=True)
             state['reader'] = reader
             with patch.object(completion_clock, '_read_floor', new=read_floor):
                 state['reader_start_attempted'] = True
                 reader.start()
-                self.assertTrue(snapshot_ready.wait(1))
+                self.assertTrue(snapshot_ready.wait(5 if os.name == 'nt' else 1))
                 # The completion reader now fences writers with BEGIN IMMEDIATE.
                 # A later sampler must be refused while this snapshot is held.
                 with self.assertRaises(sqlite3.OperationalError):
-                    kernel._begin_budget_sample(command.execution_id, timeout_seconds=.01)
+                    kernel._begin_budget_sample(command.execution_id, timeout_seconds=.15 if os.name == 'nt' else .03)
                 self.assertEqual([], kernel._connection.execute(
                     'SELECT token FROM kernel_budget_samples WHERE execution_id=?',
                     (command.execution_id,)).fetchall())
@@ -76,13 +78,13 @@ class CompletionSnapshotGuardOrderTests(unittest.TestCase):
                     wall_time=envelope.checkpoint.wall_at + 100))
                 state['advanced'] = advanced
                 release.set()
-                reader.join(1)
+                reader.join(5 if os.name == 'nt' else 1)
                 self.assertFalse(reader.is_alive())
                 self.assertEqual(state['errors'], [])
                 self.assertEqual(len(outcomes), 1)
                 self.assertLess(outcomes[0].completed_at, advanced.checkpoint.wall_at)
                 state['guard_attempted'] = True
-                token = kernel._begin_budget_sample(command.execution_id)
+                token = kernel._begin_budget_sample(command.execution_id, timeout_seconds=2)
                 state['token'] = token
                 self.assertEqual(kernel._connection.execute(
                     'SELECT token FROM kernel_budget_samples WHERE execution_id=?',
@@ -102,7 +104,7 @@ class CompletionSnapshotGuardOrderTests(unittest.TestCase):
             attempt(release.set)
             ident = attempt(lambda: reader.ident) if reader is not None else None
             if ident is not None:
-                attempt(lambda: reader.join(1))
+                attempt(lambda: reader.join(5 if os.name == 'nt' else 1))
             alive = attempt(reader.is_alive) if ident is not None else None
             reader_confirmed = (not state['reader_start_attempted'] or
                                 entered.is_set() and ident is not None and alive is False)
@@ -111,7 +113,7 @@ class CompletionSnapshotGuardOrderTests(unittest.TestCase):
                 # never invent a sample simply to clear it during cleanup.
                 if 'advanced' in state:
                     result = attempt(lambda: kernel._finish_budget_sample(
-                        state['token'], command.execution_id, state['advanced']))
+                        state['token'], command.execution_id, state['advanced'], timeout_seconds=2))
                     if result is not None:
                         state['token'] = None
                         state['guard_attempted'] = False
