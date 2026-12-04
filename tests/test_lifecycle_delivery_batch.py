@@ -11,8 +11,12 @@ from unittest.mock import patch
 from dispatcher_sdk.execution_kernel import Kernel, SQLiteKernel
 from dispatcher_sdk.execution_kernel.settlement import SettlementConflictError, SettlementJournal
 from dispatcher_sdk.execution_kernel import settlement as settlement_module
-from test_execution_kernel_v2_sqlite import make_command
-import test_child_budget_admissions as managed_fixture
+try:
+    from tests.test_execution_kernel_v2_sqlite import make_command
+    from tests import test_child_budget_admissions as managed_fixture
+except ModuleNotFoundError:
+    from test_execution_kernel_v2_sqlite import make_command
+    import test_child_budget_admissions as managed_fixture
 
 
 class LifecycleBatchTests(unittest.TestCase):

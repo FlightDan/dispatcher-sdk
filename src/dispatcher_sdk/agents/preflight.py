@@ -421,7 +421,8 @@ def run_preflight(
 
     # 3. State directory checks (purely read-only; never creates dirs or files).
     if check_state_dir and state_dir is not None:
-        sd = Path(state_dir).absolute()
+        raw_sd = Path(state_dir).absolute()
+        sd = raw_sd if raw_sd.is_symlink() else raw_sd.parent.resolve(strict=False) / raw_sd.name
         if sd.is_symlink():
             diagnostics.append(
                 DiagnosticItem(
@@ -448,7 +449,7 @@ def run_preflight(
                 if os.name != "nt":
                     try:
                         st = sd.lstat()
-                        if st.st_uid != os.getuid() or (st.st_mode & 0o022):
+                        if st.st_uid != os.getuid() or (st.st_mode & 0o077):
                             writable_ok = False
                             diagnostics.append(
                                 DiagnosticItem(
@@ -471,6 +472,7 @@ def run_preflight(
                             )
                         )
                 if writable_ok and not os.access(sd, os.W_OK | os.X_OK):
+                    writable_ok = False
                     diagnostics.append(
                         DiagnosticItem(
                             code="ENV_STATE_DIR_UNWRITABLE",
@@ -492,6 +494,11 @@ def run_preflight(
                                 help="Stop the existing host, use --state-dir <other>, or pass --ephemeral.",
                             )
                         )
+                if writable_ok:
+                    from .state_inspection import inspect_agent_state_dir
+
+                    state_report = inspect_agent_state_dir(sd, check_lock=False)
+                    diagnostics.extend(state_report["diagnostics"])
         else:
             probe = sd.parent
             while not probe.exists() and probe != probe.parent:

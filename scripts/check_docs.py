@@ -34,6 +34,7 @@ def main():
                 failures.append(f"{document.relative_to(root)}: missing {target}")
     if failures:
         raise SystemExit("\n".join(failures))
+    import dispatcher_sdk as _sdk_pkg
     from dispatcher_sdk.agents import ApplicationSpec
 
     defaults = ApplicationSpec({"coder": {}}).to_dict()["defaults"]
@@ -48,7 +49,11 @@ def main():
         if registries[0] != defaults:
             raise SystemExit(f"{name}: default registry differs from installed ApplicationSpec")
     environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
+    sdk_file = getattr(_sdk_pkg, "__file__", None)
+    if sdk_file and Path(sdk_file).resolve().is_relative_to((root / "src").resolve()):
+        environment["PYTHONPATH"] = str(root / "src")
+    else:
+        environment.pop("PYTHONPATH", None)
     environment["PYTHONNOUSERSITE"] = "1"
     executed = 0
     skipped = 0

@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.8.3
+
+- Fix Orchestrator rollback safety by advancing new/upgraded Orchestrator
+  stores to schema 7 (`list_chunks`/`dict_chunks` enabled) while continuing
+  in-place schema 6 support with legacy non-chunked writes (`allow_chunks=False`),
+  allowing older readers (`0.8.1`) to detect v7 incompatibility upfront and
+  read newly written schema 6 revisions cleanly; scan all content-encoded AST
+  columns (`sdk_content_objects`, `sdk_run_items`, `sdk_run_history`, `sdk_events`,
+  `sdk_recoveries`) in `inspect_storage(check="full")` and `inspect_agent_state_dir`.
+- Add whole-directory, sidecar-free read-only Agent state inspection and pre-open
+  validation (`inspect_agent_state_dir`, `upgrade_agent_state_dir`, `run_preflight`,
+  `dispatcher-agents upgrade-state-dir`), validate `.delivery.sqlite3`,
+  `.settlements.sqlite3`, and `.observations.sqlite3` before mutating `control.sqlite3`,
+  separate `sqlite3.OperationalError` (`ENV_STATE_DIR_UNWRITABLE` / `STORE_IO_ERROR`)
+  from `STORE_CORRUPT`, normalize ancestor symlinks on `state_dir`, stage atomic
+  `control.sqlite3` and `execution.sqlite3` (including `O6 -> O7`) upgrades with
+  fresh verified backups, and release `host.lock` cleanly on confirmed pre-worker
+  schema or binding rejections.
+- Unify host-lock exclusivity in `upgrade_agent_store` when given a managed
+  `control.sqlite3` file path, enforce consistent `0700` directory and `0600`
+  database permissions, and add explicit `allow_detached_file=True` handling for
+  offline standalone copies outside managed state directories.
+- Fix Tier-1 idle transport pruning (`prune_internal_transport_ledgers` / `Dispatcher`)
+  so `notification_inbox_messages` rows are never pruned for external sources,
+  transactional `consume_results` mode, or while upstream `sdk_notifications`
+  delivery settlement is still pending; guard `kernel_budget_sample_receipts`
+  pruning against unsettled `.settlements.sqlite3` records and handle post-terminal
+  budget checkpoint replay during `recover_completions`.
+- Harden Kernel, Runtime, Process Supervision, and Orchestrator edge cases:
+  enforce `"sdk-managed:"` and `kernel_managed_executions` lease authority checks
+  across read-only fast paths, surface `supervisor_cleanup_pending`, lifecycle,
+  and budget gates in `inspect_work_availability`, use `pidfd` lineage
+  verification and non-blocking pipe draining in POSIX process cleanup, fix
+  in-place thread/child semaphore expansion in `Runtime.register_handlers()`,
+  support pre-flush `Task.cancel()` + `Task.wait()` in `Dispatcher`, propagate
+  `CommandReceiptExpired` in `Orchestrator.get_command_receipt()`, align
+  `inspect_work_availability` with claim predicates, enforce `.sdk-snapshot-readonly`
+  and retired-store checks across all `SQLiteWALPool` and `ObservationJournal`
+  writers, charge `ContentReadBudget` on re-materialized DAG subtrees, and clean
+  settled observation/child rows in `prune_storage_lifecycle`.
+- Emit single-object, credential-safe JSON diagnostics across `dispatcher-agents`
+  CLI commands (`run --json`, `doctor --json`, `validate --json`, upgrade/inspect
+  commands), add `DispatcherError` common base exception, `AgentApp.from_yaml`,
+  strict `@overload` typing on `@sdk_handler`, and package-root exports matching
+  `PUBLIC_API.md`.
+- Bump build requirement to `setuptools>=69.3` for PEP 625 sdist filenames,
+  update README installation commands to use GitHub Releases wheels, update
+  schema version documentation (Kernel 20, Orchestrator 7, Agent control 2),
+  and add a segmented latency benchmark (`scripts/benchmark_entrypoint_phases.py`).
+
 ## 0.8.2
 
 - Upgrade Kernel SQLite storage to schema 20 and Agent control storage to

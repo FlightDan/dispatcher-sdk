@@ -7,11 +7,15 @@ from dispatcher_sdk import (
     CommandReceiptExpired,
     DeploymentMismatchError,
     Dispatcher,
+    DispatcherError,
     Durability,
+    EventCursorExpired,
+    HistoryExpired,
     MAX_APPLICATION_STATE_BYTES,
     MountedAgents,
     RecoveryRequiredError,
     RetentionPolicy,
+    RunDisposed,
     Task,
     handler_isolation,
     sdk_handler,
@@ -64,5 +68,7 @@ def consume(path: Path) -> None:
         except ApplicationStateTooLargeError as too_large:
             print(too_large, mounted_app)
         except CommandReceiptExpired as expired:
-            print(expired, bad_tier, iso)
+            base_err: DispatcherError = expired
+            other_errs = (HistoryExpired, EventCursorExpired, RunDisposed)
+            print(base_err, other_errs, bad_tier, iso)
         print(result)

@@ -16,6 +16,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from .._sqlite_errors import DispatcherError
 from ..application_budget import ApplicationBudget, BudgetError
 from ..execution_kernel import (RetryPolicy, ExecutionNotFoundError, EffectRecoveryRequiredError,
                                 CASConflictError, InvalidStateTransitionError)
@@ -28,6 +29,7 @@ from .knowledge import KnowledgeStore, ScopedKnowledge, KnowledgeConflictError, 
 from .native_activity import NativeActivity, inspect_native_activity
 from .permissions import PermissionJournal, PermissionRevokedError, permissions_status
 from .preflight import DiagnosticItem, PreflightError, run_preflight
+from .state_inspection import _PreWorkerCleanupReceipt, validate_state_dir_before_open
 from .runtime import RuntimeRequest
 from .resource_ownership import ResourceCleanupUnknownError
 from .spec import AgentSpec, ApplicationSpec, AgentConfigurationError
@@ -87,13 +89,17 @@ def _collect_failure_locations(error):
     return facts
 
 
-class AgentExecutionError(RuntimeError):
-    def __init__(self, snapshot, *, completion_state=None):
-        self.snapshot = (snapshot if completion_state is None else
-                         {**snapshot, "completion_state": completion_state})
-        self.completion_state = completion_state
-        message = ("completion was unknown when observed" if completion_state == "unknown"
-                   else f"is {snapshot['state']}")
+class AgentExecutionError(DispatcherError, RuntimeError):
+    def __init__(self, snapshot: dict[str, Any], *, completion_state: str | None = None) -> None:
+        self.snapshot: dict[str, Any] = (
+            snapshot if completion_state is None else {**snapshot, "completion_state": completion_state}
+        )
+        self.completion_state: str | None = completion_state
+        message = (
+            "completion was unknown when observed"
+            if completion_state == "unknown"
+            else f"is {snapshot['state']}"
+        )
         super().__init__(f"Agent invocation {snapshot['invocation_id']} {message}")
 
 
@@ -1097,8 +1103,9 @@ class AgentApp:
             validators = registry
         if not isinstance(validators, ValidatorRegistry):
             raise TypeError("validators must be a ValidatorRegistry or mapping of names to callables")
-        target_state_dir = Path(state_dir).absolute()
-        target_base_dir = Path(base_dir or Path.cwd()).absolute()
+        raw_sd = Path(state_dir).absolute()
+        target_state_dir = raw_sd if raw_sd.is_symlink() else raw_sd.parent.resolve(strict=False) / raw_sd.name
+        target_base_dir = Path(base_dir or Path.cwd()).resolve(strict=False)
 
         # Run side-effect-free preflight BEFORE creating directories, .gitignore,
         # host locks, or SQLite stores. Default on for shorthand AgentApp(model=...)
@@ -1125,8 +1132,14 @@ class AgentApp:
                 os.chmod(self.state_dir, 0o700)
             except OSError:
                 pass
-        if self.state_dir.is_symlink() or (os.name != "nt" and self.state_dir.stat().st_mode & 0o022):
-            raise PermissionError("agent state directory must be host-owned and not group/world writable")
+        if self.state_dir.is_symlink() or (
+            os.name != "nt"
+            and (
+                self.state_dir.stat().st_uid != os.getuid()
+                or (self.state_dir.stat().st_mode & 0o077)
+            )
+        ):
+            raise PermissionError("agent state directory must be host-owned and private (0700)")
         if not existed_before and self.state_dir.name == ".dispatcher-state":
             _ensure_gitignore_entry(self.state_dir.parent, ".dispatcher-state/")
         self._shared_roots = validate_shared_roots(shared_roots, self.state_dir)
@@ -1181,14 +1194,17 @@ class AgentApp:
         self._before_close_ran = False
         opened_orchestrator = None
         opening_orchestrator = False
+        orchestrator_cleanup_receipt = _PreWorkerCleanupReceipt()
         with _INITIALIZING_APPS_LOCK:
             _INITIALIZING_APPS[id(self)] = self
         try:
             self._acquire_host_lock()
-            from .services import preflight_service_store
+            validate_state_dir_before_open(
+                self.state_dir,
+                has_external_orchestrator=(orchestrator is not None),
+            )
             from . import dependency_startup
             control_path = self.state_dir / "control.sqlite3"
-            preflight_service_store(control_path)
             fresh_control = dependency_startup.preflight(control_path)
             if workspace_roots:
                 if workspace_registry is None:
@@ -1311,6 +1327,7 @@ class AgentApp:
                     child_capacity=max(64, app_workers * 2 + 32),
                     max_child_depth=1,
                     managed_delivery=True,
+                    _cleanup_receipt=orchestrator_cleanup_receipt,
                 )
                 self.orchestrator = opened_orchestrator
                 opening_orchestrator = False
@@ -1321,6 +1338,25 @@ class AgentApp:
             if not self.runtime.settlement_storage.get("available", False):
                 failure, = self.runtime.recover_completions()
                 raise RuntimeError(f"Agent completion settlement storage is unavailable: {failure['error']}")
+            if self.runtime.allow_children and getattr(self.runtime, "_child_service", None) is None:
+                raise RuntimeError("Agent child execution journal is unavailable")
+            if os.name != "nt":
+                for db_name in (
+                    "control.sqlite3",
+                    "budget.sqlite3",
+                    "knowledge.sqlite3",
+                    "execution.sqlite3",
+                    "execution.sqlite3.delivery.sqlite3",
+                    "execution.sqlite3.settlements.sqlite3",
+                    "execution.sqlite3.observations.sqlite3",
+                ):
+                    db_file = self.state_dir / db_name
+                    try:
+                        st_db = db_file.lstat()
+                        if stat.S_ISREG(st_db.st_mode) and st_db.st_uid == os.getuid():
+                            os.chmod(db_file, 0o600)
+                    except OSError:
+                        pass
             if not fresh_control:
                 self._check_legacy_execution_completion()
             settings = self.spec.to_dict()
@@ -1379,7 +1415,7 @@ class AgentApp:
                 if self._shared_hooks_installed and self._shared_runtime_host is not None:
                     self._shared_runtime_host.remove_progress_hook(self._pump_host_hook)
                     self._shared_runtime_host.remove_before_runtime_close(self._before_runtime_close_once)
-                if opening_orchestrator and opened_orchestrator is None:
+                if opening_orchestrator and opened_orchestrator is None and not orchestrator_cleanup_receipt.confirmed:
                     raise RuntimeError('orchestrator initialization cleanup is unconfirmed')
                 if opened_orchestrator is not None:
                     # Keep the returned resource alive with this retained owner
@@ -1906,6 +1942,8 @@ class AgentApp:
             orchestrator=orchestrator,
             runtime_host=runtime_host,
         )
+
+    from_yaml = from_file
 
     def preflight(
         self,

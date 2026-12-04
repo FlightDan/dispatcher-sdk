@@ -15,12 +15,13 @@ import re
 import sqlite3
 from typing import Any
 
+from ._sqlite_errors import DispatcherError
+
 
 class ContentReadBudget:
     """A cumulative encoded-byte allowance shared across decoded values.
 
-    Each root and each fetched object body consumes bytes. Cached objects within
-    one decode are counted once; a subsequent decode fetch is counted again.
+    Each root, fetched object body, and re-materialized object consumes bytes.
     This complements the per-value logical/depth limits and changes no encoding.
     """
 
@@ -58,7 +59,7 @@ _DIGEST_DOMAIN = b"dispatcher-sdk-content-object-v1\x00"
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
-class ContentIntegrityError(ValueError):
+class ContentIntegrityError(DispatcherError, ValueError):
     """Stored content is missing, malformed, or fails an integrity check."""
 
 
@@ -174,11 +175,20 @@ def _utf8_size_with_limit(value: str, limit: int) -> int:
 
 
 class _Encoder:
-    def __init__(self, threshold: int, maximum: int, encoded_limit: int, max_depth: int):
+    def __init__(
+        self,
+        threshold: int,
+        maximum: int,
+        encoded_limit: int,
+        max_depth: int,
+        *,
+        allow_chunks: bool = True,
+    ):
         self.threshold = threshold
         self.maximum = maximum
         self.encoded_limit = encoded_limit
         self.max_depth = max_depth
+        self.allow_chunks = allow_chunks
         self.active: set[int] = set()
         self.objects: dict[str, tuple[str, int]] = {}
 
@@ -275,7 +285,7 @@ class _Encoder:
             next_depth = depth + 1
             build = self.build
             child_ref_height = 0
-            if n <= _CHUNK_TRIGGER_ITEMS:
+            if n <= _CHUNK_TRIGGER_ITEMS or not self.allow_chunks:
                 logical_bytes = 2
                 child_sizes: list[int] | None = None
                 for index, item in enumerate(value):
@@ -288,13 +298,14 @@ class _Encoder:
                         raise ValueError(
                             f"JSON value exceeds maximum size {maximum} bytes"
                         )
-                    if child_sizes is not None:
-                        child_sizes.append(child_bytes)
-                    elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
-                        # Switch to tracking sizes only if this small-count list has large inline elements
-                        child_sizes = [0] * index + [child_bytes]
+                    if self.allow_chunks:
+                        if child_sizes is not None:
+                            child_sizes.append(child_bytes)
+                        elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
+                            # Switch to tracking sizes only if this small-count list has large inline elements
+                            child_sizes = [0] * index + [child_bytes]
                 available_chunk_levels = self.max_depth - depth - child_ref_height
-                if child_sizes is None or available_chunk_levels < 1:
+                if not self.allow_chunks or child_sizes is None or available_chunk_levels < 1:
                     return ["list", children], logical_bytes, child_ref_height
                 # Re-measure exact logical sizes for the prefix before checking chunk threshold
                 exact_sizes = [
@@ -384,7 +395,7 @@ class _Encoder:
             build = self.build
             sorted_keys = sorted(value)
             child_ref_height = 0
-            if n <= _CHUNK_TRIGGER_ITEMS:
+            if n <= _CHUNK_TRIGGER_ITEMS or not self.allow_chunks:
                 logical_bytes = 2
                 entry_sizes: list[int] | None = None
                 for index, key in enumerate(sorted_keys):
@@ -398,12 +409,13 @@ class _Encoder:
                         raise ValueError(
                             f"JSON value exceeds maximum size {maximum} bytes"
                         )
-                    if entry_sizes is not None:
-                        entry_sizes.append(e_bytes)
-                    elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
-                        entry_sizes = [0] * index + [e_bytes]
+                    if self.allow_chunks:
+                        if entry_sizes is not None:
+                            entry_sizes.append(e_bytes)
+                        elif logical_bytes > _CHUNK_TARGET_ENCODED_BYTES // 2 and n > 1:
+                            entry_sizes = [0] * index + [e_bytes]
                 available_chunk_levels = self.max_depth - depth - child_ref_height
-                if entry_sizes is None or available_chunk_levels < 1:
+                if not self.allow_chunks or entry_sizes is None or available_chunk_levels < 1:
                     return ["dict", entries], logical_bytes, child_ref_height
                 exact_entry_sizes = [
                     b if b else (_canonical_bytes(e[0]) + 1 + (e[1][2] if e[1][0] == "ref" else _node_logical_size(e[1])))
@@ -530,6 +542,7 @@ def encode_value(
     max_logical_bytes: int = MAX_LOGICAL_BYTES,
     max_encoded_bytes: int = MAX_ENCODED_BYTES,
     max_depth: int = MAX_DEPTH,
+    allow_chunks: bool = True,
 ) -> str:
     """Encode a strict JSON value and insert large nodes into ``connection``.
 
@@ -537,12 +550,14 @@ def encode_value(
     Object rows use ``INSERT OR IGNORE`` and are verified after insertion.
     """
 
+    if type(allow_chunks) is not bool:
+        raise TypeError("allow_chunks must be a bool")
     threshold = _positive_integer(threshold, "threshold")
     maximum = _positive_integer(max_logical_bytes, "max_logical_bytes")
     requested_encoded = _positive_integer(max_encoded_bytes, "max_encoded_bytes")
     encoded_limit = _encoded_limit(maximum, requested_encoded)
     depth_limit = _positive_integer(max_depth, "max_depth")
-    encoder = _Encoder(threshold, maximum, encoded_limit, depth_limit)
+    encoder = _Encoder(threshold, maximum, encoded_limit, depth_limit, allow_chunks=allow_chunks)
     root, _, _ = encoder.build(value)
     root_encoded = _dump_trusted_ast(root)
     root_bytes = _utf8_size_with_limit(root_encoded, encoded_limit)
@@ -572,7 +587,7 @@ class _Decoder:
         )
         self.max_depth = max_depth
         self.active: set[str] = set()
-        self.verified: dict[str, tuple[list[Any], int]] = {}
+        self.verified: dict[str, tuple[list[Any], int, int]] = {}
 
     def parse(self, encoded: str, label: str) -> list[Any]:
         if _utf8_size_with_limit(encoded, self.encoded_limit) > self.encoded_limit:
@@ -897,7 +912,7 @@ class _Decoder:
                 raise ContentIntegrityError(
                     f"content object {digest} logical length metadata is invalid"
                 )
-            self.verified[digest] = (node, logical_bytes)
+            self.verified[digest] = (node, logical_bytes, encoded_bytes)
             return decoded
         if verified[1] != expected:
             raise ContentIntegrityError(
@@ -907,6 +922,8 @@ class _Decoder:
             raise ContentIntegrityError(
                 f"content object {digest} has unexpected chunk tag {verified[0][0] if verified[0] else None!r}"
             )
+        if self.read_budget is not None:
+            self.read_budget.consume(verified[2])
         self.active.add(digest)
         try:
             decoded, _ = self._decode_and_measure(verified[0], depth, _chunk_depth)

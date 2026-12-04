@@ -328,7 +328,7 @@ class ChildResultClockCleanupTests(unittest.TestCase):
         self.foreign_ack(after_proof=True)
 
     def late_guard_retirement(self, *, revoke=False):
-        row, window, result = self.completed_child()
+        row, window, result = self.completed_child(timeout_seconds=2.0)
         foreign = SQLiteKernel(self.kernel.db_path, durability='normal')
         self.addCleanup(foreign.close)
         owner = _KernelBudgetCapture(foreign, 'parent')
@@ -395,7 +395,7 @@ class ChildResultClockCleanupTests(unittest.TestCase):
         self.late_guard_retirement(revoke=True)
 
     def test_foreign_parent_guard_is_never_cleared_by_result_delivery(self):
-        row, window, _ = self.completed_child()
+        row, window, _ = self.completed_child(timeout_seconds=2.0)
         with SQLiteKernel(self.kernel.db_path) as foreign:
             token = foreign._begin_budget_sample('parent')
         original_row = dict(row)

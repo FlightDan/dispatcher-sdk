@@ -6,7 +6,10 @@ from unittest.mock import patch
 
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
 from dispatcher_sdk.agents.application import AgentExecutionError
-from test_agents_coordination import tool
+try:
+    from tests.test_agents_coordination import tool
+except ModuleNotFoundError:
+    from test_agents_coordination import tool
 
 
 class Adapter:

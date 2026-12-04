@@ -1,4 +1,7 @@
-from test_orchestrator_control_takeover import TakeoverTests
+try:
+    from tests.test_orchestrator_control_takeover import TakeoverTests
+except ModuleNotFoundError:
+    from test_orchestrator_control_takeover import TakeoverTests
 from dispatcher_sdk.orchestrator import RevisionConflict
 
 

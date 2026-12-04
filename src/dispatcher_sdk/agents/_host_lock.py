@@ -6,9 +6,13 @@ import os
 from pathlib import Path
 
 
-def acquire_host_lock(state_dir: str | os.PathLike[str]) -> int:
-    """Return a non-inheritable descriptor; closing it releases the lock."""
-    path = Path(state_dir) / "host.lock"
+def acquire_lock_file(
+    lock_path: str | os.PathLike[str],
+    *,
+    busy_message: str = "another agent host owns this state directory",
+) -> int:
+    """Return a non-inheritable exclusive lock descriptor on ``lock_path``."""
+    path = Path(lock_path)
     if os.name == "posix":
         import fcntl
 
@@ -18,7 +22,7 @@ def acquire_host_lock(state_dir: str | os.PathLike[str]) -> int:
         except OSError as exc:
             os.close(fd)
             if exc.errno in (errno.EACCES, errno.EAGAIN):
-                raise RuntimeError("another agent host owns this state directory") from exc
+                raise RuntimeError(busy_message) from exc
             raise
         except BaseException:
             os.close(fd)
@@ -26,10 +30,18 @@ def acquire_host_lock(state_dir: str | os.PathLike[str]) -> int:
         return fd
     if os.name != "nt":
         raise NotImplementedError("host locking is unsupported on this platform")
-    return _acquire_windows(path)
+    return _acquire_windows(path, busy_message=busy_message)
 
 
-def _acquire_windows(path: Path) -> int:
+def acquire_host_lock(state_dir: str | os.PathLike[str]) -> int:
+    """Return a non-inheritable descriptor; closing it releases the lock."""
+    return acquire_lock_file(
+        Path(state_dir) / "host.lock",
+        busy_message="another agent host owns this state directory",
+    )
+
+
+def _acquire_windows(path: Path, *, busy_message: str = "another agent host owns this state directory") -> int:
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -75,7 +87,7 @@ def _acquire_windows(path: Path) -> int:
         if not lock(handle, 0x1 | 0x2, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(overlapped)):
             code = ctypes.get_last_error()
             if code == 33:  # ERROR_LOCK_VIOLATION: the range is already held.
-                raise RuntimeError("another agent host owns this state directory")
+                raise RuntimeError(busy_message)
             raise ctypes.WinError(code)
         # Ownership transfers to the descriptor; os.close releases the lock.
         fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY | os.O_NOINHERIT)

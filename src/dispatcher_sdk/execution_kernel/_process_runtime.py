@@ -1454,8 +1454,25 @@ def _kill_group(process_group: int) -> None:
 
 
 def _kill_descendants(root_pid: int) -> None:
+    has_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
     for descendant in _descendant_process_ids(root_pid):
-        _kill_pid(descendant)
+        if has_pidfd:
+            try:
+                descriptor = os.pidfd_open(descendant)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                _kill_pid(descendant)
+                continue
+            try:
+                if descendant in _descendant_process_ids(root_pid):
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            except OSError:
+                pass
+            finally:
+                os.close(descriptor)
+        else:
+            _kill_pid(descendant)
 
 
 def _stop_flush_descendants(root_pid: int, worker_pid: int) -> bool:
@@ -1907,6 +1924,11 @@ def _supervisor_entry(
         if worker_pid == 0:
             supervisor_channel.close()
             parent_sender.close()
+            if parent is not None and getattr(parent, "sentinel", None) is not None:
+                try:
+                    os.close(parent.sentinel)
+                except OSError:
+                    pass
             if supervisor_identity is not None and isinstance(lease, ExecutionLease):
                 global _worker_containment
                 _worker_containment = (os.getpid(), {
@@ -2285,6 +2307,7 @@ def _kill_supervisor(
     *,
     wait_for_receipt: bool = False,
     receipt_grace_seconds: float = _CLEANUP_GRACE_SECONDS,
+    on_poll: Optional[Callable[[], None]] = None,
 ) -> bool:
     # Keep the Linux subreaper alive while its worker is being killed.  A
     # worker can be inside clone/exec when cancellation arrives; killing the
@@ -2299,6 +2322,8 @@ def _kill_supervisor(
     )
     quiet_since: Optional[float] = None
     while process.is_alive():
+        if on_poll is not None:
+            on_poll()
         _kill_descendants(process.pid)
         descendants = _descendant_process_ids(process.pid)
         now = time.monotonic()
@@ -2314,6 +2339,8 @@ def _kill_supervisor(
             if now >= descendant_until:
                 break
         process.join(0.002)
+    if on_poll is not None:
+        on_poll()
     # is_alive() can reap the supervisor. Its numeric PID is no longer an
     # identity after that point and must not be used to look up or kill a group.
     if not process.is_alive():
@@ -2360,12 +2387,14 @@ class ProcessSupervisorHandle:
         *,
         wait_for_receipt: bool = False,
         receipt_grace_seconds: float = _CLEANUP_GRACE_SECONDS,
+        on_poll: Optional[Callable[[], None]] = None,
     ) -> bool:
         with self._lock:
             return _kill_supervisor(
                 self._process,
                 wait_for_receipt=wait_for_receipt,
                 receipt_grace_seconds=receipt_grace_seconds,
+                on_poll=on_poll,
             )
 
 
@@ -2598,6 +2627,12 @@ def invoke_process_handler(
         # wait. Revoke descendants immediately, but leave the subreaper its
         # bounded opportunity to report actual containment before killing it.
         need_timeout_receipt = (work_wait_expired or startup_wait_expired) and terminal is None
+        drained_packets: list[Any] = []
+
+        def _drain_ready_packets() -> None:
+            while len(drained_packets) < 4 and receiver.poll(0):
+                drained_packets.append(_receive_packet(receiver))
+
         reaped = handle.terminate(
             wait_for_receipt=(
                 need_timeout_receipt
@@ -2605,15 +2640,14 @@ def invoke_process_handler(
                 or type(terminal) is dict and terminal.get('cleanup_confirmed') is True
             ),
             receipt_grace_seconds=(2.5 if need_timeout_receipt else _CLEANUP_GRACE_SECONDS),
+            on_poll=_drain_ready_packets,
         )
         # Containment may have produced the original packet while the
         # guarded clock write failed. Preserve ready terminal facts once.
         recover_acceptance = (tracker.capture_error is not None and
                               _transient_capture_error(tracker.capture_error))
-        for _ in range(4):
-            if not receiver.poll(0):
-                break
-            available = _receive_packet(receiver)
+        _drain_ready_packets()
+        for available in drained_packets:
             report_handoff(available)
             if (recover_acceptance and type(available) is dict
                     and available.get("kind") == "handler_started"

@@ -77,10 +77,13 @@ from .orchestrator.store import (
     SCHEMA_V4,
     SCHEMA_V4_INSTALL,
     SCHEMA_V5,
+    SCHEMA_V6,
+    SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS,
     StoreMixin,
     execute_schema,
     install_v5,
     install_v6,
+    install_v7,
     initialize_storage_tracking,
 )
 
@@ -157,9 +160,9 @@ def _legacy_schema_objects() -> dict[tuple[str, str], str]:
         return StoreMixin._schema_objects(reference)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def _versioned_schema_objects(version: int) -> dict[tuple[str, str], str]:
-    schema = {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5}[version]
+    schema = {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5, 6: SCHEMA_V6}[version]
     with closing(sqlite3.connect(":memory:")) as reference:
         execute_schema(reference, schema)
         results = ResultsMixin()
@@ -235,8 +238,22 @@ def _validate_v5(connection: sqlite3.Connection) -> None:
         raise StorageMigrationError("schema v5 storage identity or clock is invalid")
 
 
-def _validate_current(connection: sqlite3.Connection) -> None:
-    if _declared_version(connection) != ORCHESTRATOR_SCHEMA_VERSION:
+def _validate_v6(connection: sqlite3.Connection) -> None:
+    if _declared_version(connection) != 6:
+        raise StorageMigrationError("upgrade requires an exact schema v6 source")
+    if StoreMixin._schema_objects(connection) != _versioned_schema_objects(6):
+        raise StorageMigrationError("schema v6 source differs from the supported layout")
+    identity = connection.execute("SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1").fetchone()
+    clock = connection.execute("SELECT mutation FROM sdk_storage_clock WHERE singleton=1").fetchone()
+    if (identity is None or any(type(value) is not str or not value for value in identity)
+            or clock is None or type(clock[0]) is not int or clock[0] < 0):
+        raise StorageMigrationError("schema v6 storage identity or clock is invalid")
+
+
+def _validate_current(connection: sqlite3.Connection, *, allow_supported: bool = False) -> int:
+    declared = _declared_version(connection)
+    allowed = SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS if allow_supported else (ORCHESTRATOR_SCHEMA_VERSION,)
+    if declared not in allowed:
         raise StorageMigrationError(
             f"operation requires an exact schema v{ORCHESTRATOR_SCHEMA_VERSION} source"
         )
@@ -246,6 +263,7 @@ def _validate_current(connection: sqlite3.Connection) -> None:
         raise StorageMigrationError("current Orchestrator schema validation failed") from exc
     if _kernel_source_version(connection) not in {None, KERNEL_STORAGE_SCHEMA_VERSION}:
         raise StorageMigrationError("copied Kernel still has a historical schema")
+    return declared
 
 
 def _kernel_source_version(connection: sqlite3.Connection) -> int | None:
@@ -382,6 +400,18 @@ def _install_v6(connection: sqlite3.Connection) -> None:
     try:
         _validate_v5(connection)
         install_v6(connection)
+        _validate_v6(connection)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _install_v7(connection: sqlite3.Connection) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        _validate_v6(connection)
+        install_v7(connection)
         Orchestrator.__new__(Orchestrator)._validate_existing_store(connection)
         connection.commit()
     except BaseException:
@@ -467,7 +497,12 @@ def _convert_legacy_values(
     return total
 
 
-def _quick_validate(connection: sqlite3.Connection, *, kernel_only: bool = False) -> None:
+def _quick_validate(
+    connection: sqlite3.Connection,
+    *,
+    kernel_only: bool = False,
+    allow_supported_orchestrator: bool = False,
+) -> None:
     rows = connection.execute("PRAGMA quick_check").fetchall()
     if [tuple(row) for row in rows] != [("ok",)]:
         raise StorageMigrationError(
@@ -477,7 +512,7 @@ def _quick_validate(connection: sqlite3.Connection, *, kernel_only: bool = False
         if _kernel_source_version(connection) != KERNEL_STORAGE_SCHEMA_VERSION:
             raise StorageMigrationError("copied Kernel still has a historical schema")
     else:
-        _validate_current(connection)
+        _validate_current(connection, allow_supported=allow_supported_orchestrator)
     # SQLite quick_check does not validate foreign keys. Inspect SDK-owned
     # tables individually so unrelated application tables remain outside
     # this copy operation's validation scope.
@@ -506,9 +541,17 @@ def _report(
     converted_values: int = 0,
     kernel_source_version: int | None = None,
     component: str = "orchestrator",
+    target_version: int | None = None,
 ) -> dict[str, Any]:
-    target_version = (KERNEL_STORAGE_SCHEMA_VERSION if component == "execution_kernel"
-                      else ORCHESTRATOR_SCHEMA_VERSION)
+    resolved_target = (
+        target_version
+        if target_version is not None
+        else (
+            KERNEL_STORAGE_SCHEMA_VERSION
+            if component == "execution_kernel"
+            else ORCHESTRATOR_SCHEMA_VERSION
+        )
+    )
     return {
         "operation": operation,
         "component": component,
@@ -518,9 +561,9 @@ def _report(
         "after_bytes": destination.stat().st_size,
         "space_precheck_bytes": required_bytes,
         "source_version": source_version,
-        "target_version": target_version,
+        "target_version": resolved_target,
         "from_schema": source_version,
-        "to_schema": target_version,
+        "to_schema": resolved_target,
         "kernel_source_version": kernel_source_version,
         "kernel_target_version": (
             KERNEL_STORAGE_SCHEMA_VERSION if kernel_source_version is not None else None
@@ -579,6 +622,8 @@ def upgrade_storage(
             _validate_v4(connection)
         elif not kernel_only and source_version == 5:
             _validate_v5(connection)
+        elif not kernel_only and source_version == 6:
+            _validate_v6(connection)
         elif not kernel_only and source_version == ORCHESTRATOR_SCHEMA_VERSION:
             Orchestrator.__new__(Orchestrator)._validate_existing_store(connection)
         elif not kernel_only:
@@ -601,6 +646,8 @@ def upgrade_storage(
                 _install_v5(target)
             if not kernel_only and source_version in {2, 3, 4, 5}:
                 _install_v6(target)
+            if not kernel_only and source_version in {2, 3, 4, 5, 6}:
+                _install_v7(target)
             if kernel_source_version == 2:
                 upgrade_kernel_schema_v2_to_v3(target)
             if kernel_source_version in {2, 3}:
@@ -676,7 +723,7 @@ def compact_database(
     required_bytes = _space_precheck(source_path, destination_path)
     with closing(_open_read_only(source_path)) as connection:
         connection.execute("BEGIN")
-        _validate_current(connection)
+        source_version = _validate_current(connection, allow_supported=True)
         kernel_source_version = _kernel_source_version(connection)
     lease.check(source_path)
 
@@ -706,7 +753,7 @@ def compact_database(
                         (high_water, name),
                     )
             target.commit()
-            _quick_validate(target)
+            _quick_validate(target, allow_supported_orchestrator=True)
         lease.check(source_path)
 
     return _report(
@@ -715,8 +762,9 @@ def compact_database(
         destination_path,
         before_bytes,
         required_bytes,
-        ORCHESTRATOR_SCHEMA_VERSION,
+        source_version,
         kernel_source_version=kernel_source_version,
+        target_version=source_version,
     )
 
 

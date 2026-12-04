@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
+import platform
 import re
+import sys
+import time
 import unittest
 
 
@@ -12,97 +17,14 @@ _SHARD_SPEC_RE = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 DEFAULT_PER_CASE_SECONDS: tuple[float, float] = (0.30, 0.50)
 PRIMARY_SHARD_HEAD_START_SECONDS: tuple[float, float] = (65.0, 85.0)
 
-# Timing, high-contention, pressure, and sub-second race modules skipped in
+# Timing, scale, pressure, and opt-in real binary proxy E2E modules skipped in
 # shared cloud CI when SDK_CI_SKIP_PERF_TESTS=1, while still included in
 # default local unittest runs and runnable via `python -m tests._suite_shards --run-perf`.
 LOCAL_PERF_AND_CONTENTION_MODULES: frozenset[str] = frozenset({
-    "test_agent_app_callback_shutdown_barrier",
-    "test_agent_app_close_deadline_contention",
-    "test_agent_app_close_late_deadline",
-    "test_agent_app_close_sqlite_writer_barrier",
-    "test_agent_app_host_admission_race",
-    "test_agent_app_late_close_thread_exit",
-    "test_agent_app_quiescent_unknown_shutdown",
-    "test_agent_app_shutdown_resource_barrier",
-    "test_agent_dependency_close_barrier",
-    "test_agent_file_bridge_path_race",
-    "test_agent_negative_observer_finalization",
     "test_agent_proxy_backpressure_e2e",
-    "test_agent_pump_progress",
-    "test_agent_root_pending_handoff",
-    "test_agent_store_caller_deadline",
-    "test_agent_wait_dependency_deadline",
-    "test_agent_wait_kernel_deadline",
-    "test_agent_wait_unknown_completion",
-    "test_agents_absolute_deadline",
-    "test_agents_app_shutdown",
-    "test_agents_host_competition",
-    "test_agents_technical_retries",
-    "test_agents_workspace_contention",
-    "test_bounded_kernel_control",
-    "test_budget_capture_close_lifetime",
-    "test_caller_control_deadline",
-    "test_child_call_concurrency",
-    "test_child_clock_checkpoint",
-    "test_child_expired_clock_guard",
-    "test_child_result_clock_cleanup",
-    "test_child_storage_contention",
-    "test_child_wait_backoff",
-    "test_command_absolute_deadline",
-    "test_completion_clock",
-    "test_completion_late_commit_receipt",
-    "test_completion_return_late_decision",
-    "test_entry_capture_ack_race",
-    "test_entry_sampling_contention",
-    "test_guarded_admission_cutoff_race",
-    "test_handler_entry_contention",
-    "test_host_launcher_deadline",
-    "test_host_start_failure_owner_race",
-    "test_host_stop_deadline_handoffs",
-    "test_legacy_live_invocation_timeout",
-    "test_legacy_published_timeout_gate",
-    "test_legacy_thread_return_arbitration",
-    "test_lifecycle_journal_handoff",
-    "test_managed_stall_notice_recovery",
-    "test_managed_stall_supervisor",
-    "test_managed_unsubmitted_timeout",
-    "test_monitor_effect_gate_contention",
-    "test_monitor_timeout_authority",
-    "test_native_admission_deadline",
-    "test_observability_pressure",
-    "test_orchestrator_caller_deadline",
-    "test_owned_return_control_lock_retry",
-    "test_parent_budget_floor",
-    "test_pending_settlement_contention",
-    "test_preentry_monitor_timeout",
-    "test_recovery_pending_fair_pagination",
-    "test_result_serialization_deadline",
-    "test_return_expiry_observation",
-    "test_runtime_child_admission_deadline",
-    "test_runtime_completion_late_handoff_receipt_order",
-    "test_runtime_completion_owner_cleanup",
-    "test_runtime_cross_execution_completion_guard",
-    "test_runtime_deadline_envelopes",
-    "test_runtime_handler_return_before_effect_collection",
-    "test_runtime_host_close_barrier",
-    "test_runtime_host_start_stop_races",
-    "test_runtime_legacy_clock_order",
-    "test_runtime_monitor_timeout_recovery",
-    "test_runtime_owned_completion_contention",
-    "test_runtime_pending_handoff_ownership",
-    "test_runtime_published_outcome_monitor_race",
-    "test_runtime_unknown_completion_monitor_order",
-    "test_serialized_return_sampler_admission",
-    "test_sliding_window_lifecycle",
-    "test_sqlite_contention",
-    "test_stall_supervisor_start_failure",
-    "test_strict_control_deadline",
-    "test_thread_collection_capacity",
-    "test_thread_preentry_monitor_timeout",
-    "test_thread_preentry_refusal_gating",
-    "test_thread_return_fence",
-    "test_wal_concurrency_and_readonly_budget",
-    "test_windows_budget_floor",
+    "test_observability_pressure_perf",
+    "test_sliding_window_scale_perf",
+    "test_wal_concurrency_perf",
 })
 
 # Measured average seconds per test case (linux_x64, windows_x64) from 0.8.2 CI
@@ -421,7 +343,8 @@ PER_CASE_SECONDS: dict[str, tuple[float, float]] = {
     'test_notification_writer_admission': (0.0888, 0.1021),
     'test_observability_application': (0.3896, 0.5379),
     'test_observability_native_acceptance': (2.1252, 2.1979),
-    'test_observability_pressure': (4.6749, 4.7434),
+    'test_observability_pressure': (1.5, 1.5),
+    'test_observability_pressure_perf': (6.8, 6.9),
     'test_observability_runtime_integration': (0.3542, 0.3797),
     'test_observation_driver_close': (0.1005, 0.7214),
     'test_observation_flush_anchor': (0.4163, 0.4199),
@@ -577,7 +500,8 @@ PER_CASE_SECONDS: dict[str, tuple[float, float]] = {
     'test_settlement_split_pending': (0.0231, 0.297),
     'test_settlement_v2_writer_refusal': (0.0856, 0.2306),
     'test_settlement_v8_legacy_provenance': (0.0222, 0.2528),
-    'test_sliding_window_lifecycle': (1.6484, 2.3092),
+    'test_sliding_window_lifecycle': (0.6, 1.0),
+    'test_sliding_window_scale_perf': (5.8, 7.5),
     'test_split_store_process_adoption': (1.4281, 4.1232),
     'test_split_store_scoped_process_lifecycle': (1.0662, 0.0002),
     'test_split_store_takeover_integration': (0.1204, 2.6301),
@@ -618,7 +542,8 @@ PER_CASE_SECONDS: dict[str, tuple[float, float]] = {
     'test_uncaptured_alarm_receipt': (0.1789, 0.0002),
     'test_uncaptured_worker_exit': (0.1566, 0.3064),
     'test_wait_observation_persistence': (0.0336, 0.0403),
-    'test_wal_concurrency_and_readonly_budget': (0.3148, 0.736),
+    'test_wal_concurrency_and_readonly_budget': (0.15, 0.35),
+    'test_wal_concurrency_perf': (0.65, 1.3),
     'test_wave1_audit_regressions': (0.1632, 0.8147),
     'test_wave2_audit_regressions': (0.0935, 0.3178),
     'test_wave3_dx_cli': (0.3457, 1.2954),
@@ -763,6 +688,112 @@ def select_perf_suite(suite: unittest.TestSuite) -> unittest.TestSuite:
     return unittest.TestSuite(selected)
 
 
+class _RecordedTextTestResult(unittest.TextTestResult):
+    def __init__(self, stream, descriptions, verbosity):
+        super().__init__(stream, descriptions, verbosity)
+        self._case_starts: dict[str, float] = {}
+        self.case_records: dict[str, dict[str, object]] = {}
+
+    def startTest(self, test):
+        self._case_starts[test.id()] = time.monotonic()
+        super().startTest(test)
+
+    def _elapsed(self, test) -> float:
+        started = self._case_starts.get(test.id())
+        return round(0.0 if started is None else max(0.0, time.monotonic() - started), 6)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.case_records[test.id()] = {
+            "id": test.id(),
+            "status": "passed",
+            "elapsed_seconds": self._elapsed(test),
+            "detail": None,
+        }
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.case_records[test.id()] = {
+            "id": test.id(),
+            "status": "skipped",
+            "elapsed_seconds": self._elapsed(test),
+            "detail": reason,
+        }
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.case_records[test.id()] = {
+            "id": test.id(),
+            "status": "failed",
+            "elapsed_seconds": self._elapsed(test),
+            "detail": self._exc_info_to_string(err, test),
+        }
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.case_records[test.id()] = {
+            "id": test.id(),
+            "status": "error",
+            "elapsed_seconds": self._elapsed(test),
+            "detail": self._exc_info_to_string(err, test),
+        }
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.case_records[test.id()] = {
+            "id": test.id(),
+            "status": "expected_failure",
+            "elapsed_seconds": self._elapsed(test),
+            "detail": self._exc_info_to_string(err, test),
+        }
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.case_records[test.id()] = {
+            "id": test.id(),
+            "status": "unexpected_success",
+            "elapsed_seconds": self._elapsed(test),
+            "detail": None,
+        }
+
+
+def _sdk_version() -> str:
+    from dispatcher_sdk import _version
+
+    return str(_version.SOURCE_VERSION)
+
+
+def _build_perf_report(
+    result: _RecordedTextTestResult,
+    *,
+    started_at: str,
+    finished_at: str,
+    elapsed_seconds: float,
+) -> dict[str, object]:
+    import dispatcher_sdk
+
+    cases = list(result.case_records.values())
+    passed = sum(1 for item in cases if item["status"] in ("passed", "expected_failure"))
+    return {
+        "sdk_version": _sdk_version(),
+        "sdk_file": str(Path(dispatcher_sdk.__file__).resolve()),
+        "python_version": platform.python_version(),
+        "python_executable": sys.executable,
+        "platform": sys.platform,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": round(elapsed_seconds, 6),
+        "modules": sorted(LOCAL_PERF_AND_CONTENTION_MODULES),
+        "tests_run": result.testsRun,
+        "passed": passed,
+        "skipped": len(result.skipped),
+        "failures": len(result.failures),
+        "errors": len(result.errors) + len(result.unexpectedSuccesses),
+        "ok": result.wasSuccessful(),
+        "cases": cases,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Inspect or run the local performance/contention SDK test tier."
@@ -778,8 +809,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run only the local performance/contention test modules.",
     )
+    parser.add_argument(
+        "--json-report",
+        default=None,
+        help="Optional path to write a structured JSON report when running --run-perf.",
+    )
     args = parser.parse_args(argv)
     if args.list_perf:
+        if args.json_report is not None:
+            parser.error("--json-report can only be used with --run-perf")
         for name in sorted(LOCAL_PERF_AND_CONTENTION_MODULES):
             print(name)
         return 0
@@ -788,7 +826,22 @@ def main(argv: list[str] | None = None) -> int:
     perf_suite = select_perf_suite(discovered)
     if perf_suite.countTestCases() == 0:
         raise RuntimeError("performance/contention test discovery returned no tests")
-    result = unittest.TextTestRunner(verbosity=2).run(perf_suite)
+    started_at = datetime.now(timezone.utc).isoformat()
+    started_mono = time.monotonic()
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=_RecordedTextTestResult)
+    result = runner.run(perf_suite)
+    elapsed_seconds = time.monotonic() - started_mono
+    finished_at = datetime.now(timezone.utc).isoformat()
+    if args.json_report is not None:
+        report_path = Path(args.json_report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = _build_perf_report(
+            result,
+            started_at=started_at,
+            finished_at=finished_at,
+            elapsed_seconds=elapsed_seconds,
+        )
+        report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return 0 if result.wasSuccessful() else 1
 
 

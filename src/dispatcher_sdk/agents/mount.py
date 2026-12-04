@@ -265,15 +265,19 @@ class MountedAgents:
             orchestrator=orchestrator,
             runtime_host=runtime_host,
         )
-        app_workers = app_spec.to_dict()["defaults"]["concurrency"]["application"]
-        host_workers = int(getattr(runtime_host, "worker_count", 0) or 0)
-        self.runtime.register_handlers(
-            {"agent_task": _execute_agent_task},
-            min_thread_workers=max(64, app_workers * 2 + 32, host_workers * 2 + app_workers + 16),
-            min_child_capacity=max(64, app_workers * 2 + 32),
-        )
-        if runtime_host is not None and getattr(runtime_host, "_state", None) == "running":
-            self.app.start()
+        try:
+            app_workers = app_spec.to_dict()["defaults"]["concurrency"]["application"]
+            host_workers = int(getattr(runtime_host, "worker_count", 0) or 0)
+            self.runtime.register_handlers(
+                {"agent_task": _execute_agent_task},
+                min_thread_workers=max(64, app_workers * 2 + 32, host_workers * 2 + app_workers + 16),
+                min_child_capacity=max(64, app_workers * 2 + 32),
+            )
+            if runtime_host is not None and getattr(runtime_host, "_state", None) == "running":
+                self.app.start()
+        except BaseException:
+            self.app.close()
+            raise
 
     @property
     def runtime(self) -> Any:

@@ -103,6 +103,7 @@ def _new_storage_report(path: str | Path, check: StorageInspectionCheck) -> dict
     return {
         "path": str(Path(path).resolve()), "exists": Path(path).exists(),
         "compatible": None, "kernel_schema": "absent", "orchestrator_schema": "absent",
+        "orchestrator_content_format": None,
         "inbox_schema": "absent", "sandbox_schema": "absent", "sandbox_registry_schema": "absent",
         "journal_mode": None, "issues": [], "execution_counts": {},
         "binding_mismatch_count": 0, "binding_mismatches": [],
@@ -111,6 +112,74 @@ def _new_storage_report(path: str | Path, check: StorageInspectionCheck) -> dict
                    "bindings": "not_checked", "execution_counts": "not_checked"},
         "complete": True, "stopped_reason": None, "elapsed_seconds": 0.0,
     }
+
+
+def _ast_node_uses_chunks(node: Any) -> bool:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if type(cur) is not list or not cur or type(cur[0]) is not str:
+            continue
+        tag = cur[0]
+        if tag in ("list_chunks", "dict_chunks"):
+            return True
+        if tag == "list" and len(cur) == 2 and type(cur[1]) is list:
+            stack.extend(cur[1])
+        elif tag == "dict" and len(cur) == 2 and type(cur[1]) is list:
+            for entry in cur[1]:
+                if type(entry) is list and len(entry) == 2:
+                    stack.append(entry[1])
+    return False
+
+
+def _has_chunked_orchestrator_content(
+    connection: sqlite3.Connection,
+    tables: set[str],
+    budget: InspectionBudget,
+) -> bool:
+    prefix = "sdk-content-v1:"
+    prefix_len = len(prefix)
+    if "sdk_content_objects" in tables:
+        budget.check()
+        for (raw,) in connection.execute(
+            "SELECT encoded FROM sdk_content_objects "
+            "WHERE instr(encoded, '[\"list_chunks\",') > 0 "
+            "OR instr(encoded, '[\"dict_chunks\",') > 0"
+        ):
+            budget.check()
+            if type(raw) is not str:
+                continue
+            try:
+                if _ast_node_uses_chunks(json.loads(raw)):
+                    return True
+            except Exception:
+                continue
+    root_queries: list[str] = []
+    for tbl, col in (
+        ("sdk_run_items", "value"),
+        ("sdk_run_history", "value"),
+        ("sdk_events", "payload"),
+        ("sdk_recoveries", "decision"),
+        ("sdk_recoveries", "application_state"),
+        ("sdk_recoveries", "manifest"),
+    ):
+        if tbl in tables:
+            root_queries.append(
+                f"SELECT {col} FROM {tbl} WHERE substr({col}, 1, {prefix_len}) = '{prefix}' "
+                f"AND (instr({col}, '[\"list_chunks\",') > 0 OR instr({col}, '[\"dict_chunks\",') > 0)"
+            )
+    for sql in root_queries:
+        budget.check()
+        for (raw,) in connection.execute(sql):
+            budget.check()
+            if type(raw) is not str or not raw.startswith(prefix):
+                continue
+            try:
+                if _ast_node_uses_chunks(json.loads(raw[prefix_len:])):
+                    return True
+            except Exception:
+                continue
+    return False
 
 
 def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None,
@@ -203,12 +272,14 @@ def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None
                 report["orchestrator_schema"] = "unsupported"
                 try:
                     from .orchestrator.engine import Orchestrator
-                    from .orchestrator.store import (ORCHESTRATOR_SCHEMA_VERSION,
+                    from .orchestrator.store import (SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS,
                                                      _expected_orchestrator_schema_objects)
                     marker = connection.execute("SELECT component,version FROM sdk_schema_meta").fetchall()
-                    if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
+                    if (len(marker) != 1 or marker[0][0] != "orchestrator"
+                            or marker[0][1] not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS):
                         raise ValueError("unsupported orchestration schema version")
-                    expected = _expected_orchestrator_schema_objects()
+                    orch_version = int(marker[0][1])
+                    expected = _expected_orchestrator_schema_objects(orch_version)
                     actual = Orchestrator._schema_objects(connection)
                     if actual != expected:
                         raise ValueError("orchestration schema differs from its declared version")
@@ -229,7 +300,15 @@ def _inspect_storage(path: str | Path, *, handlers: Mapping[Any, Handler] | None
                     report["issues"].append({"component": "orchestrator", "message": str(error)})
                 else:
                     sdk_valid = True
-                    report["orchestrator_schema"] = ORCHESTRATOR_SCHEMA_VERSION
+                    report["orchestrator_schema"] = orch_version
+                    if check == "full":
+                        if orch_version >= 7:
+                            report["orchestrator_content_format"] = "chunked"
+                        else:
+                            has_chunks = _has_chunked_orchestrator_content(
+                                connection, tables, budget
+                            )
+                            report["orchestrator_content_format"] = "chunked" if has_chunks else "legacy"
             if any(name.startswith("notification_inbox_") for name in tables):
                 from .orchestrator.inbox import validate_inbox_schema
                 report["inbox_schema"] = "unsupported"

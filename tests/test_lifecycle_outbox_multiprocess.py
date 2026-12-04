@@ -13,7 +13,10 @@ from dispatcher_sdk.execution_kernel import Kernel, SQLiteKernel
 from dispatcher_sdk.execution_kernel.settlement import SettlementJournal
 from dispatcher_sdk.execution_kernel.runtime import InProcessRuntime
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
-from test_execution_kernel_v2_sqlite import make_command
+try:
+    from tests.test_execution_kernel_v2_sqlite import make_command
+except ModuleNotFoundError:
+    from test_execution_kernel_v2_sqlite import make_command
 
 
 def _producer_then_die(path, conn):

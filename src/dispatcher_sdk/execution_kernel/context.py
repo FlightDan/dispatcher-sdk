@@ -98,7 +98,7 @@ class HandlerEffects:
             raise StaleFenceError("handler authority has been revoked")
         self._kernel.verify(self._lease)
 
-    def _verify_active_between_steps(self) -> None:
+    def _verify_active_readonly_or_fallback(self) -> None:
         if not self._is_active():
             raise StaleFenceError("handler authority has been revoked")
         kernel = self._kernel
@@ -110,7 +110,7 @@ class HandlerEffects:
             and getattr(SQLiteKernel, "_verify_active_lease_readonly", None) is _BASE_SQLITE_VERIFY_READONLY
             and "_verify_active_lease_readonly" not in vars(kernel)
             and kernel.db_path != ":memory:"
-            and not self._lease.execution_id.startswith("managed:")
+            and not self._lease.execution_id.startswith("sdk-managed:")
         ):
             try:
                 kernel._verify_active_lease_readonly(self._lease)
@@ -122,6 +122,9 @@ class HandlerEffects:
                 ):
                     raise
         kernel.verify(self._lease)
+
+    def _verify_active_between_steps(self) -> None:
+        self._verify_active_readonly_or_fallback()
 
     def _commit_claimed_effect(
         self, effect_id: str, response: Any, claim_id: str
@@ -199,7 +202,10 @@ class HandlerEffects:
 
         if not callable(perform):
             raise TypeError("perform must be callable")
-        self._verify_active()
+        if "_verify_active" not in vars(self) and type(self)._verify_active is HandlerEffects._verify_active:
+            self._verify_active_readonly_or_fallback()
+        else:
+            self._verify_active()
         record = self._kernel.prepare_effect(
             self._lease,
             effect_id=effect_id,

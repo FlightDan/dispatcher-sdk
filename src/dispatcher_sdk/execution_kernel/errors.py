@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Mapping
 
+from .._sqlite_errors import DispatcherError
+
 if TYPE_CHECKING:
     from .contracts import ExecutionSnapshot
 
 
-class ExecutionKernelError(RuntimeError):
+class ExecutionKernelError(DispatcherError, RuntimeError):
     pass
 
 
@@ -91,7 +93,7 @@ class RegistryRevisionMismatchError(ExecutionKernelError):
     pass
 
 
-class HandlerExecutionError(Exception):
+class HandlerExecutionError(DispatcherError):
     """A handler's explicit structured failure signal."""
 
     def __init__(

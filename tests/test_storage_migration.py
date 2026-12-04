@@ -389,7 +389,7 @@ class StorageMigrationTests(unittest.TestCase):
             report = upgrade_storage(self.source, self.destination, lease=lease)
 
         self.assertEqual(self._stored_rows(self.source), before_rows)
-        self.assertEqual((report["source_version"], report["target_version"]), (2, 6))
+        self.assertEqual((report["source_version"], report["target_version"]), (2, 7))
         self.assertTrue(report["source_unchanged"])
         self.assertFalse(report["automatic_cutover"])
         self.assertFalse(report["resumable"])
@@ -445,7 +445,7 @@ class StorageMigrationTests(unittest.TestCase):
         with maintenance_lease(self.source, "test", "upgrade", lease_seconds=30) as lease:
             report = upgrade_storage(self.source, self.destination, lease=lease)
 
-        self.assertEqual((report["source_version"], report["target_version"]), (3, 6))
+        self.assertEqual((report["source_version"], report["target_version"]), (3, 7))
         self.assertEqual(self._stored_rows(self.source), before_rows)
         with self.assertRaisesRegex(ValueError, "unsupported orchestration schema"):
             Orchestrator(self.source, object())
@@ -490,7 +490,7 @@ class StorageMigrationTests(unittest.TestCase):
         with maintenance_lease(self.source, "test", "upgrade", lease_seconds=30) as lease:
             report = upgrade_storage(self.source, self.destination, lease=lease)
 
-        self.assertEqual((report["source_version"], report["target_version"]), (3, 6))
+        self.assertEqual((report["source_version"], report["target_version"]), (3, 7))
         self.assertEqual(self._stored_rows(self.source), before_rows)
         with self.assertRaises(StorageIsolationError):
             SQLiteKernel(self.source)

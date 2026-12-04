@@ -41,7 +41,8 @@ class _CallerOrchestratorDeadlineExpired(TimeoutError):
     """The caller's deadline expired before a storage operation."""
 
 
-ORCHESTRATOR_SCHEMA_VERSION = 6
+ORCHESTRATOR_SCHEMA_VERSION = 7
+SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS = (6, 7)
 def _schema_marker(version: int) -> str:
     return f"""
 CREATE TABLE IF NOT EXISTS sdk_schema_meta (
@@ -279,7 +280,18 @@ CREATE TABLE IF NOT EXISTS sdk_external_projection_receipts (
  operation_id TEXT NOT NULL, participant_id TEXT NOT NULL, scope_id TEXT NOT NULL,
  receipt TEXT NOT NULL, PRIMARY KEY(operation_id,participant_id,scope_id));
 """
-SCHEMA = _schema_marker(6) + _V3_BODY + SCHEMA_V4_ADDITIONS + SCHEMA_V5_ADDITIONS + SCHEMA_V6_ADDITIONS
+SCHEMA_V6 = _schema_marker(6) + _V3_BODY + SCHEMA_V4_ADDITIONS + SCHEMA_V5_ADDITIONS + SCHEMA_V6_ADDITIONS
+SCHEMA = _schema_marker(7) + _V3_BODY + SCHEMA_V4_ADDITIONS + SCHEMA_V5_ADDITIONS + SCHEMA_V6_ADDITIONS
+
+
+def install_v7(connection):
+    """Install v7 on a validated private v6 store in the caller's transaction."""
+    if tuple(connection.execute("SELECT component,version FROM sdk_schema_meta").fetchone() or ()) != ("orchestrator", 6):
+        raise OrchestrationError("v7 upgrade requires orchestration schema v6")
+    connection.execute("DROP TABLE sdk_schema_meta")
+    execute_schema(connection, _schema_marker(7))
+    connection.execute("INSERT INTO sdk_schema_meta VALUES('orchestrator',7)")
+    initialize_storage_tracking(connection)
 
 
 def install_v6(connection):
@@ -332,14 +344,17 @@ def initialize_storage_tracking(connection):
                 'UPDATE sdk_storage_clock SET mutation=mutation+1 WHERE singleton=1; END')
 
 
-@lru_cache(maxsize=1)
-def _expected_orchestrator_schema_objects():
+@lru_cache(maxsize=4)
+def _expected_orchestrator_schema_objects(version: int = ORCHESTRATOR_SCHEMA_VERSION):
     from .notifications import NotificationsMixin
     from .results import ResultsMixin
 
+    if version not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS:
+        raise ValueError(f"unsupported orchestration schema version: {version}")
+    schema_sql = SCHEMA_V6 if version == 6 else SCHEMA
     reference = sqlite3.connect(":memory:")
     try:
-        execute_schema(reference, SCHEMA)
+        execute_schema(reference, schema_sql)
         ResultsMixin._init_results(type("_Ref", (), {"max_result_deliveries": 5})(), reference)
         NotificationsMixin._init_notifications(reference)
         initialize_storage_tracking(reference)
@@ -414,6 +429,7 @@ class StoreMixin:
                         import uuid
                         connection.execute("INSERT INTO sdk_storage_identity VALUES(1,?,?,?)",
                                            (uuid.uuid4().hex, uuid.uuid4().hex, time.time()))
+                        self._store_schema_version = ORCHESTRATOR_SCHEMA_VERSION
                     connection.commit()
 
                 # Do not change the persistent WAL setting on an unsupported store.
@@ -461,8 +477,10 @@ class StoreMixin:
                 "unsupported unversioned orchestration store; preserve the old database "
                 "and deployment, or use an explicit copy upgrade")
         marker = connection.execute("SELECT component,version FROM sdk_schema_meta").fetchall()
-        if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
+        if (len(marker) != 1 or marker[0][0] != "orchestrator"
+                or marker[0][1] not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS):
             raise OrchestrationError("unsupported orchestration schema version; use an explicit copy upgrade")
+        version = int(marker[0][1])
         from .notifications import NotificationsMixin
         from .results import ResultsMixin, _integer
 
@@ -475,11 +493,12 @@ class StoreMixin:
             and getattr(cls, "_init_notifications", None) is NotificationsMixin._init_notifications
         ):
             _integer(getattr(self, "max_result_deliveries", 5), "max_result_deliveries")
-            expected = _expected_orchestrator_schema_objects()
+            expected = _expected_orchestrator_schema_objects(version)
         else:
+            schema_sql = SCHEMA_V6 if version == 6 else SCHEMA
             reference = sqlite3.connect(":memory:")
             try:
-                execute_schema(reference, SCHEMA)
+                execute_schema(reference, schema_sql)
                 self._init_results(reference)
                 self._init_notifications(reference)
                 initialize_storage_tracking(reference)
@@ -494,7 +513,11 @@ class StoreMixin:
         if (identity is None or any(type(value) is not str or not value for value in identity)
                 or clock is None or type(clock[0]) is not int or clock[0] < 0):
             raise OrchestrationError("orchestration storage identity or mutation clock is missing or damaged")
+        self._store_schema_version = version
         return True
+
+    def _allow_content_chunks(self) -> bool:
+        return getattr(self, "_store_schema_version", ORCHESTRATOR_SCHEMA_VERSION) >= 7
 
     @staticmethod
     def _schema_objects(connection):
@@ -911,14 +934,19 @@ class StoreMixin:
             raise CommandConflict("command identity already has different content")
         return cls._receipt(connection, row["response"])
 
-    @staticmethod
-    def _event(connection, state, kind, payload):
+    def _event(self, connection, state, kind, payload):
         if isinstance(payload, dict):
             payload = dict(payload)
             payload.setdefault("generation", int(state.get("generation", 0)))
         cursor = connection.execute(
             "INSERT INTO sdk_events(run_id,revision,kind,payload) VALUES(?,?,?,?)",
-            (state["run_id"], state["revision"], kind, encode_value(connection, payload)))
+            (
+                state["run_id"],
+                state["revision"],
+                kind,
+                encode_value(connection, payload, allow_chunks=self._allow_content_chunks()),
+            ),
+        )
         connection.execute(
             "INSERT INTO sdk_retention_times VALUES('event',?,(julianday('now')-2440587.5)*86400.0)",
             (str(cursor.lastrowid),))
@@ -955,8 +983,7 @@ class StoreMixin:
             else:
                 yield section, key, state[section][key]
 
-    @classmethod
-    def _save(cls, connection, state, *, changes=None, _skip_unchanged_roots=False):
+    def _save(self, connection, state, *, changes=None, _skip_unchanged_roots=False):
         connection.execute("UPDATE sdk_runs SET revision=?,state=? WHERE run_id=?",
                            (state["revision"], state["state"], state["run_id"]))
         connection.execute("INSERT INTO sdk_run_revisions VALUES(?,?)",
@@ -964,7 +991,8 @@ class StoreMixin:
         connection.execute(
             "INSERT INTO sdk_retention_times VALUES('revision',?,(julianday('now')-2440587.5)*86400.0)",
             (canonical([state["run_id"], state["revision"]]),))
-        for section, key, value in cls._item_values(state, changes, _skip_unchanged_roots=_skip_unchanged_roots):
+        allow_chunks = self._allow_content_chunks()
+        for section, key, value in self._item_values(state, changes, _skip_unchanged_roots=_skip_unchanged_roots):
             if section == "root" and key == "application_state":
                 streamed = connection.execute(
                     "SELECT i.value FROM sdk_run_items i WHERE i.run_id=? AND i.section='root' "
@@ -999,7 +1027,7 @@ class StoreMixin:
                     connection.execute("INSERT INTO sdk_run_history VALUES(?,?,?,?,?)",
                         (state["run_id"], "root", "application_state", state["revision"], new_value))
                     continue
-            encoded = (encode_value(connection, value)
+            encoded = (encode_value(connection, value, allow_chunks=allow_chunks)
                        if section == "root" and key in {"application_state", "input", "definition"}
                        else canonical(value))
             before = connection.execute(

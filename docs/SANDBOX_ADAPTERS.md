@@ -30,7 +30,7 @@ payload = spec.to_payload()
 assert SandboxSpec.from_payload(payload) == spec
 ```
 
-安装可选依赖：`pip install 'dispatcher-sdk[opensandbox]'`。读取环境变量中的 API key 时不会
+安装可选依赖：`python3 -m pip install "dispatcher-sdk[opensandbox] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"`（或从本地源码目录执行 `python3 -m pip install -e ".[opensandbox]"`）。读取环境变量中的 API key 时不会
 将密钥放入配置、pickle、revision、结果或本适配器生成的异常文本。运行脚本自行打印的
 数据属于脚本输出，适配器不提供任意内容的自动脱敏。
 

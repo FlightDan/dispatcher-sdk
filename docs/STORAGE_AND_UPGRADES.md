@@ -1,18 +1,33 @@
 # Storage, upgrades, and deployment preflight
 
-The current development tree uses Orchestrator schema 6, retaining content-addressed
-application state, history and decision-event payloads. Earlier 0.6 development
+The current development tree (`0.8.3`) creates and upgrades Orchestrator stores
+to schema 7 (which enables `list_chunks` and `dict_chunks` content-addressed
+chunking alongside application state, history and decision-event payloads).
+Existing Orchestrator schema 6 stores remain supported in-place with legacy
+non-chunked writes so binary rollback to `0.8.1` stays readable until an
+explicit upgrade via `upgrade_storage` or
+`Orchestrator.upgrade_schema(path, from_version=6, lease=lease)`. Earlier 0.6 development
 builds used schema 2. Ordinary opening never converts either legacy schema 2 or
 older unversioned orchestration databases; schemas 3, 4 and 5 also need the explicit copy
-upgrade to schema 6. See
+upgrade to schema 7. See
 [retention and maintenance APIs](STORAGE_RETENTION.md) for explicit copy upgrades.
 Opening an unsupported or damaged orchestration store raises an error instead
 of recreating missing tables. Kernel commands and results remain protocol V2.
-The current Kernel SQLite schema is 12, including managed control, execution
-budget/supervision records, lifecycle delivery obligations and write-ahead clock sampling guards; ordinary
+The current Kernel SQLite schema is 20 (with `kernel_schema_meta`), including
+managed control, execution budget/supervision records, lifecycle delivery
+obligations, WAL concurrency and budget-sample receipt tables; ordinary
 opening never upgrades older Kernel stores.
-`upgrade_storage` explicitly copies supported standalone Kernel schemas 2–11
-and shared stores into the current layout while preserving historical rows.
+`upgrade_storage` explicitly copies supported standalone Kernel schemas 2–19
+and shared stores into schema 20 while preserving historical rows.
+
+For `AgentApp` state directories, use the read-only whole-directory preflight
+`inspect_agent_state_dir(state_dir)` (or `dispatcher-agents doctor -f agents.yaml --state-dir DIR --json`)
+and explicit backup-swapped upgrade helper `upgrade_agent_state_dir(state_dir)`
+(or `dispatcher-agents upgrade-state-dir --state-dir DIR --json`), which inspect
+and upgrade `control.sqlite3` (v1→v2), `execution.sqlite3` (Orchestrator v6/v7
+and Kernel v2–v19→v20), `budget.sqlite3` (v4), `knowledge.sqlite3` (v1), and
+path-bound companion journals (`.delivery.sqlite3` v8, `.settlements.sqlite3` v4,
+`.observations.sqlite3` v1) under the exclusive host lock before opening workers.
 The copy does not activate the destination or move/rebind external observation,
 settlement or cleanup journals. The copy upgrade alone does not adopt an existing
 Run into managed control. Preserve those files and their original source
@@ -101,7 +116,7 @@ its writers before running it, then use `upgrade_storage` to publish a new file.
    input or state that the application explicitly chooses to carry forward.
 
 A backup or SQL dump preserves the source layout; restoring it does not convert
-an old Orchestrator schema into schema 6. There is no built-in in-place migration
+an old Orchestrator schema into schema 6 or 7. There is no built-in in-place migration
 for an unversioned store and no automatic replay into a new one. If Kernel and
 Orchestrator tables share one file, an unchanged Kernel schema does not make that
 file's old Orchestrator tables compatible with the new Orchestrator.

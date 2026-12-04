@@ -25,6 +25,7 @@ import time
 from typing import Iterator
 import uuid
 
+from ._sqlite_errors import DispatcherError
 from .durability import _sync_directory
 
 
@@ -39,7 +40,7 @@ _RETRY_INTERVAL_SECONDS = 0.01
 _O_BINARY = getattr(os, "O_BINARY", 0)
 
 
-class MaintenanceError(RuntimeError):
+class MaintenanceError(DispatcherError, RuntimeError):
     """Base class for maintenance coordination failures."""
 
 

@@ -13,8 +13,12 @@ from dispatcher_sdk.execution_kernel.settlement import SettlementBindingError, S
 from dispatcher_sdk.execution_kernel.settlement_migration import copy_rebind_settlement
 from dispatcher_sdk.maintenance import maintenance_lease
 from dispatcher_sdk.storage_migration import upgrade_storage
-import test_runtime_captured_checkpoint_recovery as recovery_fixture
-from test_execution_kernel_v2_sqlite import make_command
+try:
+    from tests import test_runtime_captured_checkpoint_recovery as recovery_fixture
+    from tests.test_execution_kernel_v2_sqlite import make_command
+except ModuleNotFoundError:
+    import test_runtime_captured_checkpoint_recovery as recovery_fixture
+    from test_execution_kernel_v2_sqlite import make_command
 
 
 class SettlementCopyRebindTests(unittest.TestCase):

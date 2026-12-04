@@ -1,0 +1,251 @@
+"""Dedicated WAL concurrency and fast-wake benchmark/latency tests."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import types
+import unittest
+
+from dispatcher_sdk.application_budget import ApplicationBudget
+from dispatcher_sdk.agents.store import AgentStore
+from dispatcher_sdk.execution_kernel import (
+    ExecutionCommandV2,
+    InProcessRuntime,
+    RetryPolicy,
+    RuntimeHost,
+    SQLiteKernel,
+)
+from dispatcher_sdk.orchestrator import Orchestrator
+
+
+class WALConcurrencyPerfTests(unittest.TestCase):
+    def test_g1_1_true_wal_concurrent_readers_under_writer_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            kernel_path = Path(directory) / "kernel.sqlite3"
+            orch_path = Path(directory) / "orchestrator.sqlite3"
+            agent_path = Path(directory) / "control.sqlite3"
+            budget_path = Path(directory) / "budget.sqlite3"
+
+            kernel = SQLiteKernel(kernel_path)
+            cmd = ExecutionCommandV2(
+                execution_id="exec-wal-1",
+                idempotency_key="idem-wal-1",
+                handler_id="h",
+                handler_contract_version=1,
+                registry_revision="rev-1",
+                payload={"x": 1},
+                timeout_seconds=10.0,
+                retry_policy=RetryPolicy(max_attempts=1),
+                correlation_id="corr-wal-1",
+                causation_id="cause-wal-1",
+            )
+            kernel.submit(cmd)
+            lease = kernel.claim_and_start("w1")
+            assert lease is not None
+
+            orch = Orchestrator(orch_path, kernel)
+            orch.create_run("run-1", command_id="cmd-1", input={"ok": True})
+            agent_store = AgentStore(agent_path)
+            cfg_ver = agent_store.config({"agent": "a"})
+            req = agent_store.accept(
+                "req-1", "a", cfg_ver, {"budget": {"seconds": 30}}, {"k": 1}, "p"
+            )
+            budget = ApplicationBudget(budget_path)
+            budget.create("run-1", "a", "model_turns", allowance=10, deadline=time.time() + 60)
+
+            try:
+                warm_barrier = threading.Barrier(9)
+
+                def reader_pass(*, record_ops: bool = False):
+                    calls = (
+                        kernel.current_time,
+                        lambda: self.assertEqual(kernel.get("exec-wal-1").execution_id, "exec-wal-1"),
+                        lambda: self.assertIsNone(kernel.claim_outbox("reader-owner", lease_seconds=5.0)),
+                        lambda: self.assertEqual(kernel._verify_active_lease_readonly(lease).execution_id, "exec-wal-1"),
+                        lambda: orch.get_run("run-1"),
+                        agent_store.pending,
+                        lambda: agent_store.get(req["invocation_id"]),
+                        lambda: agent_store.is_cancel_requested(req["invocation_id"]),
+                        lambda: budget.inspect("run-1", "a", "model_turns"),
+                    )
+                    if not record_ops:
+                        for fn in calls:
+                            fn()
+                        return
+                    for fn in calls:
+                        op_t0 = time.monotonic()
+                        fn()
+                        per_op_ms.append((time.monotonic() - op_t0) * 1000.0)
+
+                latencies_ms: list[float] = []
+                per_op_ms: list[float] = []
+                errors: list[BaseException] = []
+                holding = threading.Event()
+                release = threading.Event()
+                barrier = threading.Barrier(8)
+
+                def hold_writer():
+                    with kernel._lock:
+                        kernel._connection.execute("BEGIN IMMEDIATE")
+                        holding.set()
+                        release.wait(timeout=5.0)
+                        if kernel._connection.in_transaction:
+                            kernel._connection.rollback()
+
+                def reader_worker(idx: int):
+                    try:
+                        # Warm thread-local read-only WAL connections before measuring
+                        # steady-state concurrency under a held write transaction.
+                        reader_pass(record_ops=False)
+                        warm_barrier.wait(timeout=5.0)
+                        self.assertTrue(holding.wait(timeout=5.0))
+                        barrier.wait(timeout=5.0)
+                        t0 = time.monotonic()
+                        reader_pass(record_ops=True)
+                        latencies_ms.append((time.monotonic() - t0) * 1000.0)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=reader_worker, args=(i,)) for i in range(8)]
+                for t in threads:
+                    t.start()
+                warm_barrier.wait(timeout=5.0)
+                writer_thread = threading.Thread(target=hold_writer, daemon=True)
+                writer_thread.start()
+                self.assertTrue(holding.wait(timeout=5.0))
+                for t in threads:
+                    t.join(timeout=5.0)
+
+                release.set()
+                writer_thread.join(timeout=2.0)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(latencies_ms), 8)
+                sorted_ops = sorted(per_op_ms)
+                p50_op_ms = sorted_ops[len(sorted_ops) // 2]
+                p95_op_ms = sorted_ops[min(len(sorted_ops) - 1, int(len(sorted_ops) * 0.95))]
+                self.assertLess(p50_op_ms, 50.0)
+                self.assertLess(p95_op_ms, 150.0)
+                self.assertLess(max(per_op_ms), 400.0)
+                self.assertLess(max(latencies_ms), 600.0)
+                with agent_store.transaction(_read_only=True) as db:
+                    mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+                    self.assertEqual(str(mode).lower(), "wal")
+            finally:
+                budget.close()
+                agent_store.close()
+                orch.close()
+                kernel.close()
+
+    def test_g1_3_empty_queue_single_probe_adaptive_backoff_and_fast_wake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "kernel.sqlite3"
+            entered = threading.Event()
+            release_long = threading.Event()
+            second_entered = threading.Event()
+            second_entered_at: list[float] = []
+
+            def long_handler(payload, ctx):
+                entered.set()
+                release_long.wait(timeout=3.0)
+                return {"ok": "long"}
+
+            def fast_handler(payload, ctx):
+                second_entered_at.append(time.monotonic())
+                second_entered.set()
+                return {"ok": "fast"}
+
+            long_handler.__execution_kernel_revision__ = "g1-test-v1"
+            fast_handler.__execution_kernel_revision__ = "g1-test-v1"
+            runtime = InProcessRuntime(
+                str(db_path),
+                {"long": long_handler, "fast": fast_handler},
+                isolation_mode="thread",
+                max_thread_workers=8,
+                durability="tiered",
+            )
+
+            empty_probes = 0
+            counting = False
+            wake_watch = False
+            claim_woken_at: list[float] = []
+            orig_claim = runtime.kernel.claim_and_start
+
+            def counted_claim(*args, **kwargs):
+                nonlocal empty_probes
+                if wake_watch:
+                    claim_woken_at.append(time.monotonic())
+                res = orig_claim(*args, **kwargs)
+                if counting and res is None:
+                    empty_probes += 1
+                return res
+
+            class NoopBridge:
+                def pump(self, *, limit=100):
+                    return types.SimpleNamespace(dispatch_deliveries=0)
+
+                def sweep(self, *, limit=100):
+                    return types.SimpleNamespace(dispatch_deliveries=0)
+
+            host = RuntimeHost(
+                runtime,
+                NoopBridge(),
+                worker_count=8,
+                pump_interval=0.05,
+                sweep_interval=1.0,
+            )
+            host.start()
+            try:
+                runtime.kernel.submit(
+                    ExecutionCommandV2(
+                        execution_id="exec-long-1",
+                        idempotency_key="idem-long-1",
+                        handler_id="long",
+                        handler_contract_version=1,
+                        registry_revision=runtime.registry_revision,
+                        payload={},
+                        timeout_seconds=10.0,
+                        retry_policy=RetryPolicy(max_attempts=1),
+                        correlation_id="corr-long-1",
+                        causation_id="cause-long-1",
+                    )
+                )
+                host.wake()
+                self.assertTrue(entered.wait(timeout=2.0))
+                time.sleep(0.1)  # allow initial burst to settle into empty state
+                runtime.kernel.claim_and_start = counted_claim
+                counting = True
+                time.sleep(1.0)
+                counting = False
+                self.assertLessEqual(empty_probes, 5)
+
+                runtime.kernel.submit(
+                    ExecutionCommandV2(
+                        execution_id="exec-fast-1",
+                        idempotency_key="idem-fast-1",
+                        handler_id="fast",
+                        handler_contract_version=1,
+                        registry_revision=runtime.registry_revision,
+                        payload={},
+                        timeout_seconds=10.0,
+                        retry_policy=RetryPolicy(max_attempts=1),
+                        correlation_id="corr-fast-1",
+                        causation_id="cause-fast-1",
+                    )
+                )
+                t_wake = time.monotonic()
+                wake_watch = True
+                host.wake()
+                self.assertTrue(second_entered.wait(timeout=8.0 if os.name == "nt" else 2.0))
+                self.assertLess((claim_woken_at[0] - t_wake) * 1000.0, 1500.0 if os.name == "nt" else 200.0)
+                self.assertLess((second_entered_at[0] - t_wake) * 1000.0, 5000.0 if os.name == "nt" else 450.0)
+            finally:
+                release_long.set()
+                host.stop(timeout=5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

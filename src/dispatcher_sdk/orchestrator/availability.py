@@ -137,8 +137,9 @@ def inspect_work_availability(
         versions = tuple(connection.execute(f"PRAGMA {db}.data_version").fetchone()[0]
                          for db in ("main", "authority"))
         connection.execute("BEGIN")
-        from .store import ORCHESTRATOR_SCHEMA_VERSION, StoreMixin
-        if tuple(connection.execute("SELECT component,version FROM sdk_schema_meta").fetchone() or ()) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
+        from .store import SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS, StoreMixin
+        marker = connection.execute("SELECT component,version FROM sdk_schema_meta").fetchone()
+        if marker is None or marker[0] != "orchestrator" or marker[1] not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS:
             raise OrchestrationError("unsupported orchestration schema")
         if tuple(connection.execute("SELECT component,schema_version FROM authority.kernel_schema_meta").fetchone() or ()) != ("execution_kernel", KERNEL_STORAGE_SCHEMA_VERSION):
             raise OrchestrationError("unsupported Kernel schema")
@@ -160,8 +161,45 @@ def inspect_work_availability(
             for row in connection.execute("SELECT k.command_json,s.command" + join, (run_id,)):
                 if canonical(json.loads(row[0])) != canonical(json.loads(row[1])):
                     raise OrchestrationError("Kernel execution command does not match the accepted command")
-        queued = count(*claim_predicate(now, None, alias="k"))
-        claimable = None if revisions is None else count(*claim_predicate(now, revisions, alias="k"))
+        unblocked_sql = (
+            " AND NOT EXISTS (SELECT 1 FROM authority.kernel_supervisor_obligations so"
+            " WHERE so.execution_id=k.execution_id AND so.attempt=k.attempt"
+            " AND so.fence=k.fence AND so.resolution_json IS NULL)"
+            " AND NOT EXISTS (SELECT 1 FROM authority.kernel_lifecycle_producers p"
+            " WHERE p.execution_id=k.execution_id AND (p.state='open'"
+            " OR EXISTS (SELECT 1 FROM authority.kernel_lifecycle_outbox o WHERE o.token=p.token AND o.delivered=0)))"
+            " AND NOT EXISTS (SELECT 1 FROM authority.kernel_execution_limits l"
+            " WHERE l.execution_id=k.execution_id AND l.parent_execution_id IS NOT NULL)"
+            " AND NOT EXISTS (SELECT 1 FROM authority.kernel_budget_samples bs"
+            " WHERE bs.execution_id=k.execution_id)"
+        )
+        raw_queued_sql, raw_queued_args = claim_predicate(now, None, alias="k")
+        queued = count(raw_queued_sql + unblocked_sql, raw_queued_args)
+        if revisions is None:
+            claimable = None
+        else:
+            claim_sql, claim_args = claim_predicate(now, revisions, alias="k")
+            claimable = count(claim_sql + unblocked_sql, claim_args)
+        supervisor_pending = count(
+            raw_queued_sql
+            + " AND EXISTS (SELECT 1 FROM authority.kernel_supervisor_obligations so"
+            " WHERE so.execution_id=k.execution_id AND so.attempt=k.attempt"
+            " AND so.fence=k.fence AND so.resolution_json IS NULL)",
+            raw_queued_args,
+        )
+        lifecycle_pending = count(
+            raw_queued_sql
+            + " AND EXISTS (SELECT 1 FROM authority.kernel_lifecycle_producers p"
+            " WHERE p.execution_id=k.execution_id AND (p.state='open'"
+            " OR EXISTS (SELECT 1 FROM authority.kernel_lifecycle_outbox o WHERE o.token=p.token AND o.delivered=0)))",
+            raw_queued_args,
+        )
+        budget_pending = count(
+            raw_queued_sql
+            + " AND EXISTS (SELECT 1 FROM authority.kernel_budget_samples bs"
+            " WHERE bs.execution_id=k.execution_id)",
+            raw_queued_args,
+        )
         live = count("k.state IN ('leased','running') AND k.lease_expires_at>?", (now,))
         expired = count("k.state IN ('leased','running') AND k.lease_expires_at<=?", (now,))
         future = count("k.state='queued' AND k.next_attempt_at>?", (now,))
@@ -199,6 +237,9 @@ def inspect_work_availability(
             (future, "retry_backoff"), (commands, "pending_commands"),
             (pending_sync, "pending_result_sync"), (delivery, "pending_result_delivery"),
             (waits, "application_wait"), (recovery, "recovery_required"),
+            (supervisor_pending, "supervisor_cleanup_pending"),
+            (lifecycle_pending, "lifecycle_delivery_pending"),
+            (budget_pending, "budget_recovery_pending"),
             (unknown, "unknown_effects"), (missing, "execution_not_observed"),
             (changed, "concurrent_change"),
             (effect_scan_limit == 0, "effects_not_checked"),

@@ -57,7 +57,7 @@ needs an authorization record. Successful Runs and Runs with a continuation
 cannot be reopened.
 
 Recovery progress is durable. The host can finish a prepared or committed
-record after a restart. The v0.8.0 release uses Orchestrator schema 6 and Kernel schema 19. Older stores
+record after a restart. The v0.8.3 release uses Orchestrator schema 7 (with in-place schema 6 compatibility) and Kernel schema 20. Older stores
 need the preparation and copy-upgrade steps supported by the storage guide;
 never open an incompatible store as a current writer.
 

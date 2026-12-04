@@ -4,8 +4,11 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 import io
+import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests._suite_shards import (
     LOCAL_PERF_AND_CONTENTION_MODULES,
@@ -186,6 +189,38 @@ class SuiteShardTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         lines = [line.strip() for line in buffer.getvalue().splitlines() if line.strip()]
         self.assertEqual(lines, sorted(LOCAL_PERF_AND_CONTENTION_MODULES))
+
+    def test_cli_run_perf_writes_structured_json_report(self):
+        class _MiniPerfCase(unittest.TestCase):
+            def test_ok(self):
+                pass
+
+            def test_skip(self):
+                self.skipTest("optional hardware absent")
+
+        _MiniPerfCase.__module__ = "test_wal_concurrency_perf"
+        mini_suite = unittest.defaultTestLoader.loadTestsFromTestCase(_MiniPerfCase)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = Path(tmpdir) / "nested" / "perf-report.json"
+            stderr_buf = io.StringIO()
+            with (
+                patch("tests._suite_shards.unittest.defaultTestLoader.discover", return_value=mini_suite),
+                patch("tests._suite_shards.select_perf_suite", return_value=mini_suite),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = shard_cli_main(["--run-perf", "--json-report", str(report_path)])
+            self.assertEqual(rc, 0)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["tests_run"], 2)
+            self.assertEqual(report["passed"], 1)
+            self.assertEqual(report["skipped"], 1)
+            self.assertEqual(report["failures"], 0)
+            self.assertEqual(report["errors"], 0)
+            self.assertEqual(report["modules"], sorted(LOCAL_PERF_AND_CONTENTION_MODULES))
+            self.assertEqual([case["status"] for case in report["cases"]], ["passed", "skipped"])
+            self.assertIn("optional hardware absent", report["cases"][1]["detail"])
 
 
 if __name__ == "__main__":

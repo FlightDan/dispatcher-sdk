@@ -1884,7 +1884,7 @@ class ChildService:
             from .sqlite import SQLiteKernel
             readonly_parent_verify = (
                 uses_independent_reader(self.runtime.kernel)
-                and not lease.execution_id.startswith("managed:")
+                and not lease.execution_id.startswith("sdk-managed:")
                 and "verify" not in vars(self.runtime.kernel)
                 and "_verify_active_lease_readonly" not in vars(self.runtime.kernel)
                 and hasattr(SQLiteKernel, "_verify_active_lease_readonly")

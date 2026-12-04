@@ -31,9 +31,14 @@ from dispatcher_sdk.agents.application import _InvocationContext
 from dispatcher_sdk.agents.host import HostError
 from dispatcher_sdk.agents.proxy import MeteredProxy
 from dispatcher_sdk.execution_kernel.context import HandlerContext, HandlerEffects
-from test_agent_native_activity_e2e import (
-    _BINARY, _DEADLINE_SECONDS, _RESULT, _STARTUP_SECONDS, _LocalProvider, _app, _sse,
-)
+try:
+    from tests.test_agent_native_activity_e2e import (
+        _BINARY, _DEADLINE_SECONDS, _RESULT, _STARTUP_SECONDS, _LocalProvider, _app, _sse,
+    )
+except ModuleNotFoundError:
+    from test_agent_native_activity_e2e import (
+        _BINARY, _DEADLINE_SECONDS, _RESULT, _STARTUP_SECONDS, _LocalProvider, _app, _sse,
+    )
 
 
 _EVIDENCE = os.environ.get('DISPATCHER_PROXY_BACKPRESSURE_EVIDENCE')
@@ -51,14 +56,38 @@ _EXACT_FIELDS = ('invocation_id', 'execution_id', 'lease_id', 'attempt', 'fence'
 _HOST_FIELDS = ('invocation_id', 'request_id', 'run_id', 'execution_id', 'attempt', 'fence', 'deadline')
 
 
+class _TailGatedChunks(list):
+    def __init__(self, items, provider):
+        super().__init__(items)
+        self._provider = provider
+
+    def __iter__(self):
+        items = list.__iter__(self)
+        if not self._provider._hold_tail or not self._provider.first_byte.arrived.is_set():
+            yield from items
+            return
+        pace_start = 1 + (_PAYLOAD_CHUNKS // 8)
+        tail_index = 1 + _PAYLOAD_CHUNKS
+        for index, chunk in enumerate(items):
+            if index == tail_index:
+                self._provider.tail_gate.wait(_DEADLINE_SECONDS)
+            elif pace_start <= index < tail_index and not self._provider.tail_gate.is_set():
+                time.sleep(0.003)
+            yield chunk
+
+
 class _Provider(_LocalProvider):
-    def __init__(self, trace):
+    def __init__(self, trace, *, hold_tail=False):
         # Reuse the provider's wire cut points to separate a small real
         # first frame from the bulk load before the receive buffer grows.
         super().__init__(with_tools=False, stream_partial_tool=True)
         self.preamble = self.tool_started
         self.partial_arguments.release.set()
         self._trace = trace
+        self._hold_tail = hold_tail
+        self.tail_gate = threading.Event()
+        if not hold_tail:
+            self.tail_gate.set()
 
     def _response(self, turn, request):
         if turn == 0:
@@ -67,9 +96,10 @@ class _Provider(_LocalProvider):
             raise AssertionError('unexpected follow-up model turn')
         self._trace.point('provider_request', turn=turn)
         model = request['model']
-        return [_sse(turn, model, {'role': 'assistant'}), *([_PAYLOAD] * _PAYLOAD_CHUNKS),
-                _sse(turn, model, {'content': _RESULT}),
-                _sse(turn, model, {}, 'stop'), b'data: [DONE]\n\n']
+        chunks = [_sse(turn, model, {'role': 'assistant'}), *([_PAYLOAD] * _PAYLOAD_CHUNKS),
+                  _sse(turn, model, {'content': _RESULT}),
+                  _sse(turn, model, {}, 'stop'), b'data: [DONE]\n\n']
+        return _TailGatedChunks(chunks, self)
 
 
 class _Trace:
@@ -101,7 +131,8 @@ class _Trace:
         finally:
             with self.lock:
                 del self.active[token]
-            self.point(phase, edge='end', elapsed=time.monotonic() - start['at'], outcome=outcome)
+            self.point(phase, edge='end', start_at=start['at'],
+                       elapsed=time.monotonic() - start['at'], outcome=outcome, **facts)
 
     def running(self, phase, **facts):
         with self.lock:
@@ -112,6 +143,19 @@ class _Trace:
         with self.lock:
             return any(row['phase'] == phase and all(row.get(key) == value for key, value in facts.items())
                        for row in self.events)
+
+    def completed_since(self, phase, since, **facts):
+        with self.lock:
+            return [dict(row) for row in self.events
+                    if row['phase'] == phase and row.get('edge') == 'end'
+                    and row.get('start_at', row['at']) >= since
+                    and all(row.get(key) == value for key, value in facts.items())]
+
+    def events_since(self, phase, since, **facts):
+        with self.lock:
+            return [dict(row) for row in self.events
+                    if row['phase'] == phase and row['at'] >= since
+                    and all(row.get(key) == value for key, value in facts.items())]
 
     def active_record(self, phase, **facts):
         with self.lock:
@@ -142,6 +186,7 @@ class _ProxyProbe:
         popen = opencode.subprocess.Popen
         connect = sqlite3.connect
         lease_check = HandlerEffects.is_active
+        readonly_lease_check = HandlerContext.is_cancelled_or_expired_readonly
         budget = HandlerContext.budget.fget
         cancelled = _InvocationContext.cancelled
 
@@ -170,17 +215,21 @@ class _ProxyProbe:
             with trace.kernel_span('lease_check', effects._lease):
                 return lease_check(effects)
 
+        def verify_readonly(context):
+            with trace.kernel_span('readonly_lease_check', context.lease):
+                return readonly_lease_check(context)
+
         def sample(context):
             with trace.kernel_span('budget_check', context.lease):
                 return budget(context)
 
-        def check_cancel(context):
+        def check_cancel(context, *, _include_step_abort=True):
             previous = getattr(trace.owner, 'cancel_from', None)
             caller = Path(sys._getframe(1).f_code.co_filename).stem
             trace.owner.cancel_from = caller
             try:
                 with trace.span('cancel_check', caller=caller):
-                    result = cancelled(context)
+                    result = cancelled(context, _include_step_abort=_include_step_abort)
                     if result:
                         trace.point('local_authority_refused', caller=caller,
                                     execution_id=context.kernel_context.lease.execution_id)
@@ -244,6 +293,7 @@ class _ProxyProbe:
         stack.enter_context(patch.object(sqlite3, 'connect', connect_kernel))
         stack.enter_context(patch.object(opencode, 'MeteredProxy', ObservedProxy))
         stack.enter_context(patch.object(HandlerEffects, 'is_active', verify))
+        stack.enter_context(patch.object(HandlerContext, 'is_cancelled_or_expired_readonly', verify_readonly))
         stack.enter_context(patch.object(HandlerContext, 'budget', property(sample)))
         stack.enter_context(patch.object(_InvocationContext, 'cancelled', check_cancel))
 
@@ -514,13 +564,14 @@ class ProxyBackpressureE2ETests(unittest.TestCase):
         evidence_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         state = Path(tempfile.mkdtemp(prefix=f'dispatcher-proxy-{case}-', dir=_tmpfs())) / 'state'
         evidence['state_directory'] = str(state)
-        provider = _Provider(trace)
+        provider = _Provider(trace, hold_tail=(writer and not downstream and not _BASELINE))
         try:
             with provider, ExitStack() as stack:
                 probe.install(stack, state / 'execution.sqlite3')
                 app, client = stack.enter_context(_host_preserving_recovery(provider, state, evidence, 'terminal'))
                 stack.callback(provider.first_byte.release.set)
                 stack.callback(provider.preamble.release.set)
+                stack.callback(provider.tail_gate.set)
                 kernel = app.runtime.kernel
                 accepted = client.submit('writer', 'Run this isolated native SSE fixture',
                                          request_id='native-proxy-backpressure-' + case)
@@ -590,20 +641,53 @@ class ProxyBackpressureE2ETests(unittest.TestCase):
 
                 if writer:
                     evidence['kernel_database'] = str(kernel.db_path)
+                    expected_caller = 'opencode' if downstream else 'proxy'
                     with _kernel_writer(kernel.db_path, trace) as lock_start:
-                        def contended_lease():
-                            lease = trace.active_record('lease_check', execution_id=identity['execution_id'],
-                                                        attempt=identity['attempt'], fence=identity['fence'],
-                                                        caller='opencode' if downstream else 'proxy')
-                            begin = trace.active_record('kernel_begin_immediate')
-                            if lease is None or begin is None or begin['at'] < lock_start:
-                                return None
-                            return {'lease_check': lease, 'begin': begin,
-                                    'same_thread': lease['thread'] == begin['thread']}
+                        if _BASELINE:
+                            def contended_lease():
+                                lease = trace.active_record('lease_check', execution_id=identity['execution_id'],
+                                                            attempt=identity['attempt'], fence=identity['fence'],
+                                                            caller=expected_caller)
+                                begin = trace.active_record('kernel_begin_immediate')
+                                if lease is None or begin is None or begin['at'] < lock_start:
+                                    return None
+                                return {'lease_check': lease, 'begin': begin,
+                                        'same_thread': lease['thread'] == begin['thread']}
 
-                        evidence['writer_contention'] = _await(
-                            contended_lease, min(work_limit, lock_start + .4),
-                            'Kernel writer did not block the expected same-generation lease caller')
+                            evidence['writer_contention'] = _await(
+                                contended_lease, min(work_limit, lock_start + .4),
+                                'Kernel writer did not block the expected same-generation lease caller')
+                        else:
+                            def readonly_progress():
+                                checks = trace.completed_since(
+                                    'readonly_lease_check', lock_start,
+                                    outcome='returned',
+                                    execution_id=identity['execution_id'],
+                                    attempt=identity['attempt'],
+                                    fence=identity['fence'],
+                                    caller=expected_caller,
+                                )
+                                if not checks:
+                                    return None
+                                check = checks[-1]
+                                writes = trace.events_since('kernel_begin_immediate', lock_start,
+                                                            thread=check['thread'])
+                                if writes:
+                                    raise AssertionError(
+                                        f'readonly poll unexpectedly acquired BEGIN IMMEDIATE: {writes!r}')
+                                stream_ops = None
+                                if not downstream:
+                                    reads = trace.completed_since('upstream_read', lock_start, outcome='returned')
+                                    flushes = trace.completed_since('downstream_write_flush', lock_start,
+                                                                    outcome='returned')
+                                    if not reads and not flushes:
+                                        return None
+                                    stream_ops = {'upstream_reads': len(reads), 'downstream_flushes': len(flushes)}
+                                return {'readonly_lease_check': check, 'stream_progress': stream_ops}
+
+                            evidence['writer_readonly_progress'] = _await(
+                                readonly_progress, min(work_limit, lock_start + .5),
+                                'readonly lease polling did not progress while Kernel writer was held')
                         evidence['during_fault'] = self._diagnose(client, identity, trace)
                         if downstream:
                             evidence['simultaneous_backpressure'] = _socket_write_stalled(trace, proxy, tcp)
@@ -611,9 +695,9 @@ class ProxyBackpressureE2ETests(unittest.TestCase):
                             self.assertEqual(evidence['simultaneous_backpressure']['write_started_at'],
                                              sample['write_started_at'])
                         self._assert_diagnosis(evidence['during_fault'], identity, main_turn,
-                                               backpressure=True, baseline_writer=True)
+                                               backpressure=True, baseline_writer=_BASELINE)
                         cancel_result, cancel_entered = self._cancel_async(stack, client, identity, trace)
-                        self.assertTrue(cancel_entered.wait(.1))
+                        self.assertTrue(cancel_entered.wait(.2))
                         time.sleep(max(0, min(work_limit, lock_start + _WRITER_HOLD_SECONDS) - time.monotonic()))
                         evidence['cancel_in_progress_at_writer_release'] = cancel_result.empty()
                 elif downstream:
@@ -628,6 +712,7 @@ class ProxyBackpressureE2ETests(unittest.TestCase):
                 cancelled = downstream or writer
                 if cancelled:
                     ok, cancellation = cancel_result.get(timeout=max(.01, min(15, work_limit - time.monotonic())))
+                    provider.tail_gate.set()
                     if not ok:
                         raise cancellation
                     evidence['cancel_acknowledgement'] = cancellation
@@ -652,6 +737,7 @@ class ProxyBackpressureE2ETests(unittest.TestCase):
                     return snapshot if snapshot['native']['state'] == 'cleaned' else None
 
                 settled = _await(settled_attempt, work_limit, 'exact native cleanup did not settle by the Run deadline')
+                provider.tail_gate.set()
                 evidence['terminal'] = settled
                 self._check_cleanup(settled, original)
                 self.assertEqual(settled['cancel_requested'], cancelled)

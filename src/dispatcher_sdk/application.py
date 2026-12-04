@@ -16,18 +16,27 @@ from typing import Any, Callable, Mapping
 import uuid
 
 from .durability import Durability
-from .execution_kernel import RetryPolicy
+from .execution_kernel import (
+    CASConflictError,
+    ExecutionCommandV2,
+    ExecutionNotFoundError,
+    RetryPolicy,
+    StaleFenceError,
+)
 from .observability import ManagedStallOptions, ObservationOptions, StallPolicy
 from .orchestrator import NotificationInbox, Orchestrator, OrchestratorHost
 from .orchestrator.contracts import (
     MAX_APPLICATION_STATE_BYTES,
     CommandConflict,
+    OrchestrationError,
+    TERMINAL,
     canonical,
     digest,
     identifier,
 )
 from .storage import _inspect_dispatcher_storage, inspect_storage
 from ._inspection import InspectionBudget, InspectionBudgetExceeded
+from ._sqlite_errors import DispatcherError
 from .observability.journal import _json_size
 
 
@@ -131,11 +140,11 @@ class _StallNotificationReader:
         return owner, record
 
 
-class SubmissionConflictError(ValueError):
+class SubmissionConflictError(DispatcherError, ValueError):
     """A stable request ID was reused with different submission content."""
 
 
-class DeploymentMismatchError(RuntimeError):
+class DeploymentMismatchError(DispatcherError, RuntimeError):
     """Startup preflight failed; ``report`` contains structured storage issues."""
 
     def __init__(self, report: dict[str, Any]):
@@ -144,7 +153,7 @@ class DeploymentMismatchError(RuntimeError):
                          f"stopped_reason={report.get('stopped_reason')}")
 
 
-class RecoveryRequiredError(RuntimeError):
+class RecoveryRequiredError(DispatcherError, RuntimeError):
     """Execution is parked pending external evidence, rather than finished."""
 
     def __init__(self, request_id: str, snapshot: dict[str, Any]):
@@ -204,9 +213,37 @@ class Task:
             after=after, limit=limit)
 
     def cancel(self, *, reason: str = "task cancelled"):
-        execution_id = self.snapshot["command"]["execution_id"]
-        current = self.dispatcher.runtime.kernel.get(execution_id)
-        return self.dispatcher.runtime.cancel(execution_id, expected_revision=current.revision, reason=reason)
+        snapshot = self.snapshot
+        command = ExecutionCommandV2.from_dict(snapshot["command"])
+        execution_id = command.execution_id
+        kernel = self.dispatcher.runtime.kernel
+        cancelled = None
+        for _ in range(8):
+            try:
+                current = kernel.get(execution_id)
+            except ExecutionNotFoundError:
+                current = kernel.cancel_before_accept(command, reason=reason)
+            if current.state in TERMINAL and current.state != "cancelled":
+                cancelled = current
+                break
+            try:
+                cancelled = self.dispatcher.runtime.cancel(
+                    execution_id,
+                    expected_revision=current.revision,
+                    reason=reason,
+                )
+                break
+            except (CASConflictError, StaleFenceError):
+                continue
+        if cancelled is None:
+            raise RuntimeError("task cancellation raced repeatedly; retry cancel")
+        try:
+            self.dispatcher.orchestrator.sync_execution(execution_id)
+        except Exception:
+            pass
+        self.dispatcher._notify_task_wakeup()
+        self.dispatcher.host.wake(_run_id(self.request_id))
+        return cancelled
 
     def cancel_if_stalled(self, notification: dict[str, Any], *, reason: str = "stall disposition",
                           timeout_seconds: float = 1):
@@ -232,6 +269,17 @@ class Task:
                 raise RecoveryRequiredError(self.request_id, snapshot)
             if snapshot["result"] is not None:
                 return snapshot["result"]
+            if snapshot["state"] == "cancelled":
+                return {
+                    "status": "cancelled",
+                    "value": None,
+                    "error": {
+                        "code": "EXECUTION_CANCELLED",
+                        "message": snapshot.get("cancel_reason") or "task cancelled",
+                        "retryable": False,
+                        "details": {},
+                    },
+                }
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"task {self.request_id!r} has not completed")
@@ -348,7 +396,9 @@ class Dispatcher:
             self.inbox = NotificationInbox(self.path, durability=durability)
             self.host = OrchestratorHost(
                 self.orchestrator, self._accept, worker_count=worker_count, inbox=self.inbox,
-                idle_prune_min_age_seconds=idle_prune_min_age_seconds)
+                idle_prune_min_age_seconds=idle_prune_min_age_seconds,
+                prune_inbox_sources=(_SOURCE,) if on_result is not None else (),
+            )
             add_hook = getattr(getattr(self.host, "runtime_host", None), "add_progress_hook", None)
             if callable(add_hook):
                 add_hook(self._task_wakeup_hook)
@@ -518,7 +568,12 @@ class Dispatcher:
             run = self.orchestrator.get_run(_run_id(request_id))
             if not isinstance(run["definition"], dict) or run["definition"].get("api") != _SOURCE:
                 raise ValueError("Run does not belong to Dispatcher")
-            return dict(run["tasks"][_TASK]["attempts"][-1])
+            task_entry = run["tasks"].get(_TASK)
+            if not isinstance(task_entry, dict) or not task_entry.get("attempts"):
+                raise OrchestrationError(
+                    f"task {self.path.name}:{request_id!r} submission is incomplete; replay submit()"
+                )
+            return dict(task_entry["attempts"][-1])
 
     def _notify_task_wakeup(self) -> None:
         cond = getattr(self, "_task_wakeup", None)

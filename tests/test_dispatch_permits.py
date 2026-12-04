@@ -2,7 +2,10 @@
 import json
 import unittest
 
-from test_managed_kernel_gate import ManagedKernelGateTests, command
+try:
+    from tests.test_managed_kernel_gate import ManagedKernelGateTests, command
+except ModuleNotFoundError:
+    from test_managed_kernel_gate import ManagedKernelGateTests, command
 from dispatcher_sdk.execution_kernel import ExecutionCommandV2
 from dispatcher_sdk.orchestrator import CommandConflict, OrchestrationError, RevisionConflict
 

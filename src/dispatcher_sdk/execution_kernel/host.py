@@ -9,10 +9,13 @@ delivery leases single-writer while allowing Kernel executions to overlap.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import inspect
 import math
+import os
+from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -2364,37 +2367,110 @@ class RuntimeHost:
         try:
             if getattr(kernel, "_connection_closed", False):
                 return 0, True
+            usable = getattr(kernel, "_assert_connection_usable", None)
+            if callable(usable):
+                usable()
             if conn.in_transaction:
                 return 0, False
-            cutoff = time.time() - max(0.0, float(min_age_seconds))
+            wall_fn = getattr(kernel, "_wall_time", time.time)
+            now_wall = float(wall_fn())
+            cutoff = now_wall - max(0.0, float(min_age_seconds))
             age_filter = 1 if min_age_seconds > 0 else 0
+            excluded_ids: set[str] = set()
+            pending_mem = getattr(self.runtime, "_pending_settlements", None)
+            if pending_mem is not None and hasattr(pending_mem, "unsettled_execution_ids"):
+                excluded_ids.update(pending_mem.unsettled_execution_ids())
+            elif pending_mem is not None and hasattr(pending_mem, "_lock") and hasattr(pending_mem, "_items"):
+                with pending_mem._lock:
+                    excluded_ids.update(k[0] for k in pending_mem._items)
+            sj = getattr(self.runtime, "_settlement_journal", None)
+            sj_path = getattr(sj, "path", None)
+            if sj_path and os.path.isfile(sj_path):
+                try:
+                    with closing(sqlite3.connect(Path(sj_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as sconn:
+                        sconn.execute("PRAGMA query_only=ON")
+                        excluded_ids.update(
+                            r[0]
+                            for r in sconn.execute(
+                                "SELECT DISTINCT execution_id FROM settlement_records WHERE state IN ('pending','error')"
+                            ).fetchall()
+                            if type(r[0]) is str
+                        )
+                except Exception:
+                    return 0, False
+            excl_clause = ""
+            excl_params: tuple[object, ...] = ()
+            if excluded_ids and len(excluded_ids) <= 500:
+                excl_params = tuple(sorted(excluded_ids))
+                excl_clause = f"AND r.execution_id NOT IN ({','.join('?' for _ in excl_params)}) "
+            elif excluded_ids:
+                return 0, False
+
             with kernel._internal_maintenance_access(conn):
+                wm_row = conn.execute("SELECT watermark FROM kernel_clock WHERE singleton=1").fetchone()
+                watermark = float(wm_row[0]) if wm_row is not None and wm_row[0] is not None else 0.0
+                has_due_o = conn.execute(
+                    "SELECT 1 FROM kernel_result_outbox WHERE state='delivered' AND (?=0 OR updated_at<=?) LIMIT 1",
+                    (age_filter, cutoff),
+                ).fetchone() is not None
+                has_due_r = conn.execute(
+                    "SELECT 1 FROM kernel_budget_sample_receipts r "
+                    "JOIN kernel_executions e ON e.execution_id=r.execution_id "
+                    "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
+                    "AND (?=0 OR e.updated_at<=?) "
+                    f"{excl_clause}"
+                    "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
+                    "LIMIT 1",
+                    (age_filter, cutoff, *excl_params),
+                ).fetchone() is not None
+                if not has_due_o and not has_due_r:
+                    if age_filter == 1 and watermark <= now_wall:
+                        if (
+                            conn.execute("SELECT 1 FROM kernel_result_outbox WHERE state='delivered' LIMIT 1").fetchone() is not None
+                            or conn.execute(
+                                "SELECT 1 FROM kernel_budget_sample_receipts r "
+                                "JOIN kernel_executions e ON e.execution_id=r.execution_id "
+                                "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
+                                f"{excl_clause}"
+                                "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
+                                "LIMIT 1",
+                                excl_params,
+                            ).fetchone() is not None
+                        ):
+                            all_clean = False
+                    return 0, all_clean
                 try:
                     conn.execute("BEGIN IMMEDIATE")
-                    cur1 = conn.execute(
-                        "DELETE FROM kernel_result_outbox WHERE rowid IN ("
-                        "SELECT rowid FROM kernel_result_outbox WHERE state='delivered' "
-                        "AND (?=0 OR updated_at<=?) LIMIT ?)",
-                        (age_filter, cutoff, batch_limit),
-                    )
-                    r1 = max(0, cur1.rowcount)
-                    cur2 = conn.execute(
-                        "DELETE FROM kernel_budget_sample_receipts WHERE rowid IN ("
-                        "SELECT r.rowid FROM kernel_budget_sample_receipts r "
-                        "JOIN kernel_executions e ON e.execution_id=r.execution_id "
-                        "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
-                        "AND (?=0 OR e.updated_at<=?) "
-                        "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
-                        "LIMIT ?)",
-                        (age_filter, cutoff, batch_limit),
-                    )
-                    r2 = max(0, cur2.rowcount)
+                    r1 = 0
+                    if has_due_o:
+                        cur1 = conn.execute(
+                            "DELETE FROM kernel_result_outbox WHERE rowid IN ("
+                            "SELECT rowid FROM kernel_result_outbox WHERE state='delivered' "
+                            "AND (?=0 OR updated_at<=?) LIMIT ?)",
+                            (age_filter, cutoff, batch_limit),
+                        )
+                        r1 = max(0, cur1.rowcount)
+                    r2 = 0
+                    if has_due_r:
+                        cur2 = conn.execute(
+                            "DELETE FROM kernel_budget_sample_receipts WHERE rowid IN ("
+                            "SELECT r.rowid FROM kernel_budget_sample_receipts r "
+                            "JOIN kernel_executions e ON e.execution_id=r.execution_id "
+                            "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
+                            "AND (?=0 OR e.updated_at<=?) "
+                            f"{excl_clause}"
+                            "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
+                            "LIMIT ?)",
+                            (age_filter, cutoff, *excl_params, batch_limit),
+                        )
+                        r2 = max(0, cur2.rowcount)
                     removed = r1 + r2
                     if (
                         r1 >= batch_limit
                         or r2 >= batch_limit
                         or (
                             age_filter == 1
+                            and watermark <= now_wall
                             and (
                                 conn.execute(
                                     "SELECT 1 FROM kernel_result_outbox WHERE state='delivered' LIMIT 1"
@@ -2404,8 +2480,10 @@ class RuntimeHost:
                                     "SELECT 1 FROM kernel_budget_sample_receipts r "
                                     "JOIN kernel_executions e ON e.execution_id=r.execution_id "
                                     "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
+                                    f"{excl_clause}"
                                     "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
-                                    "LIMIT 1"
+                                    "LIMIT 1",
+                                    excl_params,
                                 ).fetchone()
                                 is not None
                             )
@@ -2416,7 +2494,11 @@ class RuntimeHost:
                 except BaseException as exc:
                     all_clean = False
                     if conn.in_transaction:
-                        conn.rollback()
+                        try:
+                            conn.rollback()
+                        except BaseException as rb_exc:
+                            kernel._transaction_cleanup_unknown = rb_exc
+                            raise
                     if not isinstance(exc, Exception):
                         raise
         finally:

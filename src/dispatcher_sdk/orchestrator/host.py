@@ -40,25 +40,32 @@ class _Report:
 
 
 class _Transport:
-    def __init__(self, orchestrator, wake_notifications, inbox=None):
+    def __init__(self, orchestrator, wake_notifications, inbox=None, prune_inbox_sources=None):
         self.orchestrator = orchestrator
         self.wake_notifications = wake_notifications
         self.inbox = inbox
+        self.prune_inbox_sources = prune_inbox_sources
 
     def idle_prune(self, *, min_age_seconds: float = 5.0, batch_limit: int = 256) -> int:
         prune = getattr(self.orchestrator, "prune_idle", None)
         if not callable(prune):
             return 0
-        return int(prune(min_age_seconds=min_age_seconds, batch_limit=batch_limit, inbox=self.inbox))
+        kwargs = {"min_age_seconds": min_age_seconds, "batch_limit": batch_limit, "inbox": self.inbox}
+        if self.prune_inbox_sources is not None:
+            kwargs["prune_inbox_sources"] = self.prune_inbox_sources
+        return int(prune(**kwargs))
 
     def _idle_prune_status(self, *, min_age_seconds: float = 5.0, batch_limit: int = 256) -> tuple[int, bool]:
         prune_status = getattr(self.orchestrator, "_prune_idle_with_status", None)
         if callable(prune_status):
-            total, all_clean = prune_status(
-                min_age_seconds=min_age_seconds,
-                batch_limit=batch_limit,
-                inbox=self.inbox,
-            )
+            kwargs = {
+                "min_age_seconds": min_age_seconds,
+                "batch_limit": batch_limit,
+                "inbox": self.inbox,
+            }
+            if self.prune_inbox_sources is not None:
+                kwargs["prune_inbox_sources"] = self.prune_inbox_sources
+            total, all_clean = prune_status(**kwargs)
             return int(total), bool(all_clean)
         removed = self.idle_prune(min_age_seconds=min_age_seconds, batch_limit=batch_limit)
         return removed, removed == 0
@@ -118,6 +125,7 @@ class OrchestratorHost:
                  notification_retry_delay: float = 1.0,
                  notification_owner: str | None = None,
                  inbox=None,
+                 prune_inbox_sources: tuple[str, ...] | None = None,
                  **runtime_options):
         runtime = getattr(orchestrator, "runtime", None)
         if runtime is None:
@@ -167,7 +175,15 @@ class OrchestratorHost:
             "error_message": None,
         }
         self.runtime_host = RuntimeHost(
-            runtime, _Transport(orchestrator, self._wake_event, inbox=inbox), **runtime_options)
+            runtime,
+            _Transport(
+                orchestrator,
+                self._wake_event,
+                inbox=inbox,
+                prune_inbox_sources=prune_inbox_sources,
+            ),
+            **runtime_options,
+        )
         mark_dirty = getattr(self.runtime_host, "_mark_idle_prune_dirty", None)
         if callable(mark_dirty):
             hook = weakref.WeakMethod(mark_dirty)

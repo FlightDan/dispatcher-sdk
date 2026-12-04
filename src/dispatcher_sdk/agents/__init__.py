@@ -16,6 +16,7 @@ from .knowledge import KnowledgeStore, KnowledgeConflictError, KnowledgePermissi
 from .supervision import SUPPORTED_ACTIONS, SUPPORTED_METRICS
 from .validation import ValidationResult, ValidationContext, ValidatorRegistry, ValidatorExecutionError
 from .services import ServiceError, upgrade_service_store
+from .state_inspection import inspect_agent_state_dir, upgrade_agent_state_dir
 from .store import upgrade_agent_store
 from .capabilities import RuntimeCapabilities, IsolationRequirement, IsolationGrant, CapabilityError, negotiate_isolation
 
@@ -26,6 +27,7 @@ __all__ = ["AgentSpec", "ApplicationSpec", "AgentConfigurationError", "AgentRef"
            "RuntimeAdapter", "RuntimeRequest", "RuntimeResult",
            "KnowledgeStore", "KnowledgeConflictError", "KnowledgePermissionError",
            "ServiceError", "upgrade_service_store", "upgrade_agent_store",
+           "inspect_agent_state_dir", "upgrade_agent_state_dir",
            "AgentServer", "AgentClient", "HostError",
            "ValidationResult", "ValidationContext", "ValidatorRegistry", "ValidatorExecutionError",
            "RuntimeCapabilities", "IsolationRequirement", "IsolationGrant", "CapabilityError", "negotiate_isolation"]

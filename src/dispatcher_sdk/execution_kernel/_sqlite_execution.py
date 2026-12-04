@@ -3851,16 +3851,29 @@ class SQLiteKernel(
             finally:
                 self._lock.release()
         with self._readonly_connection(None) as connection:
-            clock = connection.execute(
-                "SELECT watermark FROM kernel_clock WHERE singleton = 1"
+            managed_row = connection.execute(
+                "SELECT 1 FROM kernel_managed_executions WHERE execution_id = ? LIMIT 1",
+                (lease.execution_id,),
             ).fetchone()
-            if clock is None:
-                raise RuntimeError("kernel logical clock row is missing")
-            timestamp = max(self._wall_time(), self._number(
-                clock["watermark"], "clock watermark", minimum=0.0))
-            row = self._assert_lease(connection, lease, timestamp=timestamp,
-                                     states={"leased", "running"})
-            return self._snapshot(row)
+            if managed_row is not None or lease.execution_id.startswith(MANAGED_EXECUTION_PREFIX):
+                need_full_verify = True
+                snap = None
+            else:
+                need_full_verify = False
+                clock = connection.execute(
+                    "SELECT watermark FROM kernel_clock WHERE singleton = 1"
+                ).fetchone()
+                if clock is None:
+                    raise RuntimeError("kernel logical clock row is missing")
+                timestamp = max(self._wall_time(), self._number(
+                    clock["watermark"], "clock watermark", minimum=0.0))
+                row = self._assert_lease(connection, lease, timestamp=timestamp,
+                                         states={"leased", "running"})
+                snap = self._snapshot(row)
+        if need_full_verify:
+            return self.verify(lease)
+        assert snap is not None
+        return snap
 
     def verify(self, lease: ExecutionLease) -> ExecutionSnapshot:
         with self._transaction() as (connection, timestamp):

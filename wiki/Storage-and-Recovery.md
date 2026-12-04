@@ -2,15 +2,16 @@
 
 [English](Storage-and-Recovery.md) | [简体中文](Storage-and-Recovery-zh-CN.md) | [Home](Home.md)
 
-The v0.8.0 release uses Kernel schema 19, Orchestrator schema 6 and Settlement
-Journal schema 4 (upgrading from 0.7.3 Kernel schema 12). Review the
+The v0.8.3 release uses Kernel schema 20, Orchestrator schema 7 (with in-place
+schema 6 legacy non-chunked read/write compatibility), and Settlement
+Journal schema 4 (upgrading from 0.7.3 Kernel schema 12 and 0.8.1 Kernel schema 19). Review the
 [release and acceptance status](Improvement-Status.md),
 [storage upgrade contract](../docs/STORAGE_AND_UPGRADES.md) and
 [storage retention guide](../docs/STORAGE_RETENTION.md) before opening
 or copy-upgrading a store. A copy upgrade does not adopt an existing Run or
 isolate old writers.
 
-Kernel schema 19 also stores lifecycle producer
+Kernel schema 20 also stores lifecycle producer
 reservations and pending events alongside WAL concurrency and budget-sample
 receipt tables. A host must provide trusted receipt and
 producer-recovery verification; persisted events can be replayed, while facts

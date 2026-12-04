@@ -49,7 +49,7 @@ AgentApp 自动开启 SDK 管理的完成交付，并在重启时复用
 
 ## 发起独立调用
 
-使用 `pip install 'dispatcher-sdk[agents]'` 安装包含 YAML 支持的包。在 Linux 上安装 `opencode`，在宿主环境设置 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，并选择可用的 `openai/...` 或 `anthropic/...` 模型。可选端点变量为 `OPENAI_BASE_URL` 和 `ANTHROPIC_BASE_URL`。凭据应保留在宿主环境中。
+从 GitHub Releases 使用 `python3 -m pip install "dispatcher-sdk[agents] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"`（或从本地源码目录执行 `python3 -m pip install -e ".[agents]"`）安装包含 YAML 支持的包。在 Linux 上安装 `opencode`，在宿主环境设置 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，并选择可用的 `openai/...` 或 `anthropic/...` 模型。可选端点变量为 `OPENAI_BASE_URL` 和 `ANTHROPIC_BASE_URL`。凭据应保留在宿主环境中。
 
 ```yaml
 # agents.yaml
@@ -369,9 +369,9 @@ Linux subreaper guard 已通过进程和合成协议测试，候选 11 的真实
 
 ## 易用性入口、无副作用预检、ACL 语法糖、CLI 与存储 Schema 2
 
-- **顶层导出**：`dispatcher_sdk.agents` 直接导出 `AgentExecutionError`、`OpenCodeAdapter`（惰性加载）、`PreflightError`、`DiagnosticItem`、`run_preflight` 和 `upgrade_agent_store`。
+- **顶层导出**：`dispatcher_sdk.agents` 直接导出 `AgentExecutionError`、`OpenCodeAdapter`（惰性加载）、`PreflightError`、`DiagnosticItem`、`run_preflight`、`inspect_agent_state_dir`、`upgrade_agent_state_dir` 和 `upgrade_agent_store`。
 - **Python 入口**：`AgentApp` 支持 `ApplicationSpec`、映射、`AgentSpec`/字符串序列或 `None`（配合 `model=...`），默认 `state_dir="./.dispatcher-state"`（权限 `0700`，在 Git 仓库内或已有 `.gitignore` 旁新建时幂等追加 `.dispatcher-state/`）；新增 `AgentApp.from_file(path, ...)`、单角色 `invoke(prompt)` 以及 `AgentApp.run_once(...)`（等价于 `invoke(...).wait(timeout=timeout)`），并保持 `AgentApp.run(run_id)` 不变。
-- **无副作用预检**：`run_preflight(...)` 与 `app.preflight()` 在不创建任何目录、锁文件或 SQLite 文件的前提下一次性收集全部配置（`CFG_MODEL_MISSING`、`CFG_ACL_INVALID`、`CFG_PROMPT_FILE_MISSING`）与原生环境（`ENV_PLATFORM_UNSUPPORTED`、`ENV_BINARY_MISSING`、`ENV_CREDENTIAL_MISSING` 支持 API Key、`OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL`、`provider_config` 与本地 provider、`ENV_STATE_DIR_UNWRITABLE`、`ENV_STATE_DIR_LOCKED`）问题。`AgentApp(model=...)`、`AgentApp()` 与 `AgentApp.from_file(...)` 默认开启预检，显式 `AgentApp(spec, ...)` 默认关闭以保持兼容。
+- **无副作用预检**：`run_preflight(...)` 与 `app.preflight()` 在不创建任何目录、锁文件或 SQLite 文件的前提下收集配置（`CFG_MODEL_MISSING`、`CFG_ACL_INVALID`、`CFG_PROMPT_FILE_MISSING`）、原生环境（`ENV_PLATFORM_UNSUPPORTED`、`ENV_BINARY_MISSING`、`ENV_CREDENTIAL_MISSING` 支持 API Key、`OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL`、`provider_config` 与本地 provider、`ENV_STATE_DIR_UNWRITABLE`、`ENV_STATE_DIR_LOCKED`）以及整目录存储/路径绑定诊断（`inspect_agent_state_dir`）。`AgentApp(model=...)`、`AgentApp()` 与 `AgentApp.from_file(...)` 默认开启预检，显式 `AgentApp(spec, ...)` 默认关闭以保持兼容。
 - **ACL 语法糖**：保留默认拒绝（`access.invoke: []`、`access.send: []`）。`AgentSpec`/映射/`defaults` 支持调用方语法糖 `can_invoke` / `can_send`，在图校验前编译为目标角色的 `access.invoke` / `access.send` 并在 schema-1 `to_dict()` 中剥离。`spec.with_internal_calls()`、`AgentApp(..., allow_internal_calls=True)`、`AgentApp.from_file(..., allow_internal_calls=True)` 及 CLI `--allow-internal-calls` 向所有角色的 `access.invoke` 与 `access.send` 注入 `"*"`。
-- **CLI 命令**：新增 `dispatcher-agents run`（退出码 `0`/`2`/`3`/`4`/`130`，超时或 `SIGINT` 关闭前主动取消）、`doctor`、`validate --env`、`status --invocation-id`、`cancel --invocation-id`、`serve --allow-internal-calls` 与 `upgrade-agent-store --state-dir DIR --from-version 1`。
-- **Agent 控制存储 Schema 2**：`control.sqlite3` 使用 `agent_schema` 版本 `2` 并增加核心索引；旧 v1 存储需在停止宿主后通过 `upgrade_agent_store(state_dir, from_version=1)` 或 `dispatcher-agents upgrade-agent-store` 显式升级。
+- **CLI 命令**：提供 `dispatcher-agents run`（退出码 `0`/`2`/`3`/`4`/`130`，超时或 `SIGINT` 关闭前主动取消，`--json` 下结构化输出启动/存储/执行诊断）、`doctor [--json]`、`validate --env`、`status --invocation-id`、`cancel --invocation-id`、`serve --allow-internal-calls`、`upgrade-state-dir --state-dir DIR [--json]` 与 `upgrade-agent-store (--state-dir DIR | --control-file FILE) [--detached] [--from-version 1] [--json]`。
+- **Agent 控制存储 Schema 2**：`control.sqlite3` 使用 `agent_schema` 版本 `2` 并增加核心索引；旧 v1 存储需在停止宿主后通过 `upgrade_agent_state_dir(state_dir)` 或 `upgrade_agent_store(state_dir, from_version=1)` 显式升级（目录与文件参数均统一走宿主独占锁 `acquire_host_lock`；独立离线副本需传 `allow_detached_file=True`）。

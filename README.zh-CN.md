@@ -25,17 +25,20 @@ Dispatcher SDK 是面向多 Agent 编程与自动化系统的嵌入式 Python �
 
 ## 安装
 
-环境要求：Python 3.10 及以上版本。
+环境要求：Python 3.10 及以上版本。正式版本通过 [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases) 分发 wheel 包（未配置公开 PyPI 发布）。
 
 ```sh
-# 安装核心执行与编排引擎（零第三方依赖）
-pip install dispatcher-sdk
+# 从 GitHub Releases 安装核心执行与编排引擎（零第三方依赖）
+python3 -m pip install https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl
 
-# 安装可选的 YAML 配置解析支持
-pip install "dispatcher-sdk[agents]"
+# 安装可选的 YAML 配置解析支持（声明式多 Agent）
+python3 -m pip install "dispatcher-sdk[agents] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"
+
+# 或从本地源码目录安装
+python3 -m pip install -e ".[agents]"
 ```
 
-使用默认编码运行时驱动真实模型任务前，需确保宿主环境已安装 `opencode` 可执行文件，并配置对应的模型服务凭据（如环境变量 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`）。如需对接远程沙箱服务，可选装 `pip install "dispatcher-sdk[opensandbox]"`。
+使用默认编码运行时驱动真实模型任务前，需确保宿主环境已安装 `opencode` 可执行文件，并配置对应的模型服务凭据（如环境变量 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`）。如需对接远程沙箱服务，可选装 `python3 -m pip install "dispatcher-sdk[opensandbox] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"`。
 
 ## 快速开始
 

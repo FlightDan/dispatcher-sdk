@@ -1,5 +1,9 @@
-"""SQLite contention facts, independent of operation retry policy."""
+"""SQLite contention facts and root SDK exception marker."""
 import sqlite3
+
+
+class DispatcherError(Exception):
+    """Base class for public Dispatcher SDK exceptions."""
 
 
 def is_sqlite_contention(error: Exception) -> bool:

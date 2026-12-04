@@ -6,7 +6,7 @@
 并把 provider 注册成普通 Kernel handler。OpenSandbox 是可选适配器：
 
 ```sh
-python -m pip install 'dispatcher-sdk[opensandbox]'
+python3 -m pip install "dispatcher-sdk[opensandbox] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"
 ```
 
 0.7 适配器固定使用 `opensandbox==0.1.16`，只在执行后端操作时导入官方 SDK，

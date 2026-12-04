@@ -22,7 +22,7 @@ from .content import (CONTENT_PREFIX, ContentIntegrityError, decode_value,
 from .durability import sync_wal_boundary
 from .execution_kernel._sqlite_schema import existing_table_names
 from .maintenance import Lease, storage_participant
-from .orchestrator.store import ORCHESTRATOR_SCHEMA_VERSION
+from .orchestrator.store import ORCHESTRATOR_SCHEMA_VERSION, SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS
 
 
 class RetentionError(RuntimeError):
@@ -168,7 +168,7 @@ _REQUIRED_COLUMNS = {
 }
 
 
-def _validate_schema(connection: sqlite3.Connection) -> None:
+def _validate_schema(connection: sqlite3.Connection) -> int:
     from .orchestrator.engine import Orchestrator
     try:
         Orchestrator.__new__(Orchestrator)._validate_existing_store(connection)
@@ -180,10 +180,12 @@ def _validate_schema(connection: sqlite3.Connection) -> None:
         ).fetchall()
     except sqlite3.DatabaseError as error:
         raise RetentionError("database is not a supported orchestrator store") from error
-    if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
+    if (len(marker) != 1 or marker[0][0] != "orchestrator"
+            or marker[0][1] not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS):
         raise RetentionError(
-            f"retention requires orchestrator schema version {ORCHESTRATOR_SCHEMA_VERSION}"
+            f"retention requires orchestrator schema version in {SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS}"
         )
+    schema_version = int(marker[0][1])
     tables = {str(row[0]) for row in connection.execute(
         "SELECT name FROM sqlite_schema WHERE type='table'"
     )}
@@ -209,6 +211,7 @@ def _validate_schema(connection: sqlite3.Connection) -> None:
                 raise RetentionError(
                     f"retention requires the mutation trigger {table}_track_{action}"
                 )
+    return schema_version
 
 
 def _token(connection: sqlite3.Connection) -> dict[str, Any]:
@@ -253,77 +256,6 @@ def _parse_receipt(response: Any) -> tuple[str, int]:
     return value["run_id"], value["revision"]
 
 
-class _ContentGraph:
-    """Validate a bounded stored DAG without hydrating repeated logical trees."""
-
-    def __init__(self, connection, objects):
-        self.objects = objects
-        self.validator = _Decoder(connection, MAX_LOGICAL_BYTES, MAX_DEPTH)
-        self.nodes = {}
-        for identity, (encoded, length) in objects.items():
-            node = self.validator.parse(encoded, f"content object {identity}")
-            if _object_digest(encoded) != identity:
-                raise ContentIntegrityError("content object digest mismatch")
-            measured = self.validator.measure(node)
-            if measured != length or not 0 <= length <= MAX_LOGICAL_BYTES:
-                raise ContentIntegrityError("content object logical length mismatch")
-            self.nodes[identity] = node
-        self.heights = {}
-
-    def walk(self, node, reachable, active=None):
-        active = set() if active is None else active
-        tag = node[0]
-        if tag == "ref":
-            identity, expected = self.validator._reference_fields(node)
-            if identity in active or len(active) >= MAX_DEPTH:
-                raise ContentIntegrityError("content object cycle or excessive reference depth")
-            if identity not in self.objects or self.objects[identity][1] != expected:
-                raise ContentIntegrityError("content reference is missing or has an invalid length")
-            reachable.add(identity)
-            if identity in self.heights:
-                # Reachability must still include descendants when a caller
-                # previously validated an orphan against a different root set.
-                height, reference_height, descendants = self.heights[identity]
-                reachable.update(descendants)
-                return height, reference_height
-            active.add(identity)
-            descendants = set()
-            try:
-                height, reference_height = self.walk(self.nodes[identity], descendants, active)
-            finally:
-                active.remove(identity)
-            reference_height += 1
-            if reference_height > MAX_DEPTH:
-                raise ContentIntegrityError("content exceeds maximum reference depth")
-            self.heights[identity] = (height, reference_height, descendants)
-            reachable.update(descendants)
-            return height, reference_height
-        if tag == "list":
-            children = node[1]
-        elif tag == "dict":
-            children = [entry[1] for entry in node[1]]
-        else:
-            return 0, 0
-        heights = [self.walk(child, reachable, active) for child in children]
-        height = 1 + max((item[0] for item in heights), default=0)
-        reference_height = max((item[1] for item in heights), default=0)
-        if height > MAX_DEPTH:
-            raise ContentIntegrityError("content exceeds maximum logical depth")
-        return height, reference_height
-
-    def references(self, encoded):
-        if not encoded.startswith(CONTENT_PREFIX):
-            # Legacy inline records cannot contain codec references.
-            decode_value(self.validator.connection, encoded)
-            return set()
-        node = self.validator.parse(encoded[len(CONTENT_PREFIX):], "content root")
-        if self.validator.measure(node) > MAX_LOGICAL_BYTES:
-            raise ContentIntegrityError("content exceeds logical byte bound")
-        reachable = set()
-        self.walk(node, reachable)
-        return reachable
-
-
 def _finish_plan(plan: dict[str, Any]) -> dict[str, Any]:
     operation_seed = _digest(plan)
     plan["operation_id"] = f"retention-{operation_seed[:32]}"
@@ -339,12 +271,14 @@ def _blocked_plan(
     token: dict[str, Any],
     rows_scanned: int,
     message: str,
+    *,
+    schema_version: int = ORCHESTRATOR_SCHEMA_VERSION,
 ) -> dict[str, Any]:
     return _finish_plan({
         "format_version": 1,
         "path": str(path),
         "run_id": run_id,
-        "schema_version": ORCHESTRATOR_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "policy": policy.to_dict(),
         "policy_digest": _digest(policy.to_dict()),
         "scan": {"limit": 0 if scan_limit is None else scan_limit, "rows_scanned": rows_scanned, "complete": False},
@@ -699,7 +633,7 @@ def _build_plan(
     *,
     _skip_content_objects: bool = False,
 ) -> dict[str, Any]:
-    _validate_schema(connection)
+    schema_version = _validate_schema(connection)
     token = _token(connection)
     if connection.execute(
         "SELECT 1 FROM sdk_disposed_runs WHERE run_id=?", (run_id,)
@@ -768,12 +702,14 @@ def _build_plan(
         return _blocked_plan(
             path, run_id, policy, scan_limit, token, scanner.used,
             f"scan limit reached while reading {error.table}; no deletion set is authorized",
+            schema_version=schema_version,
         )
 
     revision_values = {int(row[0]) for row in revisions}
     if current_revision not in revision_values:
         return _blocked_plan(path, run_id, policy, scan_limit, token, scanner.used,
-                             "current revision is absent from sdk_run_revisions")
+                             "current revision is absent from sdk_run_revisions",
+                             schema_version=schema_version)
 
     reasons: dict[int, set[str]] = {current_revision: {"current_revision"}}
     receipt_counts = 0
@@ -822,7 +758,8 @@ def _build_plan(
             receipt_counts += 1
             reasons.setdefault(referenced_revision, set()).add(reason_label)
     except RetentionError as error:
-        return _blocked_plan(path, run_id, policy, scan_limit, token, scanner.used, str(error))
+        return _blocked_plan(path, run_id, policy, scan_limit, token, scanner.used, str(error),
+                             schema_version=schema_version)
 
     if policy.history_revisions is None:
         for revision in revision_values:
@@ -835,12 +772,14 @@ def _build_plan(
         return _blocked_plan(
             path, run_id, policy, scan_limit, token, scanner.used,
             f"protected revisions are missing: {missing_roots}",
+            schema_version=schema_version,
         )
 
     if not _check_text_columns(connection):
         return _blocked_plan(
             path, run_id, policy, scan_limit, token, scanner.used,
             "codec-bearing fields have invalid SQLite storage types",
+            schema_version=schema_version,
         )
 
     protected_revisions = set(reasons)
@@ -966,11 +905,13 @@ def _build_plan(
             return _blocked_plan(
                 path, run_id, policy, scan_limit, token, scanner.used,
                 f"scan limit reached while reading {error.table}; no deletion set is authorized",
+                schema_version=schema_version,
             )
         except (ContentIntegrityError, TypeError, ValueError, RecursionError) as error:
             return _blocked_plan(
                 path, run_id, policy, scan_limit, token, scanner.used,
                 f"content validation failed: {error}",
+                schema_version=schema_version,
             )
 
     gc_enabled = (
@@ -1004,7 +945,7 @@ def _build_plan(
         "format_version": 1,
         "path": str(path),
         "run_id": run_id,
-        "schema_version": ORCHESTRATOR_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "policy": policy.to_dict(),
         "policy_digest": _digest(policy.to_dict()),
         "scan": {
@@ -1121,7 +1062,7 @@ def _validate_plan_document(plan: Any, path: Path) -> tuple[str, RetentionPolicy
     if plan.get("path") != str(path) or type(plan.get("run_id")) is not str:
         raise RetentionError("plan belongs to another database path or has an invalid run")
     if (plan.get("format_version") != 1
-            or plan.get("schema_version") != ORCHESTRATOR_SCHEMA_VERSION):
+            or plan.get("schema_version") not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS):
         raise RetentionError("unsupported retention plan format or schema")
     policy = _policy_from_plan(plan.get("policy"))
     if plan.get("policy_digest") != _digest(policy.to_dict()):
@@ -1418,6 +1359,7 @@ def prune_internal_transport_ledgers(
     batch_limit: int = 256,
     min_age_seconds: float = 0.0,
     now: float | None = None,
+    prune_inbox_sources: tuple[str, ...] | None = None,
 ) -> dict[str, int]:
     """Tier 1 automatic bounded cleanup of internal delivered/consumed transport ledgers."""
     removed, _ = prune_internal_transport_ledgers_with_status(
@@ -1427,6 +1369,7 @@ def prune_internal_transport_ledgers(
         batch_limit=batch_limit,
         min_age_seconds=min_age_seconds,
         now=now,
+        prune_inbox_sources=prune_inbox_sources,
     )
     return removed
 
@@ -1439,11 +1382,17 @@ def prune_internal_transport_ledgers_with_status(
     batch_limit: int = 256,
     min_age_seconds: float = 0.0,
     now: float | None = None,
+    prune_inbox_sources: tuple[str, ...] | None = None,
 ) -> tuple[dict[str, int], bool]:
     """Run Tier 1 transport cleanup and report ``(removed_counts, all_clean)``."""
     if type(batch_limit) is not int or not 1 <= batch_limit <= 4096:
         raise ValueError("batch_limit must be in 1..4096")
-    current_time = time.time() if now is None else float(now)
+    wall_fn = getattr(kernel, "_wall_time", None) if kernel is not None else None
+    current_time = (
+        (float(wall_fn()) if callable(wall_fn) else time.time())
+        if now is None
+        else float(now)
+    )
     cutoff = current_time - max(0.0, float(min_age_seconds))
     age_filter = 1 if min_age_seconds > 0 else 0
     removed = {
@@ -1462,9 +1411,45 @@ def prune_internal_transport_ledgers_with_status(
         else:
             try:
                 if not getattr(kernel, "_connection_closed", False):
+                    usable = getattr(kernel, "_assert_connection_usable", None)
+                    if callable(usable):
+                        usable()
                     if conn.in_transaction:
                         all_clean = False
                     else:
+                        unsettled_exec_ids: set[str] = set()
+                        settlement_ok = True
+                        k_db_path = getattr(kernel, "db_path", None)
+                        if isinstance(k_db_path, (str, Path)) and str(k_db_path) != ":memory:":
+                            s_path = Path(str(k_db_path) + ".settlements.sqlite3")
+                            if s_path.is_file():
+                                try:
+                                    s_conn = sqlite3.connect(
+                                        s_path.resolve().as_uri() + "?mode=ro",
+                                        uri=True,
+                                        timeout=0.02,
+                                    )
+                                    try:
+                                        for s_row in s_conn.execute(
+                                            "SELECT DISTINCT execution_id FROM settlement_records "
+                                            "WHERE state IN ('pending','error')"
+                                        ):
+                                            if isinstance(s_row[0], str):
+                                                unsettled_exec_ids.add(s_row[0])
+                                    finally:
+                                        s_conn.close()
+                                except Exception:
+                                    settlement_ok = False
+                        receipt_excl_sql = ""
+                        receipt_excl_params: tuple[Any, ...] = ()
+                        if unsettled_exec_ids:
+                            sorted_unsettled = tuple(sorted(unsettled_exec_ids))
+                            receipt_excl_sql = (
+                                "AND r.execution_id NOT IN ("
+                                + ",".join("?" for _ in sorted_unsettled)
+                                + ") "
+                            )
+                            receipt_excl_params = sorted_unsettled
                         with kernel._internal_maintenance_access(conn):
                             try:
                                 has_due_outbox = conn.execute(
@@ -1472,15 +1457,21 @@ def prune_internal_transport_ledgers_with_status(
                                     "AND (?=0 OR updated_at<=?) LIMIT 1",
                                     (age_filter, cutoff),
                                 ).fetchone() is not None
-                                has_due_receipts = conn.execute(
-                                    "SELECT 1 FROM kernel_budget_sample_receipts r "
-                                    "JOIN kernel_executions e ON e.execution_id=r.execution_id "
-                                    "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
-                                    "AND (?=0 OR e.updated_at<=?) "
-                                    "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
-                                    "LIMIT 1",
-                                    (age_filter, cutoff),
-                                ).fetchone() is not None
+                                has_due_receipts = settlement_ok and (
+                                    conn.execute(
+                                        "SELECT 1 FROM kernel_budget_sample_receipts r "
+                                        "JOIN kernel_executions e ON e.execution_id=r.execution_id "
+                                        "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
+                                        "AND (?=0 OR e.updated_at<=?) "
+                                        + receipt_excl_sql
+                                        + "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
+                                        "LIMIT 1",
+                                        (age_filter, cutoff, *receipt_excl_params),
+                                    ).fetchone()
+                                    is not None
+                                )
+                                if not settlement_ok:
+                                    all_clean = False
                                 if has_due_outbox or has_due_receipts:
                                     conn.execute("BEGIN IMMEDIATE")
                                     if has_due_outbox:
@@ -1498,9 +1489,10 @@ def prune_internal_transport_ledgers_with_status(
                                             "JOIN kernel_executions e ON e.execution_id=r.execution_id "
                                             "WHERE e.state IN ('succeeded','failed','timed_out','cancelled','dead') "
                                             "AND (?=0 OR e.updated_at<=?) "
-                                            "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
+                                            + receipt_excl_sql
+                                            + "AND NOT EXISTS (SELECT 1 FROM kernel_budget_samples s WHERE s.execution_id=e.execution_id) "
                                             "LIMIT ?)",
-                                            (age_filter, cutoff, batch_limit),
+                                            (age_filter, cutoff, *receipt_excl_params, batch_limit),
                                         )
                                         removed["kernel_budget_sample_receipts"] = max(0, cur2.rowcount)
                                     if (
@@ -1544,18 +1536,42 @@ def prune_internal_transport_ledgers_with_status(
                             except BaseException as exc:
                                 all_clean = False
                                 if conn.in_transaction:
-                                    conn.rollback()
+                                    try:
+                                        conn.rollback()
+                                    except BaseException:
+                                        setattr(kernel, "_transaction_cleanup_unknown", True)
+                                        raise
                                 if not isinstance(exc, Exception):
                                     raise
+            except Exception:
+                all_clean = False
             finally:
                 lock.release()
     share_inbox = False
+    effective_inbox_sources = (
+        ("dispatcher.application.v1",)
+        if prune_inbox_sources is None
+        else tuple(prune_inbox_sources)
+    )
     if orchestrator is not None and getattr(orchestrator, "_pool", None) is not None:
         pool = orchestrator._pool
         try:
-            share_inbox = (
-                (inbox is None and getattr(orchestrator, "db_path", None))
-                or (inbox is not None and Path(inbox.db_path).resolve() == Path(orchestrator.db_path).resolve())
+            share_inbox = bool(
+                inbox is not None
+                and getattr(orchestrator, "db_path", None)
+                and getattr(inbox, "db_path", None)
+                and Path(inbox.db_path).resolve() == Path(orchestrator.db_path).resolve()
+            )
+            inbox_settled_sql = (
+                "AND EXISTS (SELECT 1 FROM sdk_notifications n "
+                "WHERE n.notification_id=notification_inbox_messages.notification_id AND n.state='delivered') "
+                "AND NOT EXISTS (SELECT 1 FROM sdk_notifications n "
+                "WHERE n.notification_id=notification_inbox_messages.notification_id AND n.state!='delivered') "
+            )
+            inbox_source_sql = (
+                "AND source_id IN (" + ",".join("?" for _ in effective_inbox_sources) + ") "
+                if effective_inbox_sources
+                else ""
             )
             with pool.reader(busy_timeout_ms=25) as rconn:
                 has_due_o = rconn.execute(
@@ -1574,15 +1590,17 @@ def prune_internal_transport_ledgers_with_status(
                 ).fetchone() is not None
                 has_inbox = False
                 has_due_i = False
-                if share_inbox:
+                if share_inbox and effective_inbox_sources:
                     has_inbox = rconn.execute(
                         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='notification_inbox_messages'"
                     ).fetchone() is not None
                     if has_inbox:
                         has_due_i = rconn.execute(
                             "SELECT 1 FROM notification_inbox_messages WHERE state='consumed' "
-                            "AND (?=0 OR updated_at<=?) LIMIT 1",
-                            (age_filter, cutoff),
+                            + inbox_source_sql
+                            + inbox_settled_sql
+                            + "AND (?=0 OR updated_at<=?) LIMIT 1",
+                            (*effective_inbox_sources, age_filter, cutoff),
                         ).fetchone() is not None
                 if not has_due_o and not has_due_r and not has_due_i and age_filter == 1:
                     if (
@@ -1601,7 +1619,10 @@ def prune_internal_transport_ledgers_with_status(
                         or (
                             has_inbox
                             and rconn.execute(
-                                "SELECT 1 FROM notification_inbox_messages WHERE state='consumed' LIMIT 1"
+                                "SELECT 1 FROM notification_inbox_messages WHERE state='consumed' "
+                                + inbox_source_sql
+                                + "LIMIT 1",
+                                effective_inbox_sources,
                             ).fetchone()
                             is not None
                         )
@@ -1632,7 +1653,7 @@ def prune_internal_transport_ledgers_with_status(
                             )
                             removed["sdk_results"] = max(0, cur_r.rowcount)
                         has_inbox_w = False
-                        if share_inbox:
+                        if share_inbox and effective_inbox_sources:
                             has_inbox_w = conn.execute(
                                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='notification_inbox_messages'"
                             ).fetchone() is not None
@@ -1640,8 +1661,10 @@ def prune_internal_transport_ledgers_with_status(
                                 cur_i = conn.execute(
                                     "DELETE FROM notification_inbox_messages WHERE rowid IN ("
                                     "SELECT rowid FROM notification_inbox_messages WHERE state='consumed' "
-                                    "AND (?=0 OR updated_at<=?) LIMIT ?)",
-                                    (age_filter, cutoff, batch_limit),
+                                    + inbox_source_sql
+                                    + inbox_settled_sql
+                                    + "AND (?=0 OR updated_at<=?) LIMIT ?)",
+                                    (*effective_inbox_sources, age_filter, cutoff, batch_limit),
                                 )
                                 removed["notification_inbox_messages"] = max(0, cur_i.rowcount)
                         if (
@@ -1666,7 +1689,10 @@ def prune_internal_transport_ledgers_with_status(
                                     or (
                                         has_inbox_w
                                         and conn.execute(
-                                            "SELECT 1 FROM notification_inbox_messages WHERE state='consumed' LIMIT 1"
+                                            "SELECT 1 FROM notification_inbox_messages WHERE state='consumed' "
+                                            + inbox_source_sql
+                                            + "LIMIT 1",
+                                            effective_inbox_sources,
                                         ).fetchone()
                                         is not None
                                     )
@@ -2050,21 +2076,43 @@ def prune_storage_lifecycle(
                 if observation_lease is not None:
                     observation_lease.check(o_db_resolved)
                 obs_tables = existing_table_names(obs_conn)
-                if "obs_events" in obs_tables:
-                    for start in range(0, len(settled_ids), 256):
-                        chunk = settled_ids[start : start + 256]
-                        placeholders = ",".join("?" for _ in chunk)
+                for start in range(0, len(settled_ids), 256):
+                    chunk = settled_ids[start : start + 256]
+                    placeholders = ",".join("?" for _ in chunk)
+                    if "obs_events" in obs_tables:
                         cur = obs_conn.execute(
                             f"DELETE FROM obs_events WHERE execution_id IN ({placeholders})",
                             chunk,
                         )
                         removed["observation_events"] += max(0, cur.rowcount)
-                        for aux in ("obs_phases", "obs_windows", "obs_sources", "obs_collector_scopes", "obs_collectors"):
-                            if aux in obs_tables:
-                                obs_conn.execute(
-                                    f"DELETE FROM {aux} WHERE execution_id IN ({placeholders})",
-                                    chunk,
-                                )
+                    for aux in (
+                        "obs_current",
+                        "obs_phases",
+                        "obs_processes",
+                        "obs_waits",
+                        "obs_policies",
+                        "obs_windows",
+                        "obs_sources",
+                        "obs_collector_scopes",
+                        "obs_collectors",
+                    ):
+                        if aux in obs_tables:
+                            obs_conn.execute(
+                                f"DELETE FROM {aux} WHERE execution_id IN ({placeholders})",
+                                chunk,
+                            )
+                    if "sdk_child_waits" in obs_tables:
+                        obs_conn.execute(
+                            f"DELETE FROM sdk_child_waits WHERE parent_execution_id IN ({placeholders}) "
+                            "AND state NOT IN ('pending','running')",
+                            chunk,
+                        )
+                    if "sdk_child_requests" in obs_tables:
+                        obs_conn.execute(
+                            f"DELETE FROM sdk_child_requests WHERE parent_execution_id IN ({placeholders}) "
+                            "AND state NOT IN ('pending','running')",
+                            chunk,
+                        )
                 if "obs_outbox" in obs_tables and "obs_episodes" in obs_tables:
                     for start in range(0, len(settled_ids), 256):
                         chunk = settled_ids[start : start + 256]
@@ -2154,8 +2202,23 @@ def prune_storage_lifecycle(
                         "AND NOT EXISTS (SELECT 1 FROM sdk_executions s WHERE s.execution_id=sdk_results.execution_id AND s.active=1)"
                     )
                     removed["sdk_results"] = max(0, cur.rowcount)
-                if "notification_inbox_messages" in o_tables:
-                    cur = o_conn.execute("DELETE FROM notification_inbox_messages WHERE state='consumed'")
+                if "notification_inbox_messages" in o_tables and inbox_db_resolved in (None, orch_db_resolved):
+                    settled_guard = (
+                        " AND NOT EXISTS (SELECT 1 FROM sdk_notifications n "
+                        "WHERE n.notification_id=notification_inbox_messages.notification_id AND n.state!='delivered')"
+                        if "sdk_notifications" in o_tables
+                        else ""
+                    )
+                    source_guard = (
+                        " AND source_id='dispatcher.application.v1'"
+                        if inbox_db_resolved is None
+                        else ""
+                    )
+                    cur = o_conn.execute(
+                        "DELETE FROM notification_inbox_messages WHERE state='consumed'"
+                        + source_guard
+                        + settled_guard
+                    )
                     removed["notification_inbox_messages"] += max(0, cur.rowcount)
                 o_conn.commit()
                 if retention_policy is not None and "sdk_runs" in o_tables:

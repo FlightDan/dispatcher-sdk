@@ -12,15 +12,16 @@ def _dependencies(tasks: dict, task_id: str, values: object) -> list:
         raise OrchestrationError("duplicate or self dependency")
     if any(v not in tasks for v in values):
         raise OrchestrationError("unknown dependency; add predecessors first")
-    def reaches(current: str, seen: set) -> bool:
+    seen: set[str] = set()
+    stack = list(values)
+    while stack:
+        current = stack.pop()
         if current == task_id:
-            return True
+            raise OrchestrationError("dependency cycle")
         if current in seen:
-            return False
+            continue
         seen.add(current)
-        return any(reaches(v, seen) for v in tasks[current]["dependencies"])
-    if any(reaches(v, set()) for v in values):
-        raise OrchestrationError("dependency cycle")
+        stack.extend(tasks[current]["dependencies"])
     return list(values)
 
 

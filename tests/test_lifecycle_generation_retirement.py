@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 
 from dispatcher_sdk.execution_kernel import SQLiteKernel, LifecycleReceiptExpiredError
-from test_execution_kernel_v2_sqlite import make_command
+try:
+    from tests.test_execution_kernel_v2_sqlite import make_command
+except ModuleNotFoundError:
+    from test_execution_kernel_v2_sqlite import make_command
 from dispatcher_sdk.execution_kernel._sqlite_schema import (KERNEL_SCHEMA_V11, KERNEL_V20_INDEXES, _schema_statement_for, upgrade_kernel_schema_v11_to_v12, upgrade_kernel_schema_v12_to_v13, upgrade_kernel_schema_v13_to_v14, upgrade_kernel_schema_v14_to_v15, upgrade_kernel_schema_v15_to_v16, upgrade_kernel_schema_v16_to_v17, upgrade_kernel_schema_v17_to_v18, upgrade_kernel_schema_v18_to_v19, upgrade_kernel_schema_v19_to_v20, validate_kernel_schema_v11)
 
 

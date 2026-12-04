@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=69.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "dispatcher-sdk"
-version = "0.8.2"
+version = "0.8.3"
 description = "Durable local execution and explicit task orchestration with SQLite"
 readme = "README.md"
 requires-python = ">=3.10"

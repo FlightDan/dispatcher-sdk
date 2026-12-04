@@ -7,7 +7,7 @@ persists remote lifecycle facts in a separate journal and exposes the provider
 as a normal Kernel handler. OpenSandbox is optional:
 
 ```sh
-python -m pip install 'dispatcher-sdk[opensandbox]'
+python3 -m pip install "dispatcher-sdk[opensandbox] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"
 ```
 
 The 0.7 adapter is pinned to `opensandbox==0.1.16`. It imports the provider SDK

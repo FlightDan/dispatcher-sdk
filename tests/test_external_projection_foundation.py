@@ -243,7 +243,7 @@ class ExternalProjectionMigrationTests(unittest.TestCase):
                 self.assertEqual(c.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 5)
                 self.assertEqual(c.execute("SELECT revision FROM sdk_runs WHERE run_id='historic'").fetchone()[0], 4)
             with contextlib.closing(sqlite3.connect(target)) as c, c:
-                self.assertEqual(c.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 6)
+                self.assertEqual(c.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 7)
                 self.assertEqual(c.execute("SELECT revision FROM sdk_runs WHERE run_id='historic'").fetchone()[0], 4)
                 with self.assertRaises(StorageMigrationError):
                     _validate_v5(c)
@@ -280,7 +280,7 @@ class ExternalProjectionMigrationTests(unittest.TestCase):
                     else:
                         upgrade_storage(source, target, lease=lease)
                         with contextlib.closing(sqlite3.connect(target)) as c, c:
-                            self.assertEqual(c.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 6)
+                            self.assertEqual(c.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 7)
 
 class RealKernelProjectionIntegrationTests(ExternalProjectionFoundationTests):
     def test_split_store_gate_receipt_recovery(self):

@@ -571,13 +571,14 @@ class RecoveryMixin:
                                 "decision": decision, "authorization": authorization,
                                 "has_application_state": application_state is not _UNSET,
                                 "settlement_proof": settlement_proof}
+                    allow_chunks = self._allow_content_chunks()
                     connection.execute(
                         "INSERT INTO sdk_recoveries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (recovery_id, run_id, command_id, request_digest, generation, generation + 1,
                          "preparing", actor, authorization_source, reason, deployment_json,
-                         encode_value(connection, decision),
-                         None if application_state is _UNSET else encode_value(connection, application_state),
-                         owner_id, prior + 1, now + float(lease_seconds), 0, encode_value(connection, manifest),
+                         encode_value(connection, decision, allow_chunks=allow_chunks),
+                         None if application_state is _UNSET else encode_value(connection, application_state, allow_chunks=allow_chunks),
+                         owner_id, prior + 1, now + float(lease_seconds), 0, encode_value(connection, manifest, allow_chunks=allow_chunks),
                          None, now, now, None, None))
                     connection.execute("UPDATE sdk_recoveries SET status='prepared',updated_at=? WHERE recovery_id=?",
                                        (now, recovery_id))

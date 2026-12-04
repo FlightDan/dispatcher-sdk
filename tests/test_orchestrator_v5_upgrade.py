@@ -37,10 +37,10 @@ class OrchestratorV5UpgradeTests(unittest.TestCase):
     def test_v4_copy_preserves_original_run_and_storage_identity(self):
         with maintenance_lease(self.source, "test", "upgrade") as lease:
             result = upgrade_storage(self.source, self.target, lease=lease)
-        self.assertEqual((result["source_version"], result["target_version"]), (4, 6))
+        self.assertEqual((result["source_version"], result["target_version"]), (4, 7))
         with closing(sqlite3.connect(self.source)) as source, closing(sqlite3.connect(self.target)) as target:
             self.assertEqual(source.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 4)
-            self.assertEqual(target.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 6)
+            self.assertEqual(target.execute("SELECT version FROM sdk_schema_meta").fetchone()[0], 7)
             for table in ("sdk_runs", "sdk_events", "sdk_storage_identity"):
                 self.assertEqual(source.execute(f"SELECT * FROM {table}").fetchall(),
                                  target.execute(f"SELECT * FROM {table}").fetchall())

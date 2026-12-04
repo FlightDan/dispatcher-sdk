@@ -471,10 +471,11 @@ class SQLiteWALPool:
                 )
             outermost = self._writer_depth == 0
             participant_cm = None
-            if outermost and self.use_participant and self.path is not None:
+            if outermost and self.path is not None:
                 if os.path.lexists(self.path.parent / ".sdk-snapshot-readonly"):
                     raise PermissionError("authenticated snapshot requires explicit activation; SDK writers are disabled")
                 _assert_not_retired(self.path)
+            if outermost and self.use_participant and self.path is not None:
                 base_timeout = self.timeout if participant_timeout is None else max(0.0, float(participant_timeout))
                 if lock_deadline is not None:
                     p_timeout = min(base_timeout, max(0.0, float(lock_deadline) - time.monotonic()))

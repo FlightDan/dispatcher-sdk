@@ -54,7 +54,8 @@ def _inspect_dependency_receipts(db, delivery):
 def _inspect_dependency_store(state_dir):
     """Inspect one consistent read-only snapshot without acquiring a host lock."""
     from . import dependency_delivery as delivery
-    directory = Path(state_dir).absolute()
+    from .state_inspection import _connect_ro, _normalize_state_dir
+    directory = _normalize_state_dir(state_dir)
     info = directory.lstat()
     if (not stat.S_ISDIR(info.st_mode) or (os.name != 'nt' and
             (info.st_uid != os.getuid() or info.st_mode & 0o077))):
@@ -64,7 +65,7 @@ def _inspect_dependency_store(state_dir):
     if not stat.S_ISREG(info.st_mode) or (os.name != 'nt' and info.st_uid != os.getuid()):
         raise PermissionError('inspection requires a regular host-owned control store')
     try:
-        db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
+        db = _connect_ro(path, timeout=5.0)
         try:
             db.execute('BEGIN')
             objects = delivery._objects(db)
@@ -166,14 +167,166 @@ def _read_cli_prompt(raw_prompt):
     return None
 
 
-def _emit_run_error(args, *, code, message, details=None):
-    if args.json:
+def _emit_run_error(args, *, code, message, help_text=None, details=None):
+    if getattr(args, "json", False):
         payload = {"ok": False, "code": code, "error": message}
+        if help_text:
+            payload["help"] = help_text
         if details is not None:
             payload.update(details)
         print(json.dumps(payload, ensure_ascii=False))
     else:
         print(message, file=sys.stderr)
+        if help_text:
+            print(f"Hint: {help_text}", file=sys.stderr)
+
+
+def classify_cli_error(exc):
+    """Map an internal SDK/storage/OS exception to a stable code and credential-safe prompt."""
+    from ..application_budget import BudgetError
+    from ..execution_kernel.errors import StorageIsolationError
+    from ..execution_kernel.settlement import SettlementBindingError
+    from ..orchestrator.contracts import OrchestrationError
+    from .dependency_delivery import DependencyDeliveryError
+    from .permissions import PermissionRevokedError
+    from .services import ServiceError
+    from .store import AgentConflictError
+    from .task_instances import TaskInstanceError
+    from .triggers import TriggerError
+
+    exc_name = type(exc).__name__
+    msg = str(exc)
+    low = msg.lower()
+
+    if isinstance(exc, PreflightError):
+        return (
+            "PREFLIGHT_FAILED",
+            msg,
+            None,
+            {"diagnostics": [item.to_dict() for item in exc.diagnostics]},
+        )
+    if isinstance(exc, AgentConfigurationError):
+        return (
+            "CFG_INVALID",
+            msg,
+            "Verify the YAML configuration and CLI options with 'dispatcher-agents validate'.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, (ServiceError, DependencyDeliveryError, TaskInstanceError, TriggerError)):
+        code = "STORE_UPGRADE_REQUIRED" if "upgrade" in low or "missing" in low else "STORE_SCHEMA_INCOMPATIBLE"
+        return (
+            code,
+            "Agent control store component failed schema validation or requires an explicit upgrade.",
+            "Stop any running host, run 'dispatcher-agents doctor --json', and run 'dispatcher-agents upgrade-state-dir --state-dir <DIR>'.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, StorageIsolationError):
+        code = "STORE_SCHEMA_INCOMPATIBLE" if "schema" in low else "STORAGE_ISOLATION_ERROR"
+        return (
+            code,
+            "Execution Kernel storage rejected startup due to schema or isolation mismatch.",
+            "Stop any running host, inspect versions with 'dispatcher-agents doctor --json', and upgrade with 'dispatcher-agents upgrade-state-dir'.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, OrchestrationError):
+        code = "STORE_SCHEMA_INCOMPATIBLE" if "schema" in low else "ORCHESTRATION_ERROR"
+        return (
+            code,
+            "Orchestrator storage rejected startup due to schema or state validation failure.",
+            "Run 'dispatcher-agents doctor --json' to inspect Orchestrator schema versions and upgrade instructions.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, SettlementBindingError):
+        return (
+            "STORE_JOURNAL_BINDING_ERROR",
+            "Companion settlement or provenance delivery journal is missing or does not match this state directory.",
+            "Preserve the original state directory path and all companion .delivery.sqlite3 and .settlements.sqlite3 files.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, BudgetError):
+        return (
+            "STORE_BUDGET_ERROR",
+            "Application budget ledger rejected startup or budget validation.",
+            "Run 'dispatcher-agents doctor --json' to inspect budget.sqlite3 status.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, PermissionRevokedError):
+        return (
+            "PERMISSION_REVOKED",
+            "Agent permissions are currently revoked in this state directory.",
+            "Inspect permissions with 'dispatcher-agents permissions-status' and restore if safe.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, AgentConflictError):
+        return (
+            "REQUEST_CONFLICT",
+            "Request identity conflicts with an existing invocation using different parameters.",
+            "Use a new --request-id or supply matching request parameters.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, PermissionError):
+        return (
+            "STATE_DIR_PERMISSION_DENIED",
+            "State directory or database failed ownership, symlink, or permission checks.",
+            "Ensure --state-dir and its files are regular files/directories owned by the host user with mode 0700.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, sqlite3.Error):
+        code = (
+            "STORAGE_CORRUPT"
+            if isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError)
+            else "STORAGE_IO_ERROR"
+        )
+        return (
+            code,
+            f"SQLite storage operation failed ({exc_name}).",
+            "Check disk space and permissions, and run 'dispatcher-agents doctor --json' on the state directory.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, RuntimeError) and "another agent host owns this state directory" in low:
+        return (
+            "STATE_DIR_LOCKED",
+            "Another agent host process holds the exclusive lock on this state directory.",
+            "Wait for or stop the active host, or select a different --state-dir.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, ValueError) and ("explicit upgrade required" in low or "upgrade_agent_store" in low):
+        return (
+            "STORE_UPGRADE_REQUIRED",
+            "Agent control store schema requires an explicit upgrade before opening.",
+            "Stop the host, run 'dispatcher-agents doctor --json', and run 'dispatcher-agents upgrade-state-dir --state-dir <DIR>'.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, ValueError) and ("agent control schema" in low or "knowledge schema" in low or "knowledge store" in low):
+        return (
+            "STORE_SCHEMA_INCOMPATIBLE",
+            "State directory contains an incompatible or incomplete control or knowledge store schema.",
+            "Run 'dispatcher-agents doctor --json' to inspect component schema versions.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, TimeoutError):
+        return (
+            "STARTUP_TIMEOUT",
+            "Agent host startup or storage operation timed out.",
+            "Check for stale locks or SQLite contention and run 'dispatcher-agents doctor --json'.",
+            {"exception_type": exc_name},
+        )
+    if isinstance(exc, OSError):
+        details = {"exception_type": exc_name}
+        if exc.errno is not None:
+            details["errno"] = exc.errno
+        return (
+            "IO_ERROR",
+            f"Filesystem I/O error occurred ({exc_name}).",
+            "Verify directory path, permissions, and available disk space.",
+            details,
+        )
+    return (
+        "STARTUP_FAILED",
+        f"Agent host operation failed ({exc_name}).",
+        "Run 'dispatcher-agents doctor --json' to inspect configuration and state directory diagnostics.",
+        {"exception_type": exc_name},
+    )
 
 
 def _execute_run(args, *, adapter=None):
@@ -255,99 +408,112 @@ def _execute_run(args, *, adapter=None):
         )
         return 2
 
-    with ExitStack() as stack:
-        if args.ephemeral:
-            ephemeral_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="dispatcher-agents-"))
-            os.chmod(ephemeral_dir, 0o700)
-            state_dir = Path(ephemeral_dir)
-        else:
-            state_dir = Path(args.state_dir).absolute()
-
-        app = AgentApp(
-            spec,
-            state_dir=state_dir,
-            adapter=effective_adapter,
-            base_dir=base_dir,
-            preflight=False,
-        )
-        inv = None
-        exit_code = None
-        try:
-            app.start()
-            inv = app.invoke(target_agent, prompt, request_id=args.request_id)
-            output = inv.wait(timeout=args.timeout)
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "ok": True,
-                            "agent": target_agent,
-                            "invocation_id": inv.invocation_id,
-                            "run_id": inv.run.run_id,
-                            "output": output,
-                        },
-                        ensure_ascii=False,
-                    )
-                )
+    try:
+        with ExitStack() as stack:
+            if args.ephemeral:
+                ephemeral_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="dispatcher-agents-"))
+                os.chmod(ephemeral_dir, 0o700)
+                state_dir = Path(ephemeral_dir)
             else:
-                if isinstance(output, str):
-                    print(output)
-                else:
-                    print(json.dumps(output, ensure_ascii=False))
-            exit_code = 0
-            return 0
-        except AgentExecutionError as exc:
-            _emit_run_error(
-                args,
-                code="EXECUTION_FAILED",
-                message=str(exc),
-                details={
-                    "invocation_id": None if inv is None else inv.invocation_id,
-                    "state": exc.snapshot.get("state"),
-                    "completion_state": exc.completion_state,
-                },
+                state_dir = Path(args.state_dir).absolute()
+
+            app = AgentApp(
+                spec,
+                state_dir=state_dir,
+                adapter=effective_adapter,
+                base_dir=base_dir,
+                preflight=False,
             )
-            exit_code = 3
-            return 3
-        except TimeoutError as exc:
-            if inv is not None:
-                try:
-                    inv.cancel()
-                except Exception:
-                    pass
-            _emit_run_error(
-                args,
-                code="TIMEOUT",
-                message=str(exc),
-                details={"invocation_id": None if inv is None else inv.invocation_id},
-            )
-            exit_code = 4
-            return 4
-        except KeyboardInterrupt:
-            if inv is not None:
-                try:
-                    inv.cancel()
-                except Exception:
-                    pass
-            _emit_run_error(
-                args,
-                code="INTERRUPTED",
-                message="interrupted; invocation cancellation requested",
-                details={"invocation_id": None if inv is None else inv.invocation_id},
-            )
-            exit_code = 130
-            return 130
-        finally:
+            inv = None
+            exit_code = None
+            pending_output = None
+            pending_error = None
             try:
-                app.close()
-            except Exception as close_exc:
-                if exit_code in (4, 130):
+                app.start()
+                inv = app.invoke(target_agent, prompt, request_id=args.request_id)
+                output = inv.wait(timeout=args.timeout)
+                pending_output = (inv.invocation_id, inv.run.run_id, output)
+                exit_code = 0
+            except AgentExecutionError as exc:
+                pending_error = (
+                    "EXECUTION_FAILED",
+                    str(exc),
+                    {
+                        "invocation_id": None if inv is None else inv.invocation_id,
+                        "state": exc.snapshot.get("state"),
+                        "completion_state": exc.completion_state,
+                    },
+                )
+                exit_code = 3
+            except TimeoutError as exc:
+                if inv is not None:
+                    try:
+                        inv.cancel()
+                    except Exception:
+                        pass
+                pending_error = (
+                    "TIMEOUT",
+                    str(exc),
+                    {"invocation_id": None if inv is None else inv.invocation_id},
+                )
+                exit_code = 4
+            except KeyboardInterrupt:
+                if inv is not None:
+                    try:
+                        inv.cancel()
+                    except Exception:
+                        pass
+                pending_error = (
+                    "INTERRUPTED",
+                    "interrupted; invocation cancellation requested",
+                    {"invocation_id": None if inv is None else inv.invocation_id},
+                )
+                exit_code = 130
+            finally:
+                try:
+                    app.close()
+                except Exception as close_exc:
+                    if exit_code in (4, 130):
+                        if pending_error is not None:
+                            err_code, err_msg, err_details = pending_error
+                            err_details = {**err_details, "cleanup_incomplete": True}
+                            pending_error = (err_code, err_msg, err_details)
+                        if not args.json:
+                            print(
+                                f"warning: host cleanup incomplete after interrupt/timeout: {type(close_exc).__name__}: {close_exc}",
+                                file=sys.stderr,
+                            )
+                    else:
+                        raise
+            if exit_code == 0 and pending_output is not None:
+                inv_id, run_id, output = pending_output
+                if args.json:
                     print(
-                        f"warning: host cleanup incomplete after interrupt/timeout: {type(close_exc).__name__}: {close_exc}",
-                        file=sys.stderr,
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "agent": target_agent,
+                                "invocation_id": inv_id,
+                                "run_id": run_id,
+                                "output": output,
+                            },
+                            ensure_ascii=False,
+                        )
                     )
                 else:
-                    raise
+                    if isinstance(output, str):
+                        print(output)
+                    else:
+                        print(json.dumps(output, ensure_ascii=False))
+                return 0
+            assert exit_code is not None and pending_error is not None
+            err_code, err_msg, err_details = pending_error
+            _emit_run_error(args, code=err_code, message=err_msg, details=err_details)
+            return exit_code
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        code, msg, help_text, details = classify_cli_error(exc)
+        _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
+        return 2
 
 
 def _execute_doctor(args, *, adapter=None):
@@ -358,19 +524,25 @@ def _execute_doctor(args, *, adapter=None):
             allow_internal_calls=args.allow_internal_calls,
         )
     except AgentConfigurationError as exc:
-        _emit_run_error(args, code="CFG_INVALID", message=str(exc))
+        code, msg, help_text, details = classify_cli_error(exc)
+        _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
         return 2
     base_dir = Path(args.file).absolute().parent if args.file else Path.cwd()
-    diagnostics = run_preflight(
-        spec,
-        state_dir=Path(args.state_dir).absolute(),
-        base_dir=base_dir,
-        adapter=adapter,
-        opencode_binary=args.opencode,
-        check_env=True,
-        check_state_dir=True,
-        target_agent=args.agent,
-    )
+    try:
+        diagnostics = run_preflight(
+            spec,
+            state_dir=Path(args.state_dir).absolute(),
+            base_dir=base_dir,
+            adapter=adapter,
+            opencode_binary=args.opencode,
+            check_env=True,
+            check_state_dir=True,
+            target_agent=args.agent,
+        )
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        code, msg, help_text, details = classify_cli_error(exc)
+        _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
+        return 2
     has_errors = any(item.severity == "error" for item in diagnostics)
     if args.json:
         print(
@@ -422,6 +594,7 @@ def main(argv=None):
     validate.add_argument('--opencode', default='opencode', help='Path or name of opencode executable for --env checks')
     validate.add_argument('--state-dir', help='Optional state directory to inspect with --env')
     validate.add_argument('--allow-internal-calls', action='store_true', help="Validate with internal calls enabled")
+    validate.add_argument('--json', action='store_true', help='Emit machine-readable JSON output')
 
     config = commands.add_parser('config', help='Inspect configuration')
     inspection = config.add_subparsers(dest='inspection', required=True)
@@ -431,15 +604,25 @@ def main(argv=None):
     upgrade = commands.add_parser('upgrade-service-store', help='Explicitly upgrade a stopped host service sidecar')
     upgrade.add_argument('--state-dir', required=True)
     upgrade.add_argument('--from-version', type=int, choices=(2, 3), required=True)
+    upgrade.add_argument('--json', action='store_true', help='Emit machine-readable JSON diagnostics on failure')
     agent_upgrade = commands.add_parser('upgrade-agent-store', help='Explicitly upgrade a stopped host agent control store')
-    agent_upgrade.add_argument('--state-dir', required=True)
+    agent_upgrade_target = agent_upgrade.add_mutually_exclusive_group(required=True)
+    agent_upgrade_target.add_argument('--state-dir')
+    agent_upgrade_target.add_argument('--control-file', help='Path to a control.sqlite3 file')
     agent_upgrade.add_argument('--from-version', type=int, choices=(1,), default=1)
+    agent_upgrade.add_argument('--detached', action='store_true', help='Explicitly upgrade an offline standalone control file outside any managed state directory')
+    agent_upgrade.add_argument('--json', action='store_true', help='Emit machine-readable JSON diagnostics on failure')
+    state_upgrade = commands.add_parser('upgrade-state-dir', help='Explicitly upgrade all supported stores in a stopped host state directory')
+    state_upgrade.add_argument('--state-dir', required=True)
+    state_upgrade.add_argument('--json', action='store_true', help='Emit machine-readable JSON diagnostics on failure')
     dependency_upgrade = commands.add_parser('upgrade-dependency-store', help='Explicitly upgrade a stopped host dependency sidecar')
     dependency_upgrade.add_argument('--state-dir', required=True)
     dependency_upgrade.add_argument('--from-version', type=int, choices=(1,), required=True)
+    dependency_upgrade.add_argument('--json', action='store_true', help='Emit machine-readable JSON diagnostics on failure')
     dependency_inspect = commands.add_parser('inspect-dependency-store', help='Read dependency upgrade state without starting a host',
         description='Inspect one read-only snapshot; schema initialization and selected consistency checks do not establish comprehensive health or prove the host is stopped.')
     dependency_inspect.add_argument('--state-dir', required=True)
+    dependency_inspect.add_argument('--json', action='store_true', help='Emit machine-readable JSON diagnostics on failure')
     serve = commands.add_parser('serve', help='Run a foreground local Agent host')
     serve.add_argument('path')
     serve.add_argument('--state-dir', required=True)
@@ -495,7 +678,18 @@ def main(argv=None):
             return 0
         if args.command == 'upgrade-agent-store':
             from .store import upgrade_agent_store
-            print(json.dumps(upgrade_agent_store(args.state_dir, from_version=args.from_version)))
+            if args.detached and args.control_file is None:
+                raise ValueError('--detached requires --control-file')
+            target_path = args.control_file if args.control_file is not None else args.state_dir
+            print(json.dumps(upgrade_agent_store(
+                target_path,
+                from_version=args.from_version,
+                allow_detached_file=args.detached,
+            )))
+            return 0
+        if args.command == 'upgrade-state-dir':
+            from .state_inspection import upgrade_agent_state_dir
+            print(json.dumps(upgrade_agent_state_dir(args.state_dir), ensure_ascii=False))
             return 0
         if args.command == 'upgrade-dependency-store':
             from .dependency_delivery import upgrade_dependency_store
@@ -506,7 +700,11 @@ def main(argv=None):
             try:
                 value = _inspect_dependency_store(args.state_dir)
             except DependencyDeliveryError as exc:
-                print(f'DependencyDeliveryError: {exc}', file=sys.stderr)
+                if getattr(args, 'json', False):
+                    code, msg, help_text, details = classify_cli_error(exc)
+                    _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
+                else:
+                    print(f'DependencyDeliveryError: {exc}', file=sys.stderr)
                 return 2
             print(json.dumps(value))
             return 0
@@ -526,8 +724,11 @@ def main(argv=None):
                 if any(item.severity == 'error' for item in diagnostics):
                     raise PreflightError(diagnostics)
                 value = spec.to_dict()
-                suffix = " Environment preflight passed." if args.env else " Runtime support is checked at invocation."
-                print(f"Valid schema {value['schema_version']}; {len(value['agents'])} agents.{suffix}")
+                if getattr(args, 'json', False):
+                    print(json.dumps({"ok": True, "schema_version": value["schema_version"], "agents": len(value["agents"]), "diagnostics": [item.to_dict() for item in diagnostics]}, ensure_ascii=False))
+                else:
+                    suffix = " Environment preflight passed." if args.env else " Runtime support is checked at invocation."
+                    print(f"Valid schema {value['schema_version']}; {len(value['agents'])} agents.{suffix}")
                 return 0
             if args.command == 'config':
                 print(json.dumps(spec.to_dict(), ensure_ascii=False, indent=2))
@@ -581,17 +782,28 @@ def main(argv=None):
         print(json.dumps(value, ensure_ascii=False))
         return 0
     except PreflightError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, 'json', False):
+            code, msg, help_text, details = classify_cli_error(exc)
+            _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     except AgentConfigurationError as exc:
-        if args.command in ('validate', 'config', 'run', 'doctor'):
+        if getattr(args, 'json', False):
+            code, msg, help_text, details = classify_cli_error(exc)
+            _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
+        elif args.command in ('validate', 'config', 'run', 'doctor'):
             print(str(exc), file=sys.stderr)
         else:
             print(type(exc).__name__, file=sys.stderr)
         return 2
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         # Never expose host configuration or provider credential values.
-        print(type(exc).__name__, file=sys.stderr)
+        if getattr(args, 'json', False):
+            code, msg, help_text, details = classify_cli_error(exc)
+            _emit_run_error(args, code=code, message=msg, help_text=help_text, details=details)
+        else:
+            print(type(exc).__name__, file=sys.stderr)
         return 2
 
 

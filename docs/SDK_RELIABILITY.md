@@ -112,7 +112,7 @@ adjacent continuation IDs. It does not construct an Orchestrator writer, load a
 whole Run or traverse filesystem catalogs. Same-store continuation keeps execution
 identity queryable without copying descriptors into each new segment.
 
-The reader targets the current Orchestrator schema 6 layout; older stores need
+The reader targets Orchestrator schemas 6 and 7; older stores need
 the documented explicit copy upgrade. Payload bytes, SQL work and elapsed
 time have explicit limits; content-object decoding participates in payload limits.
 The encoded-byte allowance is cumulative across roots and referenced objects,

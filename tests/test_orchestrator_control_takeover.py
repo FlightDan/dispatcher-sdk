@@ -1,7 +1,10 @@
 import json
 import time
 
-from test_external_projection_foundation import ExternalProjectionFoundationTests
+try:
+    from tests.test_external_projection_foundation import ExternalProjectionFoundationTests
+except ModuleNotFoundError:
+    from test_external_projection_foundation import ExternalProjectionFoundationTests
 from dispatcher_sdk.orchestrator import OrchestrationError
 
 

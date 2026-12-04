@@ -5,7 +5,10 @@ import threading
 import unittest
 
 from dispatcher_sdk.agents import AgentApp, ApplicationSpec, RuntimeResult
-from test_agents_coordination import tool
+try:
+    from tests.test_agents_coordination import tool
+except ModuleNotFoundError:
+    from test_agents_coordination import tool
 
 
 def content(result):

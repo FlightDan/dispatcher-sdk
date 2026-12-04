@@ -144,7 +144,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
         try:
             with patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=complete), \
                     patch.object(runtime.kernel, '_validate_result', side_effect=validate_result):
-                result = runtime.run_once(execution_id='job')
+                result = runtime.run_once()
             if mode == 'success':
                 self.assertEqual(result.state, 'succeeded')
                 self.assertEqual(len(unrelated_progress), 1)
@@ -200,7 +200,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
             return value
         try:
             with patch.object(runtime.kernel, '_capture_owned_return', side_effect=capture):
-                result = runtime.run_once(execution_id='job')
+                result = runtime.run_once()
             if mode == 'success':
                 self.assertEqual(result.state, 'succeeded')
             else:
@@ -271,7 +271,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
         try:
             with patch.object(runtime, '_complete_live_owned_candidate', side_effect=complete), \
                     patch.object(runtime.kernel, 'effect_ids_for_attempt', side_effect=effects):
-                result = runtime.run_once(execution_id='job')
+                result = runtime.run_once()
             self.assertEqual(len(holders), 1)
             if mode == 'success':
                 self.assertEqual(result.state, 'succeeded')
@@ -365,7 +365,7 @@ class OwnedCompletionContentionTests(unittest.TestCase):
         try:
             with patch.object(runtime.kernel, '_complete_owned_handler_result', side_effect=complete), \
                     patch.object(runtime.kernel, '_validate_result', side_effect=validate_result):
-                result = runtime.run_once(execution_id='job')
+                result = runtime.run_once()
             for thread in holders:
                 thread.join(10 if os.name == 'nt' else 2)
                 self.assertFalse(thread.is_alive())

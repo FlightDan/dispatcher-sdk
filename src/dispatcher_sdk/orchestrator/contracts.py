@@ -6,10 +6,11 @@ import hashlib
 import json
 from typing import Any
 
+from .._sqlite_errors import DispatcherError
 from ..execution_kernel import ExecutionCommandV2
 
 
-class OrchestrationError(ValueError):
+class OrchestrationError(DispatcherError, ValueError):
     """An operation violates a mechanical orchestration invariant."""
 
 

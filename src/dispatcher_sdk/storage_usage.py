@@ -90,8 +90,10 @@ _PAYLOAD_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "kernel_effect_events": (("data_json", "effect_event_payloads"),),
     "settlement_records": (("evidence_json", "settlement_records"),),
     "settlement_notes": (("evidence_json", "settlement_notes"),),
-    "obs_events": (("details_json", "observation_events"),),
+    "obs_events": (("payload", "observation_events"), ("details_json", "observation_events")),
+    "obs_sources": (("tails_json", "observation_tails"), ("metrics_json", "observation_metrics")),
     "obs_tails": (("tails_json", "observation_tails"),),
+    "obs_outbox": (("payload", "observation_outbox"), ("last_error", "observation_errors")),
     "notification_inbox_messages": (
         ("payload", "inbox_payloads"), ("last_error", "inbox_errors"),
         ("settlement", "inbox_settlements"),

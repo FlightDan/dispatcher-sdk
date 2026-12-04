@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 import weakref
 
+from ._sqlite_errors import DispatcherError
 from .durability import configure_sqlite_connection
 from .storage_connection import SQLiteWALPool
 
@@ -26,7 +27,7 @@ _MAX_RESERVATIONS = 10_000
 _MAX_IMPORT_BYTES = 1_048_576
 
 
-class BudgetError(RuntimeError):
+class BudgetError(DispatcherError, RuntimeError):
     """A budget operation is invalid or cannot safely proceed."""
 
 

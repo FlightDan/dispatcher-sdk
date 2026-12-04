@@ -312,6 +312,10 @@ class ObservationJournal:
         if not self.writer:
             raise ObservationError("read-only observation journal cannot initialize")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(self.path.parent / ".sdk-snapshot-readonly"):
+            raise PermissionError("authenticated snapshot requires explicit activation; SDK writers are disabled")
+        from ..storage_connection import _assert_not_retired
+        _assert_not_retired(self.path)
         try:
             zero_file = (
                 (not self.path.exists() or os.path.getsize(self.path) == 0)
@@ -347,6 +351,7 @@ class ObservationJournal:
 
             if zero_file:
                 connection.execute("PRAGMA synchronous=0")
+                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 _create_journal_tables()
                 _ensure_wal(empty_db=False)
                 connection.execute(f"PRAGMA synchronous={2 if self.durability == 'full' else 1}")
@@ -376,6 +381,10 @@ class ObservationJournal:
                      _connection: sqlite3.Connection | None = None) -> Iterator[tuple[sqlite3.Connection, float]]:
         if not self.writer:
             raise ObservationError("read-only observation journal cannot write")
+        if os.path.lexists(self.path.parent / ".sdk-snapshot-readonly"):
+            raise PermissionError("authenticated snapshot requires explicit activation; SDK writers are disabled")
+        from ..storage_connection import _assert_not_retired
+        _assert_not_retired(self.path)
         duration = self.options.write_timeout if timeout_seconds is None else min(
             self.options.write_timeout, positive(timeout_seconds, "timeout_seconds"))
         deadline = time.monotonic() + duration

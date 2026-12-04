@@ -25,17 +25,20 @@ The core runtime depends only on the Python standard library and SQLite. It requ
 
 ## Installation
 
-Requires Python 3.10 or later.
+Requires Python 3.10 or later. Official releases are published as wheels on [GitHub Releases](https://github.com/FlightDan/dispatcher-sdk/releases) (PyPI publishing is not configured).
 
 ```sh
-# Install the zero-dependency core execution and orchestration engine
-pip install dispatcher-sdk
+# Install the zero-dependency core execution and orchestration engine from GitHub Releases
+python3 -m pip install https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl
 
 # Install optional YAML configuration support for declarative agents
-pip install "dispatcher-sdk[agents]"
+python3 -m pip install "dispatcher-sdk[agents] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"
+
+# Or install from a local source checkout
+python3 -m pip install -e ".[agents]"
 ```
 
-Running real model workloads with the default coding runtime requires an `opencode` executable on `PATH` and provider credentials in the host environment (such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). For remote sandbox execution, install the optional adapter with `pip install "dispatcher-sdk[opensandbox]"`.
+Running real model workloads with the default coding runtime requires an `opencode` executable on `PATH` and provider credentials in the host environment (such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). For remote sandbox execution, install the optional adapter with `python3 -m pip install "dispatcher-sdk[opensandbox] @ https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.8.3/dispatcher_sdk-0.8.3-py3-none-any.whl"`.
 
 ## Quick Start
 

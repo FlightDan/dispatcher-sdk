@@ -2,11 +2,11 @@
 
 [English](Storage-and-Recovery.md) | [简体中文](Storage-and-Recovery-zh-CN.md) | [首页](Home-zh-CN.md)
 
-v0.8.0 发布版使用 Kernel schema 19、Orchestrator schema 6 和 Settlement Journal schema 4（支持自 0.7.3 Kernel schema 12 复制升级）。打开或复制升级存储前，请先查看
+v0.8.3 发布版使用 Kernel schema 20、Orchestrator schema 7（同时支持在现有 schema 6 库上按传统非分块格式原地读写，保障 0.8.1 回退可读性）和 Settlement Journal schema 4（支持自 0.7.3 Kernel schema 12 及 0.8.1 Kernel schema 19 升级）。打开或复制升级存储前，请先查看
 [发布与验收状态](Improvement-Status-zh-CN.md)、[存储升级契约](../docs/STORAGE_AND_UPGRADES.md)和[存储保留与维护](../docs/STORAGE_RETENTION.md)。
 复制升级不会自动接入已有 Run，也不会隔离旧 writer。
 
-Kernel schema 19 在保留生命周期生产者责任和待写事件的同时新增 WAL 并发与预算采样回执元数据。宿主须可信地
+Kernel schema 20 在保留生命周期生产者责任和待写事件的同时包含 WAL 并发与预算采样回执元数据。宿主须可信地
 核验接收回执及生产者恢复；已持久化事件可以重放，持久化前丢失的事实仍是
 未知。宿主证明某执行代次的生产者确已静默，并保留所需证据后，可显式分批退役该代次，裁剪已投递事件、已关闭生产者及对应日志回执；其他元数据不在此清理范围内，详见
 [开发接入说明](https://github.com/FlightDan/dispatcher-sdk/blob/main/docs/SDK_DEVELOPMENT_INTEGRATION.md)。

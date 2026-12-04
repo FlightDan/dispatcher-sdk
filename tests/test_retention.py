@@ -339,55 +339,92 @@ class RetentionTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_cached_content_dag_keeps_descendants_reachable(self):
-        connection = sqlite3.connect(":memory:")
-        connection.row_factory = sqlite3.Row
-        try:
-            connection.execute(CONTENT_SCHEMA)
-            shared = "shared-value-" * 6_000
-            first_root = encode_value(connection, {"first": shared, "second": shared})
-            second_root = encode_value(connection, {"nested": {"value": shared}})
-            objects = {
-                row["digest"]: (row["encoded"], row["logical_bytes"])
-                for row in connection.execute(
-                    "SELECT digest,encoded,logical_bytes FROM sdk_content_objects"
-                )
+    def test_shared_chunked_content_across_runs_retains_shared_chunks_and_prunes_unreferenced(self):
+        shared_list = [f"shared-item-{i}" for i in range(2500)]
+        shared_dict = {f"shared-key-{i:04d}": i for i in range(1500)}
+        shared_payload = {"items": shared_list, "mapping": shared_dict}
+        ephemeral_payload = {"items": [f"old-item-{i}" for i in range(2500)]}
+        final_payload = {"items": [f"final-item-{i}" for i in range(2500)]}
+
+        with Orchestrator.open_sqlite(self.path, {}, max_application_state_bytes=None) as orchestrator:
+            orchestrator.create_run("run-a", command_id="create-a")
+            orchestrator.apply_operations(
+                "run-a", command_id="rev1", expected_revision=0, operations=[],
+                application_state=shared_payload,
+            )
+            orchestrator.apply_operations(
+                "run-a", command_id="rev2", expected_revision=1, operations=[],
+                application_state=ephemeral_payload,
+            )
+            orchestrator.apply_operations(
+                "run-a", command_id="rev3", expected_revision=2,
+                operations=[{"kind": "finish", "state": "succeeded"}],
+                application_state=final_payload,
+            )
+            orchestrator.create_run("run-b", command_id="create-b")
+            orchestrator.apply_operations(
+                "run-b", command_id="b-rev1", expected_revision=0, operations=[],
+                application_state=shared_payload,
+            )
+
+        with closing(sqlite3.connect(self.path)) as conn:
+            tags = {
+                json.loads(row[0])[0]
+                for row in conn.execute("SELECT encoded FROM sdk_content_objects")
             }
-            graph = retention_module._ContentGraph(connection, objects)
-            # Seed every cache entry as the planner does while validating even
-            # currently orphaned objects, then traverse retained roots.
-            for identity, (_, logical_bytes) in objects.items():
-                graph.walk(["ref", identity, logical_bytes], set())
+            self.assertIn("list_chunks", tags)
+            self.assertIn("dict_chunks", tags)
+            before_count = conn.execute("SELECT COUNT(*) FROM sdk_content_objects").fetchone()[0]
 
-            first = graph.references(first_root)
-            second = graph.references(second_root)
-            self.assertGreaterEqual(len(first), 2)
-            self.assertGreaterEqual(len(second), 2)
-            self.assertTrue(first & second)
-            self.assertEqual(graph.references(first_root), first)
-        finally:
-            connection.close()
+        policy = RetentionPolicy(history_revisions=1, command_receipts=0, decision_events=1)
+        plan = plan_retention(self.path, "run-a", policy)
+        self.assertTrue(plan["applicable"], plan)
+        self.assertGreater(len(plan["candidates"]["content_objects"]), 0)
+        with maintenance_lease(self.path, "tests", "retention-shared") as lease:
+            result = apply_retention(self.path, plan, lease=lease)
+        self.assertGreater(result["deleted"]["content_objects"], 0)
 
-    def test_content_graph_rejects_reference_chain_over_decoder_limit(self):
-        connection = sqlite3.connect(":memory:")
-        try:
-            connection.execute(CONTENT_SCHEMA)
+        with closing(sqlite3.connect(self.path)) as conn:
+            after_count = conn.execute("SELECT COUNT(*) FROM sdk_content_objects").fetchone()[0]
+            self.assertLess(after_count, before_count)
+
+        with Orchestrator.open_sqlite(self.path, {}, max_application_state_bytes=None) as orchestrator:
+            self.assertEqual(orchestrator.get_run("run-b")["application_state"], shared_payload)
+            self.assertEqual(orchestrator.get_run("run-a")["application_state"], final_payload)
+
+    def test_plan_retention_blocks_on_reference_chain_exceeding_max_depth(self):
+        self._build(states=[{"step": 1}, {"step": 2}, {"step": 3}])
+        with closing(sqlite3.connect(self.path)) as conn:
             logical_bytes = 4
             encoded = canonical(["null"])
             digest = _object_digest(encoded)
-            objects = {digest: (encoded, logical_bytes)}
+            conn.execute(
+                "INSERT OR IGNORE INTO sdk_content_objects(digest,encoded,logical_bytes) VALUES(?,?,?)",
+                (digest, encoded, logical_bytes),
+            )
             for _ in range(MAX_DEPTH):
                 encoded = canonical(["ref", digest, logical_bytes])
                 digest = _object_digest(encoded)
-                objects[digest] = (encoded, logical_bytes)
+                conn.execute(
+                    "INSERT OR IGNORE INTO sdk_content_objects(digest,encoded,logical_bytes) VALUES(?,?,?)",
+                    (digest, encoded, logical_bytes),
+                )
+            bad_root = CONTENT_PREFIX + canonical(["ref", digest, logical_bytes])
+            conn.execute(
+                "UPDATE sdk_run_history SET value=? WHERE run_id='run' AND section='root' AND item_key='application_state' AND revision=3",
+                (bad_root,),
+            )
+            conn.commit()
 
-            graph = retention_module._ContentGraph(connection, objects)
-            root = CONTENT_PREFIX + canonical(["ref", digest, logical_bytes])
-
-            with self.assertRaisesRegex(ContentIntegrityError, "reference depth"):
-                graph.references(root)
-        finally:
-            connection.close()
+        plan = plan_retention(self.path, "run", RetentionPolicy(history_revisions=1))
+        self.assertFalse(plan["applicable"])
+        self.assertTrue(
+            any("excessive reference depth" in blocker or "reference depth" in blocker for blocker in plan["blockers"]),
+            plan["blockers"],
+        )
+        with maintenance_lease(self.path, "tests", "retention-blocked") as lease:
+            with self.assertRaises(IncompleteRetentionPlan):
+                apply_retention(self.path, plan, lease=lease)
 
 
 if __name__ == "__main__":

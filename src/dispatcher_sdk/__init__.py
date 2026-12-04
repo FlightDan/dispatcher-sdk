@@ -3,7 +3,9 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ._sqlite_errors import DispatcherError
     from .agents.mount import MountedAgents
+    from .agents.supervision import SUPPORTED_ACTIONS, SUPPORTED_METRICS
     from .application import (
         DeploymentMismatchError,
         Dispatcher,
@@ -15,6 +17,8 @@ if TYPE_CHECKING:
     from .durability import Durability
     from .execution_kernel._registry import handler_isolation, sdk_handler
     from .execution_kernel.budget import BudgetEnvelope, DeadlineConstraint, ExecutionBudget
+    from .execution_kernel.contracts import RetryPolicy
+    from .execution_kernel.errors import HandlerExecutionError
     from .identity import (
         CapabilityVerdict,
         DurabilityObservation,
@@ -30,14 +34,20 @@ if TYPE_CHECKING:
         MAX_APPLICATION_STATE_BYTES,
         ApplicationStateTooLargeError,
         CommandReceiptExpired,
+        EventCursorExpired,
+        HistoryExpired,
+        RunDisposed,
     )
     from .retention import RetentionPolicy
 
 __all__ = [
+    "DispatcherError",
     "Dispatcher", "Task", "DeploymentMismatchError", "RecoveryRequiredError", "SubmissionConflictError",
     "ApplicationBudget", "BudgetError", "Durability", "RetentionPolicy",
-    "ApplicationStateTooLargeError", "CommandReceiptExpired", "MAX_APPLICATION_STATE_BYTES",
-    "sdk_handler", "handler_isolation", "MountedAgents",
+    "ApplicationStateTooLargeError", "CommandReceiptExpired", "EventCursorExpired",
+    "HistoryExpired", "RunDisposed", "MAX_APPLICATION_STATE_BYTES",
+    "RetryPolicy", "HandlerExecutionError",
+    "sdk_handler", "handler_isolation", "MountedAgents", "SUPPORTED_METRICS", "SUPPORTED_ACTIONS",
     "ExecutionActivity", "ManagedStallOptions", "ObservationOptions", "StallPolicy",
     "BudgetEnvelope", "ExecutionBudget", "DeadlineConstraint",
     "runtime_identity", "RuntimeIdentityReport", "ModuleIdentity", "StorageIdentity",
@@ -45,6 +55,7 @@ __all__ = [
 ]
 
 _LAZY_EXPORTS = {
+    "DispatcherError": "._sqlite_errors",
     "Dispatcher": ".application",
     "Task": ".application",
     "DeploymentMismatchError": ".application",
@@ -56,10 +67,17 @@ _LAZY_EXPORTS = {
     "RetentionPolicy": ".retention",
     "ApplicationStateTooLargeError": ".orchestrator.contracts",
     "CommandReceiptExpired": ".orchestrator.contracts",
+    "EventCursorExpired": ".orchestrator.contracts",
+    "HistoryExpired": ".orchestrator.contracts",
+    "RunDisposed": ".orchestrator.contracts",
     "MAX_APPLICATION_STATE_BYTES": ".orchestrator.contracts",
+    "RetryPolicy": ".execution_kernel.contracts",
+    "HandlerExecutionError": ".execution_kernel.errors",
     "sdk_handler": ".execution_kernel._registry",
     "handler_isolation": ".execution_kernel._registry",
     "MountedAgents": ".agents.mount",
+    "SUPPORTED_METRICS": ".agents.supervision",
+    "SUPPORTED_ACTIONS": ".agents.supervision",
     "ExecutionActivity": ".observability",
     "ManagedStallOptions": ".observability",
     "ObservationOptions": ".observability",

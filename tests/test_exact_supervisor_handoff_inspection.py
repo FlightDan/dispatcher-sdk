@@ -15,7 +15,10 @@ from dispatcher_sdk._inspection import InspectionBudget
 from dispatcher_sdk.execution_kernel.contracts import ExecutionLease
 from dispatcher_sdk.execution_kernel.settlement import SettlementJournal
 from dispatcher_sdk.observability.journal import ObservationJournal, inspect_execution
-import test_supervisor_outcome_handoff as fixture
+try:
+    from tests import test_supervisor_outcome_handoff as fixture
+except ModuleNotFoundError:
+    import test_supervisor_outcome_handoff as fixture
 from tests.test_execution_kernel_v2_sqlite import make_result
 
 

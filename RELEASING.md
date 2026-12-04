@@ -12,11 +12,14 @@ The workflow uses the repository's temporary GitHub token.
    four shards per Windows environment), each CI environment executes the
    functional/contract installed suite (`SDK_CI_SKIP_PERF_TESTS=1`), plus
    packaging, public/native acceptance, typing, docs, examples and six
-   independent restart consumers. Timing, high-contention and pressure
-   regression modules (`LOCAL_PERF_AND_CONTENTION_MODULES` in
-   `tests/_suite_shards.py`) remain enabled in default local `unittest` runs
-   (when `SDK_CI_SKIP_PERF_TESTS` is unset) and can be run directly on dedicated
-   local hardware via `python -m tests._suite_shards --run-perf`.
+   independent restart consumers. Repeatable functional correctness and
+   arbitration/recovery contract tests remain in the CI release gate; only
+   benchmark, scale-pressure, and opt-in real binary proxy E2E modules
+   (`LOCAL_PERF_AND_CONTENTION_MODULES` in `tests/_suite_shards.py`) are
+   excluded under `SDK_CI_SKIP_PERF_TESTS=1`. Those dedicated modules remain
+   enabled in default local `unittest` runs and can be executed directly on
+   dedicated local hardware with structured evidence output via
+   `python -m tests._suite_shards --run-perf --json-report perf-report.json`.
 3. Review the entire matrix's original logs, applicable skips and retained
    evidence. The Ubuntu x64 Python 3.12 primary shard exports its actual sdist
    and rebuilt, installed wheel as `candidate-packages-RUN_ID-attempt-RUN_ATTEMPT`

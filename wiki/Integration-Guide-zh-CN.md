@@ -51,7 +51,7 @@ v0.8.0 SDK 已提供接入接口；真实 ModPort 旧 Run 接入、宿主隔离�
 不能重新打开。
 
 恢复进度会持久化。进程重启后，Host 可以继续处理 prepared 或 committed 记录。
-已发布的 v0.8.0 使用 Orchestrator schema 6 与 Kernel schema 19。旧存储需要按存储指南支持的步骤预检并复制升级，
+已发布的 v0.8.3 使用 Orchestrator schema 7（并保持 schema 6 原地非分块兼容）与 Kernel schema 20。旧存储需要按存储指南支持的步骤预检并复制升级，
 不能直接当作当前写库打开。
 
 复用旧存储前先看[存储与升级](../docs/STORAGE_AND_UPGRADES.md)：

@@ -339,7 +339,7 @@ def main():
         expected = Path(args.expected_site_packages).resolve(strict=True)
         module = Path(dispatcher_sdk.__file__).resolve()
         sdk_version = version('dispatcher-sdk')
-        if not expected.is_dir() or not module.is_relative_to(expected) or sdk_version != '0.8.2':
+        if not expected.is_dir() or not module.is_relative_to(expected) or sdk_version != '0.8.3':
             raise RuntimeError('unexpected installed SDK')
         report['installed_origin'] = {'module': str(module), 'version': sdk_version, 'interpreter': sys.executable}
         control = load('budget_control', 'verify_agent_control.py')

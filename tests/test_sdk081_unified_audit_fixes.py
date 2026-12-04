@@ -245,7 +245,7 @@ class SDK081UnifiedAuditFixesTests(unittest.TestCase):
                 orch.close()
             inspection = inspect_legacy_execution_page(app_path, kernel_path, "cross-1")
             self.assertEqual(inspection["run"]["run_id"], "cross-1")
-            self.assertEqual(inspection["orchestrator_schema"], 6)
+            self.assertEqual(inspection["orchestrator_schema"], 7)
             self.assertEqual(inspection["kernel_schema"], 20)
 
             def _noop(payload, context):

@@ -214,17 +214,32 @@ class FileTools:
         finally:
             os.close(root_fd)
 
+    _MAX_READ_BYTES = 16 * 1024 * 1024
+
     def read(self, path: str) -> str:
         root, parts = self._resolve(path, False)
         if not parts:
             raise IsADirectoryError(path)
+        if root == self._workspace and len(parts) == 1 and parts[0].lower() == ".sdk-workspace-id":
+            raise PermissionError(".sdk-workspace-id is reserved for SDK workspace identity")
         fd = self._open_path(root, parts, os.O_RDONLY | os.O_NONBLOCK)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise ValueError("only regular files can be read")
-            with os.fdopen(fd, 'r', encoding='utf-8') as stream:
-                fd = -1
-                return stream.read()
+            if st.st_size > self._MAX_READ_BYTES:
+                raise ValueError("file exceeds maximum readable size")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                piece = os.read(fd, min(65536, self._MAX_READ_BYTES - total + 1))
+                if not piece:
+                    break
+                total += len(piece)
+                if total > self._MAX_READ_BYTES:
+                    raise ValueError("file exceeds maximum readable size")
+                chunks.append(piece)
+            return b"".join(chunks).decode("utf-8")
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -233,7 +248,7 @@ class FileTools:
         root, parts = self._resolve(path, False)
         fd = self._open_path(root, parts, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            return [name for name in sorted(os.listdir(fd)) if name != ".sdk-workspace-id"]
+            return [name for name in sorted(os.listdir(fd)) if name.lower() != ".sdk-workspace-id"]
         finally:
             os.close(fd)
 
@@ -243,7 +258,7 @@ class FileTools:
         root, parts = self._resolve(path, True)
         if not parts:
             raise IsADirectoryError(path)
-        if parts == (".sdk-workspace-id",):
+        if len(parts) == 1 and parts[0].lower() == ".sdk-workspace-id":
             raise PermissionError(".sdk-workspace-id is reserved for SDK workspace identity")
         # Open without truncation so non-regular files can be rejected before
         # mutation. The exclusive create and existing-file open are each

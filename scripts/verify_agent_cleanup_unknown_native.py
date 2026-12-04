@@ -37,7 +37,7 @@ def installed(expected):
     import dispatcher_sdk
     from importlib.metadata import version
     origin = Path(dispatcher_sdk.__file__).resolve()
-    if not origin.is_relative_to(Path(expected).resolve()) or version('dispatcher-sdk') != '0.8.2':
+    if not origin.is_relative_to(Path(expected).resolve()) or version('dispatcher-sdk') != '0.8.3':
         raise RuntimeError('unexpected installed SDK')
     return {'module': str(origin), 'version': version('dispatcher-sdk'), 'interpreter': sys.executable}
 

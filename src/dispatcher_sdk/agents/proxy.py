@@ -16,6 +16,7 @@ import time
 from urllib.parse import urlsplit
 
 _MAX_BODY = 16 * 1024 * 1024
+_STDLIB_SOCKET_ACCEPT = socket.socket.accept
 
 
 class ProxyCleanupUnknownError(RuntimeError):
@@ -92,10 +93,26 @@ class _OwnedServer(ThreadingHTTPServer):
 
     def get_request(self):
         # Keep an uncertain acquisition visible even if interrupted between
-        # accept() and publishing the returned socket.
+        # accept() and publishing the returned socket, while rolling back
+        # _accept_pending when the accept syscall itself fails with OSError.
         with self.owner._condition:
+            if self.owner._closed:
+                raise OSError('proxy closed')
             self.owner._accept_pending = True
-        request, address = super().get_request()
+        if socket.socket.accept is not _STDLIB_SOCKET_ACCEPT:
+            request, address = super().get_request()
+        else:
+            try:
+                fd, address = self.socket._accept()
+            except OSError:
+                with self.owner._condition:
+                    self.owner._accept_pending = False
+                    self.owner._condition.notify_all()
+                raise
+            request = socket.socket(self.socket.family, self.socket.type,
+                                    self.socket.proto, fileno=fd)
+            if socket.getdefaulttimeout() is None and self.socket.gettimeout():
+                request.setblocking(True)
         with self.owner._condition:
             self.owner._requests.add(request)
             self.owner._accept_pending = False

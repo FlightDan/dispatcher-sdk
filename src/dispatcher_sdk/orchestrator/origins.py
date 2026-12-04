@@ -19,7 +19,7 @@ from ..content import (
 )
 from ..execution_kernel import ExecutionCommandV2
 from ..storage import _read_only
-from .store import ORCHESTRATOR_SCHEMA_VERSION
+from .store import ORCHESTRATOR_SCHEMA_VERSION, SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS
 
 
 DEFAULT_MAX_PAYLOAD_BYTES = 1024 * 1024
@@ -163,8 +163,10 @@ def _validate_schema(connection: sqlite3.Connection) -> dict[tuple[str, tuple[st
     marker = connection.execute(
         "SELECT component,version FROM sdk_schema_meta"
     ).fetchall()
-    if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", ORCHESTRATOR_SCHEMA_VERSION):
+    if (len(marker) != 1 or marker[0][0] != "orchestrator"
+            or marker[0][1] not in SUPPORTED_ORCHESTRATOR_SCHEMA_VERSIONS):
         raise ValueError("unsupported orchestrator schema")
+    schema_version = int(marker[0][1])
     for table, required in _REQUIRED_COLUMNS.items():
         columns = {
             str(row[1])
@@ -185,7 +187,7 @@ def _validate_schema(connection: sqlite3.Connection) -> dict[tuple[str, tuple[st
         ("sdk_disposed_runs", ("run_id",), True),
         ("sdk_content_objects", ("digest",), True),
     )
-    return {
+    return schema_version, {
         (table, columns): _index_for(connection, table, columns, unique=unique)
         for table, columns, unique in specifications
     }
@@ -354,8 +356,7 @@ def inspect_execution_origin(
             connection.set_progress_handler(check_budget, 1)
             connection.execute("BEGIN")
             try:
-                indexes = _validate_schema(connection)
-                schema_version = ORCHESTRATOR_SCHEMA_VERSION
+                schema_version, indexes = _validate_schema(connection)
             except ValueError:
                 return _empty_report(
                     source, lookup_kind, lookup_id, status="incomplete",
@@ -373,7 +374,7 @@ def inspect_execution_origin(
             ):
                 return _empty_report(
                     source, lookup_kind, lookup_id, status="incomplete",
-                    reason_codes=("source_identity_missing",), schema_version=ORCHESTRATOR_SCHEMA_VERSION,
+                    reason_codes=("source_identity_missing",), schema_version=schema_version,
                     execution_id=execution_id, result_id=result_id,
                 )
             store_id, store_incarnation = identity[0], identity[1]
@@ -390,7 +391,7 @@ def inspect_execution_origin(
                     return _empty_report(
                         source, lookup_kind, lookup_id, status="not_found",
                         reason_codes=("result_not_found_in_supplied_store",),
-                        schema_version=ORCHESTRATOR_SCHEMA_VERSION, store_id=store_id,
+                        schema_version=schema_version, store_id=store_id,
                         store_incarnation=store_incarnation, result_id=lookup_id,
                     )
                 result_id = str(result_row[0])
@@ -420,7 +421,7 @@ def inspect_execution_origin(
                 )
                 return _empty_report(
                     source, lookup_kind, lookup_id, status=status,
-                    reason_codes=(reason,), schema_version=ORCHESTRATOR_SCHEMA_VERSION, store_id=store_id,
+                    reason_codes=(reason,), schema_version=schema_version, store_id=store_id,
                     store_incarnation=store_incarnation,
                     execution_id=execution_id, result_id=result_id,
                 )
@@ -434,7 +435,7 @@ def inspect_execution_origin(
             ):
                 return _empty_report(
                     source, lookup_kind, lookup_id, status="incomplete",
-                    reason_codes=("execution_registration_invalid",), schema_version=ORCHESTRATOR_SCHEMA_VERSION,
+                    reason_codes=("execution_registration_invalid",), schema_version=schema_version,
                     store_id=store_id, store_incarnation=store_incarnation,
                     execution_id=execution_id, result_id=result_id,
                 )
@@ -446,7 +447,7 @@ def inspect_execution_origin(
             ).fetchone() is not None:
                 partial = _empty_report(
                     source, lookup_kind, lookup_id, status="incomplete",
-                    reason_codes=("origin_run_disposed",), schema_version=ORCHESTRATOR_SCHEMA_VERSION,
+                    reason_codes=("origin_run_disposed",), schema_version=schema_version,
                     store_id=store_id, store_incarnation=store_incarnation,
                     execution_id=execution_id, result_id=result_id,
                 )
@@ -460,7 +461,7 @@ def inspect_execution_origin(
             ).fetchone() is None:
                 partial = _empty_report(
                     source, lookup_kind, lookup_id, status="incomplete",
-                    reason_codes=("origin_run_unknown",), schema_version=ORCHESTRATOR_SCHEMA_VERSION,
+                    reason_codes=("origin_run_unknown",), schema_version=schema_version,
                     store_id=store_id, store_incarnation=store_incarnation,
                     execution_id=execution_id, result_id=result_id,
                 )
@@ -495,7 +496,7 @@ def inspect_execution_origin(
             if missing:
                 partial = _empty_report(
                     source, lookup_kind, lookup_id, status="incomplete",
-                    reason_codes=tuple(missing), schema_version=ORCHESTRATOR_SCHEMA_VERSION, store_id=store_id,
+                    reason_codes=tuple(missing), schema_version=schema_version, store_id=store_id,
                     store_incarnation=store_incarnation,
                     execution_id=execution_id, result_id=result_id,
                 )
@@ -591,7 +592,7 @@ def inspect_execution_origin(
                 source_scope="supplied_store",
                 store_id=store_id,
                 store_incarnation=store_incarnation,
-                schema_version=ORCHESTRATOR_SCHEMA_VERSION,
+                schema_version=schema_version,
                 lookup_kind=lookup_kind,
                 lookup_id=lookup_id,
                 execution_id=execution_id,

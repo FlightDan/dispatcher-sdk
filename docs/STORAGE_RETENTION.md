@@ -1,6 +1,8 @@
 # Storage retention and maintenance APIs
 
-These APIs ship in the `0.8.2` release. New Orchestrator stores use schema 6,
+These APIs ship in the `0.8.3` release. New Orchestrator stores use schema 7
+(while existing schema 6 stores remain readable and writable in-place with
+legacy non-chunked content encoding until explicitly upgraded to schema 7),
 Kernel stores use schema 20, and Agent control stores use schema 2;
 Kernel commands/results remain protocol V2.
 Settlement Journal schema 4 supports separate, explicit lifecycle receipt
@@ -96,20 +98,21 @@ with maintenance_lease("upgraded.db", "operator", "compact", lease_seconds=600) 
     compacted = compact_database("upgraded.db", "compacted.db", lease)
 ```
 
-`upgrade_storage` accepts exact supported Orchestrator schemas 2 and 3. Schema 2
+`upgrade_storage` accepts exact supported Orchestrator schemas 2, 3, 4, 5, and 6
+(upgrading to schema 7). Schema 2
 must include its recovery tables; use the documented legacy preparation step
 when needed. It copies committed WAL contents, converts values in bounded
 row batches, verifies logical equality and the target schema, then flushes and
 publishes a new file without overwriting any existing destination. Other
 compatible components in that SQLite file are preserved; supported Kernel
-schemas 2/3/4/5 are explicitly upgraded to 6. Standalone Kernel schemas 2/3/4/5 are
-also supported. External observation, settlement and cleanup journals are not
-copied or rebound, and original bindings and unresolved work remain owned by the
-original deployment. Copying a store does not by itself adopt an existing Run
-into managed control. Unknown legacy retention
-timestamps are not invented.
+schemas 2 through 19 are explicitly upgraded to 20. Standalone Kernel schemas
+2 through 19 are also supported. External observation, settlement and cleanup
+journals are not copied or rebound, and original bindings and unresolved work
+remain owned by the original deployment. Copying a store does not by itself
+adopt an existing Run into managed control. Unknown legacy retention timestamps
+are not invented.
 
-`compact_database` accepts current Orchestrator schema 6 and compacts a private copy. Sequence high
+`compact_database` accepts Orchestrator schemas 6 and 7 and compacts a private copy while preserving the source Orchestrator schema (`6 -> 6`, `7 -> 7`). Sequence high
 watermarks survive deletion of tail rows and compaction. Both functions require
 a real, active lease and perform a conservative free-space precheck. They leave
 the source in place and do not perform an application deployment cutover.

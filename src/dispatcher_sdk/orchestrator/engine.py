@@ -13,11 +13,18 @@ import weakref
 from ..durability import Durability, validate_durability
 from ..content import decode_value, encode_value
 from ..storage_connection import SQLiteWALPool, connect as storage_connect
-from .contracts import (ApplicationStateTooLargeError, MAX_APPLICATION_STATE_BYTES,
+from .contracts import (ApplicationStateTooLargeError, CommandReceiptExpired, MAX_APPLICATION_STATE_BYTES,
                         RevisionConflict, OrchestrationError, _top_state_keys, canonical, clone,
                         digest, identifier, integer, validate_operation)
 from .reducer import reduce_operation
-from .store import SCHEMA, LEGACY_SCHEMA, StoreMixin, execute_schema
+from .store import (
+    SCHEMA,
+    LEGACY_SCHEMA,
+    StoreMixin,
+    _expected_orchestrator_schema_objects,
+    execute_schema,
+    install_v7,
+)
 from .transport import TransportMixin
 from .results import ResultsMixin
 from .notifications import NotificationsMixin
@@ -122,15 +129,25 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         if projection_verifier is not None and not callable(projection_verifier):
             raise TypeError("projection_verifier must be callable")
         self.projection_verifier = projection_verifier
+        self._store_initialized = False
+        self_ref = weakref.ref(self)
+
+        def _validate_reopened_writer(conn: sqlite3.Connection) -> None:
+            owner = self_ref()
+            if owner is not None and getattr(owner, "_store_initialized", False):
+                owner._validate_existing_store(conn)
+
         self._pool = SQLiteWALPool(
             self.db_path,
             durability=self.durability,
             timeout=30.0,
             use_participant=True,
             auto_vacuum_incremental=True,
+            on_open_writer=_validate_reopened_writer,
         )
         try:
             self._initialize_store()
+            self._store_initialized = True
         except BaseException:
             self._pool.close()
             raise
@@ -172,20 +189,29 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                 self.runtime.close()
 
     @classmethod
-    def upgrade_schema(cls, path, *, durability: Durability = "full") -> dict:
-        """Explicitly add recovery tables to an existing orchestrator v2 store.
+    def upgrade_schema(cls, path, *, from_version: int = 2, durability: Durability = "full", lease: Any = None) -> dict:
+        """Explicitly upgrade an existing declared Orchestrator store in place.
 
-        The operation is idempotent and never recreates or rewrites Run history.
-        Older binaries continue to reject the upgraded store because the exact
-        schema now contains recovery coordination objects.
+        Supports ``from_version=2`` (adding recovery tables to a v2 store) and
+        ``from_version=6`` (advancing a validated v6 store to schema v7).
+        The operation never recreates or rewrites Run history.
         """
+        if type(from_version) is not int or from_version not in (2, 6):
+            raise OrchestrationError("upgrade_schema supports from_version 2 or 6")
         if str(path) == ":memory:":
             raise OrchestrationError("schema upgrade requires a durable SQLite file")
         from ..durability import configure_sqlite_connection
         database = str(Path(path).resolve())
         if not Path(database).exists():
             raise OrchestrationError("cannot upgrade a missing orchestration database")
-        connection = storage_connect(database, timeout=30)
+        if lease is not None:
+            from ..maintenance import Lease
+            if not isinstance(lease, Lease):
+                raise TypeError("lease must be a maintenance Lease")
+            lease.check(Path(database))
+            connection = sqlite3.connect(database, timeout=30)
+        else:
+            connection = storage_connect(database, timeout=30)
         try:
             connection.row_factory = sqlite3.Row
             configure_sqlite_connection(connection, database, durability=durability)
@@ -195,6 +221,36 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                     "SELECT component,version FROM sdk_schema_meta").fetchall()
             except sqlite3.DatabaseError as error:
                 raise OrchestrationError("database has no declared orchestrator schema") from error
+            if from_version == 6:
+                if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", 6):
+                    raise OrchestrationError("only a declared orchestrator schema v6 can be upgraded to v7")
+                if cls._schema_objects(connection) != _expected_orchestrator_schema_objects(6):
+                    raise OrchestrationError("orchestration v6 schema differs from its declared version")
+                identity = connection.execute(
+                    "SELECT store_id,incarnation FROM sdk_storage_identity WHERE singleton=1"
+                ).fetchone()
+                clock = connection.execute(
+                    "SELECT mutation FROM sdk_storage_clock WHERE singleton=1"
+                ).fetchone()
+                if (identity is None or any(type(value) is not str or not value for value in identity)
+                        or clock is None or type(clock[0]) is not int or clock[0] < 0):
+                    raise OrchestrationError("orchestration storage identity or mutation clock is missing or damaged")
+                install_v7(connection)
+                if cls._schema_objects(connection) != _expected_orchestrator_schema_objects(7):
+                    raise OrchestrationError("orchestration v7 schema verification failed")
+                if lease is not None:
+                    lease.check(Path(database))
+                connection.commit()
+                return {
+                    "path": database,
+                    "from_version": 6,
+                    "version": 7,
+                    "source_version": 6,
+                    "target_version": 7,
+                    "from_schema": 6,
+                    "to_schema": 7,
+                    "run_history_preserved": True,
+                }
             if len(marker) != 1 or tuple(marker[0]) != ("orchestrator", 2):
                 raise OrchestrationError("only a declared orchestrator schema v2 can be upgraded")
             execute_schema(connection, LEGACY_SCHEMA)
@@ -250,12 +306,14 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         min_age_seconds: float = 5.0,
         batch_limit: int = 256,
         inbox: Any = None,
+        prune_inbox_sources: tuple[str, ...] | None = None,
     ) -> int:
         """Execute bounded Tier-1 transport pruning and opt-in Tier-2 sliding-window retention."""
         total, _ = self._prune_idle_with_status(
             min_age_seconds=min_age_seconds,
             batch_limit=batch_limit,
             inbox=inbox,
+            prune_inbox_sources=prune_inbox_sources,
         )
         return total
 
@@ -265,6 +323,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         min_age_seconds: float = 5.0,
         batch_limit: int = 256,
         inbox: Any = None,
+        prune_inbox_sources: tuple[str, ...] | None = None,
     ) -> tuple[int, bool]:
         """Run Tier-1/Tier-2 idle pruning and return ``(deleted_count, all_clean)``."""
         from ..retention import (
@@ -278,6 +337,7 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             inbox=inbox,
             batch_limit=batch_limit,
             min_age_seconds=min_age_seconds,
+            prune_inbox_sources=prune_inbox_sources,
         )
         total = sum(removed.values())
         if self.retention_policy is None:
@@ -337,15 +397,26 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
         """Open one durable stack; this Orchestrator owns its Runtime lifetime."""
         from ..execution_kernel import Runtime
 
+        cleanup_receipt = runtime_options.pop("_cleanup_receipt", None)
         # Runtime initializes the Kernel in this same file. Check existing
         # Orchestrator schema before Runtime could switch WAL or add its tables.
         if str(path) != ":memory:" and Path(path).exists():
             from ..storage import _read_only
-            with _read_only(path) as connection:
-                connection.execute("BEGIN")
-                cls.__new__(cls)._validate_existing_store(connection)
+            try:
+                with _read_only(path) as connection:
+                    connection.execute("BEGIN")
+                    cls.__new__(cls)._validate_existing_store(connection)
+            except Exception:
+                if cleanup_receipt is not None:
+                    cleanup_receipt.confirm()
+                raise
         runtime_options.setdefault("now", clock)
-        runtime = Runtime(str(path), handlers, durability=durability, **runtime_options)
+        try:
+            runtime = Runtime(str(path), handlers, durability=durability, **runtime_options)
+        except Exception as exc:
+            if cleanup_receipt is not None and getattr(exc, "_pre_worker_cleanup_confirmed", False):
+                cleanup_receipt.confirm()
+            raise
         # Protect the locally assigned Runtime before invoking constructor or
         # close. This does not cover interruption before assignment, nor a
         # Runtime constructor that fails before returning its partial owner.
@@ -365,6 +436,8 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                 BaseException.__context__.__set__(evidence, None)
                 raise priority from evidence
             del _FAILED_INITIALIZATION_RUNTIMES[id(runtime)]
+            if isinstance(original, Exception) and cleanup_receipt is not None:
+                cleanup_receipt.confirm()
             raise
         sdk._owns_runtime = True
         del _FAILED_INITIALIZATION_RUNTIMES[id(runtime)]
@@ -420,7 +493,14 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
             row = connection.execute(
                 "SELECT response FROM sdk_commands WHERE run_id=? AND command_id=?",
                 (run_id, command_id)).fetchone()
-            return self._receipt(connection, row["response"]) if row else None
+            if row is None:
+                if connection.execute(
+                    "SELECT 1 FROM sdk_retention_times WHERE category='expired_command' AND record_key=?",
+                    (canonical([run_id, command_id]),),
+                ).fetchone() is not None:
+                    raise CommandReceiptExpired(run_id, command_id)
+                return None
+            return self._receipt(connection, row["response"])
 
     def inspect_work_availability(self, run_id: str, *, registry_revision: str | None = None,
                                   registry_revisions: Sequence[str] | None = None,
@@ -700,7 +780,13 @@ class Orchestrator(StoreMixin, TransportMixin, ResultsMixin, NotificationsMixin,
                 ).fetchone()
                 event_payload = dict(request)
                 event_payload["_sdk_application_state_ref"] = (
-                    app_row[0] if app_row is not None else encode_value(connection, state["application_state"])
+                    app_row[0]
+                    if app_row is not None
+                    else encode_value(
+                        connection,
+                        state["application_state"],
+                        allow_chunks=self._allow_content_chunks(),
+                    )
                 )
             self._event(connection, state, "application.decided", event_payload)
             self._write_receipt(connection, run_id, command_id, fingerprint, state)

@@ -8,8 +8,8 @@ generation.
 ## Storage design
 
 The optional Runtime cancellation journal uses a separate SQLite file that the
-caller explicitly configures. Current Kernel storage uses schema 19 and
-Orchestrator storage uses schema 6; existing sandbox storage uses schema 1.
+caller explicitly configures. Current Kernel storage uses schema 20 and
+Orchestrator storage uses schema 7 (with in-place schema 6 compatibility); existing sandbox storage uses schema 1.
 Enabling cancellation evidence creates
 a separate schema-1 journal without migrating an existing active
 database. Existing SDK APIs keep their default behavior.

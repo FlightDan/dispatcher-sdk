@@ -11,10 +11,11 @@ import hashlib
 import json
 import math
 import types
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, TypeVar, overload
 
 
 Handler = Callable[[Any, Any], Any]
+_HandlerT = TypeVar("_HandlerT", bound=Callable[..., Any])
 
 
 def normalize_handlers(handlers: Mapping[Any, Handler]) -> dict[tuple[str, int], Handler]:
@@ -317,8 +318,26 @@ def handler_revision(
     return "handler-v1:" + registry_revision({key: normalized[key]})
 
 
+@overload
 def sdk_handler(
-    func: Handler | None = None,
+    func: _HandlerT,
+    *,
+    isolation: str | None = None,
+    revision: str | None = None,
+) -> _HandlerT: ...
+
+
+@overload
+def sdk_handler(
+    func: None = None,
+    *,
+    isolation: str | None = None,
+    revision: str | None = None,
+) -> Callable[[_HandlerT], _HandlerT]: ...
+
+
+def sdk_handler(
+    func: _HandlerT | None = None,
     *,
     isolation: str | None = None,
     revision: str | None = None,
@@ -329,7 +348,7 @@ def sdk_handler(
     if revision is not None and (type(revision) is not str or not revision.strip()):
         raise ValueError("revision must be a non-empty string or None")
 
-    def decorator(target: Handler) -> Handler:
+    def decorator(target: _HandlerT) -> _HandlerT:
         if isolation is not None:
             setattr(target, "__execution_kernel_isolation__", isolation)
         if revision is not None:

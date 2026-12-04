@@ -79,6 +79,7 @@ from ._process_runtime import (
     _budget_outcome,
 )
 from .sqlite import SQLiteKernel
+from ._sqlite_base import _SQLiteInitializationCleanupError
 from ._sqlite_completion import _FailureCaptureSlot, _RuntimeCompletionOwner
 from .sandbox import SandboxHandler, SandboxJournal
 from .sandbox_contracts import SandboxOutcomeUnknown
@@ -108,15 +109,6 @@ _BASE_KERNEL_APPEND = SQLiteKernel.lifecycle_append
 _BASE_KERNEL_PEEK = SQLiteKernel.lifecycle_peek
 _BASE_KERNEL_PEEK_BATCH = SQLiteKernel.lifecycle_peek_batch
 _BASE_KERNEL_GET = SQLiteKernel.get
-
-
-def _close_conn_quietly(conn: Any) -> None:
-    if conn is None:
-        return
-    try:
-        conn.close()
-    except Exception:
-        pass
 
 
 def _monotonic_deadline(duration: float, *, now: float | None = None) -> float:
@@ -492,19 +484,34 @@ class InProcessRuntime:
                 thread_name_prefix="execution-kernel",
             )
             self._thread_slots = threading.BoundedSemaphore(self.max_thread_workers)
-        self.kernel = SQLiteKernel(
-            db_path,
-            durability=self.durability,
-            now=now,
-            default_lease_seconds=lease_seconds,
-            outbox_max_attempts=outbox_max_attempts,
-            authority_verifier=authority_verifier,
-            worker_credential=worker_credential,
-            lifecycle_verifier=lifecycle_verifier,
-            _init_sandbox_registry=(
-                register_journals is _BASE_REGISTER_JOURNALS and journal_paths is _BASE_JOURNAL_PATHS
-            ),
-        )
+        try:
+            self.kernel = SQLiteKernel(
+                db_path,
+                durability=self.durability,
+                now=now,
+                default_lease_seconds=lease_seconds,
+                outbox_max_attempts=outbox_max_attempts,
+                authority_verifier=authority_verifier,
+                worker_credential=worker_credential,
+                lifecycle_verifier=lifecycle_verifier,
+                _init_sandbox_registry=(
+                    register_journals is _BASE_REGISTER_JOURNALS and journal_paths is _BASE_JOURNAL_PATHS
+                ),
+            )
+        except BaseException as kernel_exc:
+            executor = getattr(self, "_thread_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=False)
+                self._thread_executor = None
+            if (
+                isinstance(kernel_exc, Exception)
+                and not isinstance(kernel_exc.__cause__, _SQLiteInitializationCleanupError)
+            ):
+                try:
+                    kernel_exc._pre_worker_cleanup_confirmed = True
+                except Exception:
+                    pass
+            raise
         try:
             self.cancellation_journal: CancellationJournal | None = None
             if cancellation_journal_path is not None:
@@ -593,6 +600,10 @@ class InProcessRuntime:
             except Exception as exc:
                 self._observation_error = f"{type(exc).__name__}: {exc}"
         except BaseException as primary:
+            executor = getattr(self, "_thread_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=False)
+                self._thread_executor = None
             if managed_delivery:
                 try:
                     self._close_kernel_storage()
@@ -603,6 +614,12 @@ class InProcessRuntime:
                         primary.managed_delivery_cleanup_error = cleanup
                     except BaseException:
                         pass
+                else:
+                    if isinstance(primary, Exception):
+                        try:
+                            primary._pre_worker_cleanup_confirmed = True
+                        except Exception:
+                            pass
                 raise
             if self._delivery_ticket is not None:
                 with delivery_activation._condition:
@@ -610,7 +627,26 @@ class InProcessRuntime:
                         delivery_activation._tickets.remove(self._delivery_ticket)
                         delivery_activation._condition.notify_all()
                 self._delivery_ticket = None
+            obs_j = getattr(self, "observation_journal", None)
+            if obs_j is not None:
+                try:
+                    obs_j.close()
+                except Exception:
+                    pass
+                self.observation_journal = None
+            temp_obs = getattr(self, "_temporary_observation", None)
+            if temp_obs is not None:
+                try:
+                    temp_obs.cleanup()
+                except Exception:
+                    pass
+                self._temporary_observation = None
             self.kernel.close()
+            if isinstance(primary, Exception):
+                try:
+                    primary._pre_worker_cleanup_confirmed = True
+                except Exception:
+                    pass
             raise
 
     def close(self, *, deadline: float | None = None) -> None:
@@ -1767,8 +1803,20 @@ class InProcessRuntime:
                                         "error": "late thread completion authority is unconfirmed"})
                         continue
                     record = self._retain_late_parent_budget(record, operation_deadline)
-                    self._finish_received_budget_checkpoints(record, operation_deadline)
-                    received_checkpoints_finished = True
+                    try:
+                        self._finish_received_budget_checkpoints(record, operation_deadline)
+                        received_checkpoints_finished = True
+                    except CASConflictError as ckpt_exc:
+                        if "no matching acknowledgement receipt" not in str(ckpt_exc):
+                            raise
+                        with self.kernel._control_lock(operation_timeout()):
+                            existing_snap = self.kernel.get(lease.execution_id)
+                        if existing_snap is None or not (
+                            existing_snap.state in {"succeeded", "failed", "timed_out", "cancelled", "dead"}
+                            or (existing_snap.attempt, existing_snap.fence) > (lease.attempt, lease.fence)
+                        ):
+                            raise
+                        received_checkpoints_finished = True
                     deferred_kind = None if record["deferred"] is None else record["deferred"].get("kind")
                     if deferred_kind != "recovery_required" and self._has_uncaptured_budget_checkpoint(record["evidence"]):
                         reports.append({**identity, "state": "pending", "error": "budget checkpoint has no captured sample"})
@@ -2586,7 +2634,12 @@ class InProcessRuntime:
                 self._thread_slots = threading.BoundedSemaphore(target)
             elif target > self._thread_slots._initial_value:
                 self._thread_executor._max_workers = max(self._thread_executor._max_workers, target)
-                self._thread_slots = threading.BoundedSemaphore(target)
+                with self._thread_slots._cond:
+                    delta = target - self._thread_slots._initial_value
+                    if delta > 0:
+                        self._thread_slots._initial_value = target
+                        self._thread_slots._value += delta
+                        self._thread_slots._cond.notify(delta)
 
     def register_handlers(
         self,
@@ -2638,8 +2691,14 @@ class InProcessRuntime:
                 self._needs_thread_pool = True
                 self._ensure_thread_pool(min_workers=min_thread_workers)
             if min_child_capacity > self._child_capacity:
-                self._child_capacity = int(min_child_capacity)
-                self._child_thread_slots = threading.BoundedSemaphore(self._child_capacity)
+                new_cap = int(min_child_capacity)
+                with self._child_thread_slots._cond:
+                    delta = new_cap - self._child_thread_slots._initial_value
+                    if delta > 0:
+                        self._child_thread_slots._initial_value = new_cap
+                        self._child_thread_slots._value += delta
+                        self._child_thread_slots._cond.notify(delta)
+                self._child_capacity = new_cap
                 if self._child_thread_executor is not None:
                     self._child_thread_executor._max_workers = max(
                         self._child_thread_executor._max_workers, self._child_capacity
@@ -2676,23 +2735,31 @@ class InProcessRuntime:
                     kernel_store_id=binding['kernel_store_id'],
                     journal_incarnation_id=binding['journal_incarnation_id'],
                     deadline_at=time.monotonic() + 5,
-                    _owner_observer=lambda owner: setattr(self, '_delivery_activation', owner),
                 )
+                try:
+                    journal = delivery_activation._journal
+                    if journal is None:
+                        raise ValueError('delivery activation is unavailable')
+                    reconciler = CompletionDeliveryReconciler(
+                        self.kernel,
+                        source_id=self._observation_source_id,
+                        journal_path=journal.path,
+                        journal_incarnation_id=journal._intent_binding[3],
+                        journal_version=8,
+                        _borrowed_activation=delivery_activation,
+                    )
+                    ticket = object()
+                    delivery_activation._acquire_runtime_ticket(ticket, deadline_at=time.monotonic() + 1)
+                except BaseException:
+                    try:
+                        delivery_activation.close(deadline_at=time.monotonic() + 1)
+                    except Exception:
+                        pass
+                    raise
                 self._delivery_activation = delivery_activation
                 self._owns_delivery_activation = True
-                journal = delivery_activation._journal
-                if journal is None:
-                    raise ValueError('delivery activation is unavailable')
-                self._delivery_reconciler = CompletionDeliveryReconciler(
-                    self.kernel,
-                    source_id=self._observation_source_id,
-                    journal_path=journal.path,
-                    journal_incarnation_id=journal._intent_binding[3],
-                    journal_version=8,
-                    _borrowed_activation=delivery_activation,
-                )
-                self._delivery_ticket = object()
-                delivery_activation._acquire_runtime_ticket(self._delivery_ticket, deadline_at=time.monotonic() + 1)
+                self._delivery_reconciler = reconciler
+                self._delivery_ticket = ticket
             return dict(self.handler_revisions)
 
     def _call_service_spec(self, lease: ExecutionLease, *, isolation: str) -> dict[str, Any]:
@@ -4722,9 +4789,12 @@ class InProcessRuntime:
                 "control_error": True, "details": {**_control_error_details(entry_errors[0]),
                     "business_outcome": outcome}}
         if isinstance(handler, SandboxHandler):
-            try:
-                confirmed = handler.cleanup(command.execution_id, max_fence=lease.fence)
-            except Exception:
+            if native_cleanup_confirmed:
+                try:
+                    confirmed = handler.cleanup(command.execution_id, max_fence=lease.fence)
+                except Exception:
+                    confirmed = False
+            else:
                 confirmed = False
             if not confirmed:
                 if outcome.get("kind") in {"recovery_required", "authority_revoked"}:
@@ -6870,9 +6940,18 @@ class InProcessRuntime:
             if record is not None:
                 try:
                     state = "recovery_required" if completed.state == "recovery_required" else "recorded"
+                    _settle_to = (
+                        .5
+                        if (
+                            type(self._settlement_journal) is SettlementJournal
+                            and SettlementJournal.settle is _BASE_SETTLE_SETTLE
+                            and "settle" not in vars(self._settlement_journal)
+                        )
+                        else .1
+                    )
                     self._settlement_journal.settle(record, state,
                         {**record["evidence"], "execution_state": completed.state, "execution_revision": completed.revision,
-                         "result_id": result.result_id}, timeout_seconds=.1)
+                         "result_id": result.result_id}, timeout_seconds=_settle_to)
                     if state == "recorded" and (supervisor_completion_confirmed or native_pending_checkpoint or supervisor_not_invoked):
                         self._resolve_diagnostic_handoff(lease)
                 except Exception as exc:

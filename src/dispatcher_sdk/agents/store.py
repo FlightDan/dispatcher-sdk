@@ -91,29 +91,85 @@ _AGENT_V2_INDEXES: tuple[tuple[str, str], ...] = (
 _AGENT_V2_INDEX_NAMES = frozenset(name for name, _ in _AGENT_V2_INDEXES)
 
 
-def upgrade_agent_store(state_dir, *, from_version: int = 1) -> dict[str, int]:
+_MANAGED_STATE_MARKERS = (
+    "host.lock",
+    "host.json",
+    "execution.sqlite3",
+    "budget.sqlite3",
+    "knowledge.sqlite3",
+    "invocations",
+    "sessions",
+    "instances",
+    "native-receipts",
+)
+
+
+def _has_managed_state_markers(directory: Path) -> bool:
+    return any(os.path.lexists(directory / name) for name in _MANAGED_STATE_MARKERS)
+
+
+def upgrade_agent_store(
+    state_dir,
+    *,
+    from_version: int = 1,
+    allow_detached_file: bool = False,
+) -> dict[str, int]:
     """Explicitly upgrade an Agent control store from schema v1 to v2 (adding core indexes).
 
-    Accepts either a stopped host state directory (containing ``control.sqlite3``,
-    acquired under the exclusive host lock) or a direct ``control.sqlite3`` file path.
+    Accepts a stopped host state directory (containing ``control.sqlite3``) or a
+    direct ``control.sqlite3`` file inside a stopped host state directory; both
+    acquire the exclusive host directory lock. Set ``allow_detached_file=True``
+    only when upgrading an offline standalone copy located outside any managed
+    state directory.
     """
     if type(from_version) is not int or from_version != 1:
         raise ValueError("from_version must be 1")
-    target = Path(state_dir).absolute()
+    if type(allow_detached_file) is not bool:
+        raise TypeError("allow_detached_file must be a bool")
+    raw_target = Path(state_dir).absolute()
+    target = raw_target if raw_target.is_symlink() else raw_target.parent.resolve(strict=False) / raw_target.name
     info = target.lstat()
     lock_fd = None
+    from ._host_lock import acquire_host_lock, acquire_lock_file
+
     if stat.S_ISDIR(info.st_mode):
+        if allow_detached_file:
+            raise ValueError("allow_detached_file=True requires a standalone control database file path, not a directory")
         if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise PermissionError("upgrade requires an existing private host state directory")
         path = target / "control.sqlite3"
         file_info = path.lstat()
         if not stat.S_ISREG(file_info.st_mode) or (os.name != "nt" and file_info.st_uid != os.getuid()):
             raise PermissionError("upgrade requires the original host-owned control store")
-        from ._host_lock import acquire_host_lock
         lock_fd = acquire_host_lock(target)
     elif stat.S_ISREG(info.st_mode):
         if os.name != "nt" and info.st_uid != os.getuid():
             raise PermissionError("upgrade requires the original host-owned control store")
+        parent = target.parent
+        parent_info = parent.lstat()
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise PermissionError("upgrade requires an existing host-owned parent directory")
+        if not allow_detached_file:
+            if target.name != "control.sqlite3":
+                raise ValueError(
+                    "managed control store path must name control.sqlite3 "
+                    "(pass allow_detached_file=True for standalone offline copies)"
+                )
+            if os.name != "nt" and (parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o077):
+                raise PermissionError("upgrade requires an existing private host state directory")
+            lock_fd = acquire_host_lock(parent)
+        else:
+            if _has_managed_state_markers(parent):
+                raise ValueError(
+                    "target resides in a managed agent state directory; "
+                    "pass the stopped state directory without allow_detached_file"
+                )
+            if os.name != "nt" and (parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o022):
+                raise PermissionError("detached offline copy must reside in an owner-writable private directory")
+            lock_fd = acquire_lock_file(
+                Path(str(target) + ".upgrade.lock"),
+                busy_message="another maintenance caller owns this detached control store",
+            )
         path = target
     else:
         raise PermissionError("upgrade requires an existing private host state directory or control store")

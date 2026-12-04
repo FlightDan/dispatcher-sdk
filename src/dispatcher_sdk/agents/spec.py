@@ -8,11 +8,12 @@ import os
 import re
 from typing import Any
 
+from .._sqlite_errors import DispatcherError
 from .defaults import agent_defaults
 from .references import AgentRef, ArtifactRef
 
 
-class AgentConfigurationError(ValueError):
+class AgentConfigurationError(DispatcherError, ValueError):
     """A configuration error including the path of the offending value."""
 
 

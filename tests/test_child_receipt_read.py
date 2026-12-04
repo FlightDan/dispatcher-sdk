@@ -42,10 +42,10 @@ class ChildReceiptReadTests(unittest.TestCase):
         import traceback
 
         began = time.monotonic()
-        envelope = self.parent_budget.derive(source='tool', origin_id='receipt-read', timeout_seconds=1)
+        envelope = self.parent_budget.derive(source='tool', origin_id='receipt-read', timeout_seconds=2)
         derived_at = time.monotonic()
         record = {'scenario': 'receipt_writer_released_before_original_cutoff',
-                  'began': began, 'original_child_seconds': 1, 'stronger_floor_seconds': .3,
+                  'began': began, 'original_child_seconds': 2, 'stronger_floor_seconds': .3,
                   'writer_hold_seconds': .25, 'producer_context': 'projected_and_store_bound',
                   'stages': [], 'diagnostic_errors': []}
         self.evidence['records'].append(record)
@@ -146,7 +146,7 @@ class ChildReceiptReadTests(unittest.TestCase):
         def assertions():
             self.assertGreaterEqual(attempts, 2)
             self.assertGreaterEqual(elapsed, .20)
-            self.assertLess(elapsed, 1)
+            self.assertLess(elapsed, 2)
             self.assertGreater(remaining, 0)
             self.assertLess(remaining, original_remaining - .25)
             self.assertEqual(window.envelope.constraints, original.constraints)

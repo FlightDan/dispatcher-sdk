@@ -1096,6 +1096,10 @@ class SettlementJournal:
                         finally:
                             os.close(directory)
                     os.unlink(temporary)
+                    try:
+                        os.rmdir(staging)
+                    except OSError:
+                        pass
         finally:
             _close_intent_preserving_interrupt(kernel)
         return MappingProxyType({'path': journal.path, 'source_id': source_id,

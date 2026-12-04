@@ -17,7 +17,7 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `ApplicationBudget`, `BudgetError` (package root or `application_budget` module) | Durable application-owned reservation, settlement and reconciliation ledger; the host enforces receipts and provides authoritative metering |
 | `ChildCalls`, `HandlerChildren`, `ChildExecutionError` (execution package) | Bounded child execution and original child failure/result identity |
 | `BudgetClockUnknownError`, `ClockCheckpoint` (execution package) | Explicit unknown clock continuity and retained observed clock floors |
-| `DeploymentMismatchError`, `RecoveryRequiredError` (package root) | Structured startup and effect-recovery boundaries |
+| `DispatcherError`, `DeploymentMismatchError`, `RecoveryRequiredError` (package root) | Common base exception across public SDK error hierarchies plus structured startup and effect-recovery boundaries |
 | `SubmissionConflictError` (package root) | Stable submission identity reused with different content |
 | `inspect_diagnostics` (diagnostics module) | Read-only backlog, recovery and file-size observations |
 | `activate_restored_snapshot`, `ActivationResult` (storage_activation module) | Explicit same-host, source-retiring restore activation |
@@ -25,7 +25,7 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `Runtime`, `InProcessRuntime`, `SQLiteKernel`, `ExecutionKernel` | Runtime and persistence interfaces for integrations |
 | `ExecutionCommandV2`, `ExecutionResultV2`, `ExecutionSnapshot`, `ExecutionLease`, `ExecutionError`, `RetryPolicy`, `EffectRecord`, `Event`, `ResultOutboxStatusV2` | Validated execution, effect, event and delivery records |
 | `Handler`, `HandlerContext`, `HandlerEffects`, `registry_revision`, `handler_revision`, `sdk_handler`, `handler_isolation` | Implement and identify handlers, zero-write `budget` property (`checkpoint_budget()` for explicit persistence), lock-free `cancelled()`, per-handler isolation metadata (`"thread"` / `"process"`), and tracked effects |
-| `AgentApp`, `ApplicationSpec`, `AgentSpec`, `AgentServer`, `AgentClient`, `run_preflight`, `PreflightError`, `DiagnosticItem`, `upgrade_agent_store` (agents package) | Experimental declarative multi-agent control runtime (`AgentApp.from_yaml`, `AgentApp.run_once`), side-effect-free preflight, additive `AgentApp.update_config`, explicit schema upgrades, sessions, tasks, dependencies, groups and HTTP IPC client/server |
+| `AgentApp`, `ApplicationSpec`, `AgentSpec`, `AgentServer`, `AgentClient`, `run_preflight`, `PreflightError`, `DiagnosticItem`, `inspect_agent_state_dir`, `upgrade_agent_state_dir`, `upgrade_agent_store` (agents package) | Experimental declarative multi-agent control runtime (`AgentApp.from_yaml`, `AgentApp.run_once`), side-effect-free whole-directory preflight, additive `AgentApp.update_config`, explicit host-locked schema upgrades (`allow_detached_file=False` default), sessions, tasks, dependencies, groups and HTTP IPC client/server |
 | `RuntimeHost`, `RuntimeHostHealth`, `RuntimeHostError` | Run workers and transport with a background host and inspect its health |
 | `StopPhase`, `StopReport`, `host.stop_report` | Live, serializable shutdown stages and uncertainty; exported from execution and orchestration packages |
 | `OrchestratorHostTimeoutError` | Compatible `TimeoutError` subclass carrying a shutdown report |
@@ -62,7 +62,7 @@ names in `__all__`; underscore-prefixed modules are implementation details.
 | `CancellationJournal`, `inspect_cancellation_journal`, `CancellationReceipt` (execution package) | Explicit, separate durable cancellation evidence component and its read-only reader |
 | `MountedAgents`, `SUPPORTED_METRICS`, `SUPPORTED_ACTIONS` (package root / agents package) | Shared-engine agent mounting (`Orchestrator.mount_agents` / `Dispatcher.mount_agents`) and programmable supervision metrics and actions |
 
-This table describes the `0.8.2` release interfaces; it is not an API
+This table describes the `0.8.3` release interfaces; it is not an API
 inventory of an earlier released artifact. See
 [development-tree integration](SDK_DEVELOPMENT_INTEGRATION.md) before relying
 on newer interfaces or schema versions.
@@ -146,11 +146,14 @@ are separate identities:
   invalid JSON values and conflicting identities are rejected.
 - Kernel SQLite storage uses schema 20 with its `kernel_schema_meta` marker.
   Agent control storage uses schema 2 (upgrade older schema 1 stores explicitly
-  with `upgrade_agent_store`). The current release uses Orchestrator schema 6
-  and `sdk_*` tables; supported earlier schema 2/3 stores require an explicit
-  copy upgrade. Older unversioned Orchestrator databases are incompatible and
-  are not migrated automatically. Table layouts are implementation details, not
-  a public SQL API.
+  with `upgrade_agent_store(..., allow_detached_file=False)` or whole state
+  directories with `upgrade_agent_state_dir`). New and upgraded Orchestrator
+  stores use schema 7 (with `list_chunks`/`dict_chunks` support); existing
+  schema 6 stores remain accepted in-place using legacy non-chunked writes until
+  explicitly upgraded via `upgrade_storage` or `Orchestrator.upgrade_schema(..., from_version=6)`.
+  Supported earlier schema 2/3/4/5 stores require an explicit copy upgrade.
+  Older unversioned Orchestrator databases are incompatible and are not
+  migrated automatically. Table layouts are implementation details, not a public SQL API.
 - Commands bind `handler_id`, `handler_contract_version` and `registry_revision`.
   `Runtime.command()` freezes the selected handler using a `handler-v1:` revision;
   adding an unrelated handler does not change that binding. Legacy commands

@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import test_child_budget_admissions as fixture_module
+try:
+    from tests import test_child_budget_admissions as fixture_module
+except ModuleNotFoundError:
+    import test_child_budget_admissions as fixture_module
 from dispatcher_sdk.execution_kernel import Kernel, SQLiteKernel
 from dispatcher_sdk.execution_kernel import runtime as runtime_module
 from dispatcher_sdk.execution_kernel.errors import StorageIsolationError
