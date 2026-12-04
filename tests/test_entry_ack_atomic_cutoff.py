@@ -272,6 +272,10 @@ class ChildEntryAckAtomicCutoffTests(unittest.TestCase):
         finish = self.kernel._finish_budget_sample
 
         def arm_parent():
+            import time as _time
+            tick_deadline = _time.monotonic() + 0.05
+            while _time.time() == self.pending.started_at and _time.monotonic() < tick_deadline:
+                _time.sleep(0.001)
             token.append(self.kernel._begin_budget_sample('parent', _owner=owner))
             owner._captured(token[0], self.parent_budget)
 

@@ -1338,6 +1338,16 @@ def validate_state_dir_before_open(
             )
 
 
+def _fsync_file(target: Path) -> None:
+    # Windows FlushFileBuffers (os.fsync) rejects read-only handles (Errno 9).
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(target, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _fsync_directory(target: Path) -> None:
     if os.name == "posix":
         dir_fd = os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -1372,8 +1382,7 @@ def _write_fresh_backup(src_path: Path, backup_base: Path) -> Path:
                 src_conn.backup(dst_conn)
         if os.name != "nt":
             os.chmod(tmp_dest, 0o600)
-        with open(tmp_dest, "rb") as bfd:
-            os.fsync(bfd.fileno())
+        _fsync_file(tmp_dest)
         os.replace(tmp_dest, dest)
         _fsync_directory(backup_base.parent)
         return dest
@@ -1485,8 +1494,7 @@ def _upgrade_control_staged(control_path: Path, control_info: dict[str, Any]) ->
             db.close()
 
         _checkpoint_sqlite_truncate(staged_path, "staged control.sqlite3")
-        with open(staged_path, "rb") as sfd:
-            os.fsync(sfd.fileno())
+        _fsync_file(staged_path)
         for suffix in ("-wal", "-shm", "-journal"):
             Path(str(control_path) + suffix).unlink(missing_ok=True)
         os.replace(staged_path, control_path)

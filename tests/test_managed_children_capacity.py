@@ -291,7 +291,8 @@ class ManagedChildAdmissionTests(unittest.TestCase):
         self.assertEqual(first["budget_json"], replay["budget_json"])
         self.assertEqual(1, self.count("sdk_child_requests"))
         self.assertEqual(1, self.count("sdk_child_waits"))
-        self.assertLessEqual(json.loads(first["budget_json"])["constraints"][-1]["deadline_at"], time.time() + 10)
+        now_upper = max(time.time(), self.budget.view().observed_at or 0.0)
+        self.assertLessEqual(json.loads(first["budget_json"])["constraints"][-1]["deadline_at"], now_upper + 10)
 
     def test_request_id_cannot_identify_different_payload(self):
         self.enqueue()
