@@ -1,0 +1,47 @@
+name: SDK release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: sdk-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate version tag and source metadata
+        id: version
+        run: |
+          python - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          with open('pyproject.toml', 'rb') as stream:
+              version = tomllib.load(stream)['project']['version']
+          match = re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?P<preview>(?:\.dev|a|b|rc)[0-9]+)?', version)
+          assert match, f'unsupported release version {version!r}'
+          assert os.environ['GITHUB_REF_NAME'] == f'v{version}', 'tag and pyproject.toml version differ'
+          ver_text = Path('src/dispatcher_sdk/_version.py').read_text(encoding='utf-8')
+          assert f'"{version}"' in ver_text or f"'{version}'" in ver_text, '_version.py does not match pyproject.toml'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('release_flag=' + ('--prerelease' if match['preview'] else '--latest'), file=output)
+          PY
+      - name: Install build tools and run cleanroom invariants
+        run: |
+          python -m pip install build wheel "setuptools>=69.3"
+          python scripts/lint_cleanroom_invariants.py
+      - name: Build wheel and source distribution
+        run: python -m build --outdir dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_FLAG: ${{ steps.version.outputs.release_flag }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz --verify-tag "$RELEASE_FLAG" --title "Dispatcher SDK $GITHUB_REF_NAME" --notes-file CHANGELOG.md
