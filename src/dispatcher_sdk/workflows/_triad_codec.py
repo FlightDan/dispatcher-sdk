@@ -58,7 +58,7 @@ def _extract_tickets_and_encode(value: Any, *, lineage: list[tuple[str, int]]) -
         pair = (value.ticket_id, int(value.rev))
         if pair not in lineage:
             lineage.append(pair)
-        return value.to_triad_ref()
+        return {"__sdk_snapshot__": value.ticket_id, "rev": int(value.rev)}
     if isinstance(value, ArtifactHandle):
         return {"__sdk_artifact__": value.to_dict()}
     if isinstance(value, GitCommitRef):
@@ -132,12 +132,19 @@ def _materialize_runtime_inputs(
             snap = snapshots_by_tid.get(tid)
             if snap is None:
                 raise WorkflowError(f"upstream ticket {tid!r} snapshot is missing")
-            return snap.to_triad_ref() if for_agent_json else snap
+            return snap.to_agent_ref() if for_agent_json else snap
+        if "__sdk_snapshot__" in value and set(value) == {"__sdk_snapshot__", "rev"}:
+            tid = str(value["__sdk_snapshot__"])
+            snap = snapshots_by_tid.get(tid)
+            if snap is None:
+                raise WorkflowError(f"upstream ticket {tid!r} snapshot is missing")
+            return snap.to_agent_ref() if for_agent_json else snap
         if "_sdk_triad_snapshot" in value:
-            if for_agent_json:
-                return dict(value)
             tid = str(value["ticket_id"])
-            return snapshots_by_tid.get(tid, value)
+            snap = snapshots_by_tid.get(tid)
+            if for_agent_json:
+                return snap.to_agent_ref() if snap is not None else dict(value)
+            return snap if snap is not None else value
         if "__sdk_artifact__" in value and set(value) == {"__sdk_artifact__"}:
             ah = ArtifactHandle.from_dict(value["__sdk_artifact__"], blob_store=blob_store)
             return ah.to_dict() if for_agent_json else ah

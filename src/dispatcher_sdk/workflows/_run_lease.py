@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
 import socket
 import threading
 import time
@@ -12,14 +13,29 @@ from typing import Any
 
 import sqlalchemy as sa
 
-from ..core.db import sdk_kv_meta, wf_runs, wf_tickets, wf_waits
+from ..core.db import sdk_kv_meta, upsert_row, validate_column_value, wf_runs, wf_tickets, wf_waits
 from ._definitions import definitions_for
-from ..core.errors import MAX_DB_HANDLE_BYTES, WorkspaceBusyError
+from ..core.errors import WorkspaceBusyError, canonical_json
 from ..core.workspace_guard import _is_pid_alive, _process_start_ticks
 from .contracts import ContractError, WorkflowError
 
 _LEASE_NS = "wf_run_lease"
+_DRIVER_HISTORY_NS = "wf_driver_history"
 _HOSTNAME = socket.gethostname()
+
+
+def _host_boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _current_pid_namespace() -> str | None:
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
 _ACTIVE_OWNERS_LOCK = threading.Lock()
 _ACTIVE_OWNERS: dict[str, DriverLease] = {}
 _TERMINAL_RUN_STATES = ("succeeded", "failed", "cancelled", "parked_action_required")
@@ -81,7 +97,7 @@ def acquire_run_lease(
     try:
         with store.transaction() as conn:
             row = store.lock_run(conn, run_id, control=True)
-            if row["request_json"] != request_json:
+            if canonical_json(row["request_json"]) != request_json:
                 raise ContractError(f"workflow run_id {run_id!r} already exists with different parameters")
             if row["status"] in _TERMINAL_RUN_STATES:
                 return None
@@ -96,14 +112,34 @@ def acquire_run_lease(
                     raise WorkspaceBusyError(f"workflow run {run_id!r} is already actively executing")
             lease = DriverLease(
                 store.db.target.url, run_id, owner_id, int(row["driver_epoch"]) + 1,
-                int(row["reopen_epoch"]), json.loads(row["request_json"]),
+                int(row["reopen_epoch"]), row["request_json"],
             )
+            pid = os.getpid()
+            ticks = _process_start_ticks(pid)
             doc = {
-                "owner_id": owner_id, "host": _HOSTNAME, "pid": os.getpid(),
-                "start_ticks": _process_start_ticks(os.getpid()), "expires_at": now + ttl,
+                "owner_id": owner_id, "host": _HOSTNAME, "pid": pid,
+                "start_ticks": ticks, "expires_at": now + ttl,
+            }
+            hist_doc = {
+                "driver_epoch": lease.driver_epoch,
+                "reopen_epoch": lease.reopen_epoch,
+                "owner_id": owner_id,
+                "host": _HOSTNAME,
+                "pid": pid,
+                "start_ticks": ticks,
+                "boot_id": _host_boot_id(),
+                "pid_namespace": _current_pid_namespace(),
+                "acquired_at": now,
+                "released_at": None,
             }
             conn.execute(sa.delete(sdk_kv_meta).where(*_lease_key(run_id)))
             conn.execute(sa.insert(sdk_kv_meta).values(namespace=_LEASE_NS, k=run_id, v=_dumps(doc), updated_at=now))
+            upsert_row(
+                conn,
+                sdk_kv_meta,
+                values={"namespace": _DRIVER_HISTORY_NS, "k": run_id, "v": _dumps(hist_doc), "updated_at": now},
+                conflict_cols=("namespace", "k"),
+            )
             conn.execute(sa.update(wf_runs).where(wf_runs.c.run_id == run_id).values(
                 driver_owner=owner_id, driver_epoch=lease.driver_epoch,
             ))
@@ -145,6 +181,17 @@ def release_run_lease(store: Any, lease: DriverLease) -> None:
             )
             if res.rowcount == 1:
                 conn.execute(sa.delete(sdk_kv_meta).where(*_lease_key(lease.run_id)))
+                hist_key = (sdk_kv_meta.c.namespace == _DRIVER_HISTORY_NS, sdk_kv_meta.c.k == lease.run_id)
+                raw_hist = conn.execute(sa.select(sdk_kv_meta.c.v).where(*hist_key)).scalar_one_or_none()
+                if raw_hist is not None:
+                    try:
+                        hist = json.loads(raw_hist)
+                    except ValueError:
+                        hist = None
+                    if isinstance(hist, dict) and hist.get("owner_id") == lease.owner_id:
+                        now = time.time()
+                        hist["released_at"] = now
+                        conn.execute(sa.update(sdk_kv_meta).where(*hist_key).values(v=_dumps(hist), updated_at=now))
     finally:
         with _ACTIVE_OWNERS_LOCK:
             _ACTIVE_OWNERS.pop(lease.owner_id, None)
@@ -157,12 +204,7 @@ def clear_run_lease_record(conn: sa.Connection, run_id: str) -> None:
 
 def release_wait_atomic(store: Any, run_id: str, wait_key: str, payload: Any = None) -> bool:
     """Atomically release a wait gate, unblock waiting tickets, and resume waiting runs in one transaction."""
-    payload_json = _dumps(payload)
-    size = len(payload_json.encode("utf-8"))
-    if size >= MAX_DB_HANDLE_BYTES:
-        raise ContractError(
-            f"wait payload ({wait_key}) exceeds <16 KiB database handle limit ({size} >= {MAX_DB_HANDLE_BYTES})"
-        )
+    validate_column_value(wf_waits.c.payload_json, payload)
     now = time.time()
     with store.run_transaction(run_id, control=True) as conn:
         w_stmt = sa.select(wf_waits.c.state).where(
@@ -183,7 +225,7 @@ def release_wait_atomic(store: Any, run_id: str, wait_key: str, payload: Any = N
                     wf_waits.c.wait_key == wait_key,
                     wf_waits.c.state == "open",
                 )
-                .values(state="released", payload_json=payload_json, released_at=now)
+                .values(state="released", payload_json=payload, released_at=now)
             )
 
         t_stmt = sa.select(
@@ -198,7 +240,7 @@ def release_wait_atomic(store: Any, run_id: str, wait_key: str, payload: Any = N
         rows = conn.execute(t_stmt).mappings().all()
         unblocked = 0
         for r in rows:
-            err = json.loads(r["error_json"]) if r["error_json"] else {}
+            err = r["error_json"] or {}
             if err.get("wait_key") != wait_key:
                 continue
             values: dict[str, Any] = {"state": "pending", "error_json": None, "updated_at": now}

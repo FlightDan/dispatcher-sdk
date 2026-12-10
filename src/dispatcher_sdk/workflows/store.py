@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from ..core.db import (
     DatabaseManager,
     upsert_row,
+    validate_column_value,
     wf_effects,
     wf_runs,
     wf_snapshots,
@@ -23,7 +24,7 @@ from ..core.db import (
 )
 from ..core.errors import canonical_json
 from ._run_lease import DriverLease, LeaseLostError
-from ._store_ops import WorkflowStoreOps, _check_handle_limit, _json_dumps
+from ._store_ops import WorkflowStoreOps, _json_dumps
 from .contracts import ContractError, WorkflowError, WorkflowExecutionError
 
 WORKFLOW_SCHEMA_VERSION = 2
@@ -93,7 +94,9 @@ class WorkflowStore(WorkflowStoreOps):
                     self._local.tx_conn = None
                     self._local.tx_ro = None
             return
+        after_commit: list[Callable[[], None]] = []
         with self._write_lock, self.db.begin() as conn:
+            self._local.after_commit = after_commit
             self._local.tx_conn = conn
             self._local.tx_ro = False
             pending_trace: list[tuple[str, str, str | None, int | None, dict[str, Any] | None]] = []
@@ -103,9 +106,13 @@ class WorkflowStore(WorkflowStoreOps):
                 for run_id, event_type, ticket_id, rev, payload in pending_trace:
                     self._append_trace(conn, run_id, event_type, ticket_id=ticket_id, rev=rev, payload=payload)
             finally:
+                self._local.after_commit = None
                 self._local.pending_trace = None
                 self._local.tx_conn = None
                 self._local.tx_ro = None
+
+        for notify in after_commit:
+            notify()
 
     def _trace(
         self, conn: sa.Connection, run_id: str, event_type: str, *,
@@ -115,15 +122,14 @@ class WorkflowStore(WorkflowStoreOps):
 
     @staticmethod
     def _decode_run(row: Any) -> dict[str, Any]:
-        req_raw = row["request_json"]
         return {
             "run_id": str(row["run_id"]),
             "workflow_name": str(row["workflow_name"]),
             "status": str(row["status"]),
-            "request": None if req_raw is None else json.loads(req_raw),
-            "result": None if row["result_json"] is None else json.loads(row["result_json"]),
-            "error": None if row["error_json"] is None else json.loads(row["error_json"]),
-            "parked_report": None if row["parked_report_json"] is None else json.loads(row["parked_report_json"]),
+            "request": row["request_json"],
+            "result": row["result_json"],
+            "error": row["error_json"],
+            "parked_report": row["parked_report_json"],
             "revision": int(row["revision"]),
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
@@ -132,17 +138,17 @@ class WorkflowStore(WorkflowStoreOps):
     def create_or_get_run(self, run_id: str, workflow_name: str, request_obj: Any) -> dict[str, Any]:
         now = time.time()
         req_canon = canonical_json(request_obj)
-        _check_handle_limit(req_canon, "workflow request")
+        validate_column_value(wf_runs.c.request_json, request_obj)
         with self.transaction() as conn:
             upsert_row(
                 conn, wf_runs, conflict_cols=("run_id",), update_cols=(),
                 values={
                     "run_id": run_id, "workflow_name": workflow_name, "status": "running",
-                    "request_json": req_canon, "revision": 0, "created_at": now, "updated_at": now,
+                    "request_json": request_obj, "revision": 0, "created_at": now, "updated_at": now,
                 },
             )
             row = conn.execute(sa.select(wf_runs).where(wf_runs.c.run_id == run_id)).mappings().one()
-            if row["workflow_name"] != workflow_name or row["request_json"] != req_canon:
+            if row["workflow_name"] != workflow_name or canonical_json(row["request_json"]) != req_canon:
                 raise ContractError(f"workflow run_id {run_id!r} already exists with different parameters")
             return self._decode_run(row)
 
@@ -187,9 +193,6 @@ class WorkflowStore(WorkflowStoreOps):
         replay_error: bool = False,
     ) -> bool:
         now = time.time()
-        res_json = None if result is None else _json_dumps(result)
-        if res_json is not None:
-            _check_handle_limit(res_json, "workflow result")
         with self.run_transaction(run_id) as conn:
             stmt = sa.update(wf_runs).where(wf_runs.c.run_id == run_id)
             if allowed_from is not None:
@@ -197,14 +200,20 @@ class WorkflowStore(WorkflowStoreOps):
             res = conn.execute(
                 stmt.values(
                     status=status,
-                    result_json=res_json,
-                    error_json=None if error is None else _json_dumps(error),
-                    parked_report_json=None if parked_report is None else _json_dumps(parked_report),
+                    result_json=result,
+                    error_json=error,
+                    parked_report_json=parked_report,
                     revision=wf_runs.c.revision + 1,
                     updated_at=now,
                 )
             )
             changed = int(res.rowcount or 0) > 0
+            if changed and status in ("succeeded", "cancelled"):
+                conn.execute(
+                    sa.update(wf_waits)
+                    .where(wf_waits.c.run_id == run_id, wf_waits.c.state == "open")
+                    .values(state="released", released_at=now)
+                )
             if changed and status in ("succeeded", "failed", "parked_action_required", "cancelled"):
                 if replay_error:
                     self._trace(conn, run_id, "replay_error", payload=error)
@@ -260,15 +269,13 @@ class WorkflowStore(WorkflowStoreOps):
             "settled_rev": int(row["settled_rev"]),
             "state": str(row["state"]),
             "input_digest": str(row["input_digest"]),
-            "input_lineage": [tuple(x) for x in json.loads(row["input_lineage_json"])],
-            "payload": json.loads(row["payload_json"]),
-            "rework_feedback": (
-                None if row["rework_feedback_json"] is None else json.loads(row["rework_feedback_json"])
-            ),
+            "input_lineage": [tuple(x) for x in row["input_lineage_json"]],
+            "payload": row["payload_json"],
+            "rework_feedback": row["rework_feedback_json"],
             "last_session_id": row["last_session_id"],
             "last_invocation_id": row["last_invocation_id"],
             "last_head_sha": row["last_head_sha"],
-            "error": None if row["error_json"] is None else json.loads(row["error_json"]),
+            "error": row["error_json"],
             "updated_at": float(row["updated_at"]),
         }
 
@@ -310,9 +317,7 @@ class WorkflowStore(WorkflowStoreOps):
         payload: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
         now = time.time()
-        lineage_json = _json_dumps(input_lineage)
-        payload_json = _json_dumps(payload)
-        _check_handle_limit(payload_json, f"ticket payload ({ticket_id})")
+        lineage_list = [[str(tid), int(r)] for tid, r in input_lineage]
         with self.run_transaction(run_id) as conn:
             row = (
                 conn.execute(
@@ -336,8 +341,8 @@ class WorkflowStore(WorkflowStoreOps):
                         settled_rev=0,
                         state="pending",
                         input_digest=input_digest,
-                        input_lineage_json=lineage_json,
-                        payload_json=payload_json,
+                        input_lineage_json=lineage_list,
+                        payload_json=payload,
                         rework_feedback_json=None,
                         last_session_id=None,
                         last_invocation_id=None,
@@ -371,8 +376,8 @@ class WorkflowStore(WorkflowStoreOps):
                     .values(
                         state="pending",
                         input_digest=input_digest,
-                        input_lineage_json=lineage_json,
-                        payload_json=payload_json,
+                        input_lineage_json=lineage_list,
+                        payload_json=payload,
                         owner_loop_key=owner_loop_key,
                         error_json=None,
                         updated_at=now,
@@ -401,8 +406,8 @@ class WorkflowStore(WorkflowStoreOps):
                         current_rev=new_rev,
                         state="pending",
                         input_digest=input_digest,
-                        input_lineage_json=lineage_json,
-                        payload_json=payload_json,
+                        input_lineage_json=lineage_list,
+                        payload_json=payload,
                         error_json=None,
                         owner_loop_key=owner_loop_key,
                         updated_at=now,
@@ -433,8 +438,8 @@ class WorkflowStore(WorkflowStoreOps):
                 .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
                 .values(
                     input_digest=input_digest,
-                    input_lineage_json=lineage_json,
-                    payload_json=payload_json,
+                    input_lineage_json=lineage_list,
+                    payload_json=payload,
                     owner_loop_key=owner_loop_key,
                     updated_at=now,
                 )
@@ -486,7 +491,7 @@ class WorkflowStore(WorkflowStoreOps):
             if expected_rev is not None:
                 stmt = stmt.where(wf_tickets.c.current_rev == int(expected_rev))
             conn.execute(
-                stmt.values(state=state, error_json=None if error is None else _json_dumps(error), updated_at=time.time())
+                stmt.values(state=state, error_json=error, updated_at=time.time())
             )
 
     def settle_ticket(
@@ -505,6 +510,7 @@ class WorkflowStore(WorkflowStoreOps):
         session_id: str | None,
         invocation_id: str | None,
         waived: bool = False,
+        allow_cancelled_ticket: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         head_sha = None if git_commit is None else git_commit.get("head_sha")
@@ -518,13 +524,11 @@ class WorkflowStore(WorkflowStoreOps):
             row = conn.execute(t_stmt).mappings().first()
             if row is None:
                 raise KeyError(f"unknown ticket {ticket_id!r}")
-            if str(row["state"]) == "cancelled":
+            if str(row["state"]) == "cancelled" and not allow_cancelled_ticket:
                 raise WorkflowExecutionError("workflow cancelled", ticket_id=ticket_id, error_type="Cancelled")
             lineage_list = [[str(tid), int(r)] for tid, r in input_lineage]
-            data_json = _json_dumps(data)
-            artifacts_json = _json_dumps(artifacts)
-            _check_handle_limit(data_json, f"snapshot data ({ticket_id})")
-            _check_handle_limit(artifacts_json, f"snapshot artifact handles ({ticket_id})")
+            validate_column_value(wf_snapshots.c.data_json, data)
+            validate_column_value(wf_snapshots.c.artifacts_json, artifacts)
             values = {
                 "run_id": run_id,
                 "ticket_id": ticket_id,
@@ -532,10 +536,10 @@ class WorkflowStore(WorkflowStoreOps):
                 "role": role,
                 "instance_key": instance_key,
                 "input_digest": input_digest,
-                "input_lineage_json": _json_dumps(lineage_list),
-                "data_json": data_json,
-                "artifacts_json": artifacts_json,
-                "git_commit_json": None if git_commit is None else _json_dumps(git_commit),
+                "input_lineage_json": lineage_list,
+                "data_json": data,
+                "artifacts_json": artifacts,
+                "git_commit_json": git_commit,
                 "session_id": session_id,
                 "invocation_id": invocation_id,
                 "waived": 1 if waived else 0,
@@ -548,11 +552,14 @@ class WorkflowStore(WorkflowStoreOps):
             if existing is not None:
                 json_fields = {"input_lineage_json", "data_json", "artifacts_json", "git_commit_json"}
                 previous = {
-                    key: _json_dumps(json.loads(existing[key])) if key in json_fields and existing[key] is not None
-                    else existing[key]
+                    key: _json_dumps(existing[key]) if key in json_fields and existing[key] is not None else existing[key]
                     for key in values if key != "created_at"
                 }
-                if any(values[key] != value for key, value in previous.items()):
+                current = {
+                    key: _json_dumps(values[key]) if key in json_fields and values[key] is not None else values[key]
+                    for key in previous
+                }
+                if any(current[key] != value for key, value in previous.items()):
                     raise ContractError(f"conflicting settlement for immutable snapshot {ticket_id} v{rev}")
                 return self._decode_snapshot(existing)
 
@@ -560,14 +567,16 @@ class WorkflowStore(WorkflowStoreOps):
                 raise ContractError(f"stale settlement for {ticket_id} v{rev} (current_rev={row['current_rev']})")
 
             conn.execute(sa.insert(wf_snapshots).values(**values))
+            update_where = [
+                wf_tickets.c.run_id == run_id,
+                wf_tickets.c.ticket_id == ticket_id,
+                wf_tickets.c.current_rev == rev,
+            ]
+            if not allow_cancelled_ticket:
+                update_where.append(wf_tickets.c.state != "cancelled")
             res = conn.execute(
                 sa.update(wf_tickets)
-                .where(
-                    wf_tickets.c.run_id == run_id,
-                    wf_tickets.c.ticket_id == ticket_id,
-                    wf_tickets.c.current_rev == rev,
-                    wf_tickets.c.state != "cancelled",
-                )
+                .where(*update_where)
                 .values(
                     settled_rev=rev,
                     state="settled",
@@ -614,10 +623,10 @@ class WorkflowStore(WorkflowStoreOps):
             "role": str(row["role"]),
             "instance_key": row["instance_key"],
             "input_digest": str(row["input_digest"]),
-            "input_lineage": [(str(x[0]), int(x[1])) for x in json.loads(row["input_lineage_json"])],
-            "data": json.loads(row["data_json"]),
-            "artifacts": json.loads(row["artifacts_json"]),
-            "git_commit": None if row["git_commit_json"] is None else json.loads(row["git_commit_json"]),
+            "input_lineage": [(str(x[0]), int(x[1])) for x in row["input_lineage_json"]],
+            "data": row["data_json"],
+            "artifacts": row["artifacts_json"],
+            "git_commit": row["git_commit_json"],
             "session_id": row["session_id"],
             "invocation_id": row["invocation_id"],
             "waived": bool(row["waived"]),

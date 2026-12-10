@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping, Sequence
 import functools
 import inspect
 from pathlib import Path
-import sys
 import time
 from typing import Any, cast
 
@@ -51,7 +50,7 @@ class Role:
         reworkable: bool = True,
         session_mode: str = "keyed",
         agent_config: Mapping[str, Any] | None = None,
-        cache_mounts: Sequence[BuildCacheMount] | None = None,
+        cache_mounts: Sequence[BuildCacheMount] | Callable[[], Sequence[BuildCacheMount]] | None = None,
     ) -> None:
         if not isinstance(name, str) or not name.strip():
             raise ContractError("Role name must be a non-empty string")
@@ -70,7 +69,13 @@ class Role:
         self.reworkable = bool(reworkable)
         self.session_mode = session_mode
         self.agent_config = dict(agent_config or {})
-        self.cache_mounts = tuple(cache_mounts or ())
+        self._cache_mounts: tuple[BuildCacheMount, ...] | Callable[[], Sequence[BuildCacheMount]] = (
+            cache_mounts if callable(cache_mounts) else tuple(cache_mounts or ())
+        )
+
+    @property
+    def cache_mounts(self) -> tuple[BuildCacheMount, ...]:
+        return tuple(self._cache_mounts()) if callable(self._cache_mounts) else self._cache_mounts
 
     def __getitem__(self, instance_key: str) -> BoundRole:
         if not isinstance(instance_key, str) or not instance_key.strip():
@@ -247,7 +252,7 @@ class StepHandle:
         session_mode: str = "keyed",
         timeout_seconds: float | None = None,
         isolate_process: bool = False,
-        cache_mounts: Sequence[BuildCacheMount] | None = None,
+        cache_mounts: Sequence[BuildCacheMount] | Callable[[], Sequence[BuildCacheMount]] | None = None,
     ) -> None:
         if session_mode not in ("keyed", "new"):
             raise ContractError("session_mode must be 'keyed' or 'new'")
@@ -268,18 +273,15 @@ class StepHandle:
         self.session_mode = session_mode
         self.timeout_seconds = timeout_seconds
         self.isolate_process = bool(isolate_process)
-        self.cache_mounts = tuple(cache_mounts or ())
+        self._cache_mounts: tuple[BuildCacheMount, ...] | Callable[[], Sequence[BuildCacheMount]] = (
+            cache_mounts if callable(cache_mounts) else tuple(cache_mounts or ())
+        )
         self._wants_ctx = self._detect_wants_ctx(fn)
         functools.update_wrapper(self, fn)
 
-    def __reduce__(self) -> str | tuple[Any, ...]:
-        mod_name = getattr(self, "__module__", "")
-        qn = getattr(self, "__qualname__", self.name)
-        nm = getattr(self, "__name__", self.name)
-        mod = sys.modules.get(mod_name)
-        if mod is not None and "<locals>" not in qn and getattr(mod, nm, None) is self:
-            return str(qn)
-        return super().__reduce__()
+    @property
+    def cache_mounts(self) -> tuple[BuildCacheMount, ...]:
+        return tuple(self._cache_mounts()) if callable(self._cache_mounts) else self._cache_mounts
 
     @staticmethod
     def _detect_wants_ctx(fn: Callable[..., Any]) -> bool:
@@ -345,7 +347,7 @@ def step(
     session_mode: str = "keyed",
     timeout_seconds: float | None = None,
     isolate_process: bool = False,
-    cache_mounts: Sequence[BuildCacheMount] | None = None,
+    cache_mounts: Sequence[BuildCacheMount] | Callable[[], Sequence[BuildCacheMount]] | None = None,
 ) -> Any:
     """Decorator defining a `@step` with Triad contracts, optional timeout, and optional process isolation."""
 

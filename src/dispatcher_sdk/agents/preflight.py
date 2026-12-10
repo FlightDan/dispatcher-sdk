@@ -133,6 +133,16 @@ def run_preflight(
                             path=f"agents.{role}.{field_name}",
                         )
                     )
+        inline_prompt = cfg.get("prompt_text")
+        if inline_prompt is not None and (not isinstance(inline_prompt, str) or not inline_prompt.strip()):
+            diagnostics.append(
+                DiagnosticItem(
+                    code="CFG_PROMPT_TEXT_INVALID",
+                    severity="error",
+                    message=f"agent {role!r} prompt_text must be a non-empty string when provided",
+                    path=f"agents.{role}.prompt_text",
+                )
+            )
         comp = cfg.get("completion") or {}
         if comp.get("mode") == "goal":
             vname = comp.get("validator")

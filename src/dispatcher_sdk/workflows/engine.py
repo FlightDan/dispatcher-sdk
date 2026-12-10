@@ -16,52 +16,26 @@ from uuid import uuid4
 
 from dbos import DBOS, SetWorkflowID
 
+from ..core.budget import BudgetLedger, BudgetSpec
 from ..core.db import DatabaseManager, active_dbos_url
-from ..core.errors import canonical_json
+from ..core.errors import BudgetError, canonical_json
 from ..workspace.blobs import BlobStore
 from ..workspace.git_store import GitStore
 from ._dsl import (
-    _ACTIVE_CTX,
-    BoundRole,
-    BoundStep,
-    ConvergeTurn,
-    Role,
-    StepContext,
-    StepHandle,
-    SubworkflowDefinition,
-    Ticket,
-    WorkflowContext,
-    WorkflowDefinition,
-    _SuspendWorkflow,
-    step,
-    subworkflow,
-    workflow,
+    _ACTIVE_CTX, BoundRole, BoundStep, ConvergeTurn, Role, StepContext, StepHandle,
+    SubworkflowDefinition, Ticket, WorkflowContext, WorkflowDefinition, _SuspendWorkflow, step, subworkflow, workflow,
 )
 from ._definitions import RunDefinitions, active_definitions, collect_definitions, definitions_for
 from ._executor import execute_ticket
 from ._run_lease import (
-    DriverLease,
-    LeaseLostError,
-    acquire_run_lease,
-    heartbeat_run_lease,
-    park_run_waiting_if_blocked,
-    ready_tickets_for_run,
-    release_run_lease,
+    DriverLease, LeaseLostError, acquire_run_lease, heartbeat_run_lease,
+    park_run_waiting_if_blocked, ready_tickets_for_run, release_run_lease,
 )
 from ._runtime_bridge import EphemeralWorkspaceAdapter, settlement_path
-from ._supervision import (
-    handle_branch_fault,
-    maybe_periodic_supervision,
-    reconcile_interrupted_tickets,
-)
+from ._supervision import handle_branch_fault, maybe_periodic_supervision, reconcile_interrupted_tickets
 from .contracts import (
-    ArtifactHandle,
-    CircuitBreakerTrippedError,
-    ContractError,
-    GitCommitRef,
-    Snapshot,
-    WorkflowExecutionError,
-    validate_schema,
+    ArtifactHandle, CircuitBreakerTrippedError, ContractError, GitCommitRef, Snapshot,
+    WorkflowExecutionError, validate_schema,
 )
 from .store import WorkflowStore
 
@@ -160,6 +134,7 @@ class WorkflowEngine:
             self.enable_dbos = use_dbos
 
         self.store = WorkflowStore(self.db)
+        self.budget = BudgetLedger(self.db)
         self.handlers: dict[str, Callable[..., Any]] = dict(handlers or {})
         self.adapter = adapter
         self.max_workers = max(1, int(max_workers))
@@ -192,6 +167,43 @@ class WorkflowEngine:
 
         return _is_cancelled
 
+    @staticmethod
+    def run_budget_scope_id(run_id: str) -> str:
+        return f"run:{run_id}"
+
+    def configure_run_budget(
+        self,
+        run_id: str,
+        spec: BudgetSpec | Mapping[str, Any],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        budget_spec = spec if isinstance(spec, BudgetSpec) else BudgetSpec.from_mapping(spec)
+        return self.budget.initialize_scope(
+            scope_id=self.run_budget_scope_id(run_id),
+            root_run_id=run_id,
+            configured=budget_spec,
+            now=now,
+            allow_zero_limits=True,
+        )
+
+    def has_run_budget(self, run_id: str) -> bool:
+        return self.budget.has_scope(self.run_budget_scope_id(run_id))
+
+    def _charge_run_role_budget(self, run_id: str) -> None:
+        scope_id = self.run_budget_scope_id(run_id)
+        if not self.budget.has_scope(scope_id):
+            return
+        snap = self.budget.snapshot(scope_id)
+        tok_cap = snap["limits"].get("tokens")
+        tok_used = int(snap["used"].get("tokens", 0))
+        if tok_cap is not None and tok_used >= int(tok_cap):
+            raise BudgetError(
+                f"tokens budget exhausted in scope {scope_id!r}: {tok_used} >= {tok_cap}",
+                code="budget_tokens_exhausted",
+            )
+        self.budget.charge(scope_id, agent_calls=1)
+
     def _invoke_agent(self, run_id: str, role: str, payload: Any, **kwargs: Any) -> Any:
         from ..agents._lifecycle import _BEFORE_INVOCATION_WRITE
 
@@ -200,9 +212,13 @@ class WorkflowEngine:
             if row is None or row["status"] != "running":
                 raise WorkflowExecutionError("workflow is no longer running", error_type="Cancelled")
 
+        call_kwargs = dict(kwargs)
+        scope_id = self.run_budget_scope_id(run_id)
+        if "parent_budget_scope_id" not in call_kwargs and self.budget.has_scope(scope_id):
+            call_kwargs["parent_budget_scope_id"] = scope_id
         token = _BEFORE_INVOCATION_WRITE.set(require_running)
         try:
-            return self.agent_app.invoke(role, payload, **kwargs)
+            return self.agent_app.invoke(role, payload, **call_kwargs)
         finally:
             _BEFORE_INVOCATION_WRITE.reset(token)
 
@@ -307,6 +323,7 @@ class WorkflowEngine:
         reason: str = "reopened",
         request: Any = ...,
         reset_stage: str | None = None,
+        allow_cancelled: bool = False,
     ) -> dict[str, Any]:
         from ._store_ops import _UNSET
 
@@ -315,7 +332,21 @@ class WorkflowEngine:
             reason=reason,
             request_obj=_UNSET if request is ... else request,
             reset_stage=reset_stage,
+            allow_cancelled=allow_cancelled,
         )
+
+    def recover_failed_run(self, run_id: str, *, reason: str, expected_epoch: int, expected_revision: int) -> dict[str, Any]:
+        """Restart a failed workflow only while the observed version has no coordination wait."""
+        from ._store_ops import _UNSET
+
+        store = self.store
+        with store.run_transaction(run_id, control=True):
+            current = store.get_run(run_id)
+            if (current["status"] != "failed" or current["revision"] != expected_revision
+                    or store.get_reopen_epoch(run_id) != expected_epoch or store.list_open_waits(run_id)):
+                return {"run_id": run_id, "status": "blocked", "reason": "recovery_guard_changed"}
+            return store._reopen(run_id, reason=reason, request_obj=_UNSET, reset_stage=None,
+                                allow_cancelled=False, release_open_waits=False)
 
     def cancel_run(self, run_id: str, *, reason: str = "cancelled", wait: bool = False, timeout: float = 10.0) -> dict[str, Any]:
         with self._lock:
@@ -595,21 +626,7 @@ class WorkflowEngine:
 
 
 __all__ = [
-    "BoundRole",
-    "BoundStep",
-    "ConvergeTurn",
-    "EphemeralWorkspaceAdapter",
-    "MAX_WORKFLOW_APP_STATE_BYTES",
-    "Role",
-    "StepContext",
-    "StepHandle",
-    "SubworkflowDefinition",
-    "Ticket",
-    "WorkflowContext",
-    "WorkflowDefinition",
-    "WorkflowEngine",
-    "WorkflowRun",
-    "step",
-    "subworkflow",
-    "workflow",
+    "BoundRole", "BoundStep", "ConvergeTurn", "EphemeralWorkspaceAdapter", "MAX_WORKFLOW_APP_STATE_BYTES",
+    "Role", "StepContext", "StepHandle", "SubworkflowDefinition", "Ticket", "WorkflowContext",
+    "WorkflowDefinition", "WorkflowEngine", "WorkflowRun", "step", "subworkflow", "workflow",
 ]

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-import json
 import math
 import threading
 import time
@@ -71,6 +70,13 @@ class BudgetLedger:
             with self.db.begin() as owned:
                 yield owned
 
+    def has_scope(self, scope_id: str) -> bool:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                sa.select(sdk_budgets.c.scope_id).where(sdk_budgets.c.scope_id == scope_id)
+            ).first()
+            return row is not None
+
     def initialize_scope(
         self,
         *,
@@ -80,6 +86,7 @@ class BudgetLedger:
         parent_scope_id: str | None = None,
         now: float | None = None,
         conn: sa.Connection | None = None,
+        allow_zero_limits: bool = False,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else now
         with self._tx(conn) as tx, self._lock:
@@ -101,8 +108,8 @@ class BudgetLedger:
                 prow = tx.execute(p_stmt).mappings().first()
                 if prow is None:
                     raise BudgetError(f"parent budget scope {parent_scope_id!r} not found", code="budget_missing_parent")
-                p_lim = json.loads(prow["limits_json"])
-                p_used = json.loads(prow["used_json"])
+                p_lim = prow["limits_json"]
+                p_used = prow["used_json"]
 
                 p_deadline = p_lim.get("deadline")
                 if p_deadline is not None:
@@ -123,6 +130,14 @@ class BudgetLedger:
 
                 if effective["agent_calls"] is not None and int(effective["agent_calls"]) <= 0:
                     raise BudgetError("parent agent_calls budget exhausted", code="budget_agent_calls_exhausted")
+                if effective["tokens"] is not None and int(effective["tokens"]) <= 0:
+                    raise BudgetError("parent tokens budget exhausted", code="budget_tokens_exhausted")
+
+            if not allow_zero_limits:
+                if effective["agent_calls"] is not None and int(effective["agent_calls"]) <= 0:
+                    raise BudgetError("agent_calls budget exhausted", code="budget_agent_calls_exhausted")
+                if effective["tokens"] is not None and int(effective["tokens"]) <= 0:
+                    raise BudgetError("tokens budget exhausted", code="budget_tokens_exhausted")
 
             limits_payload = {
                 "deadline": deadline,
@@ -141,9 +156,9 @@ class BudgetLedger:
                     "scope_id": scope_id,
                     "parent_scope_id": parent_scope_id,
                     "root_run_id": root_run_id,
-                    "limits_json": json.dumps(limits_payload),
-                    "used_json": json.dumps(used_payload),
-                    "reserved_json": json.dumps(reserved_payload),
+                    "limits_json": limits_payload,
+                    "used_json": used_payload,
+                    "reserved_json": reserved_payload,
                     "updated_at": ts,
                 },
                 conflict_cols=("scope_id",),
@@ -206,7 +221,7 @@ class BudgetLedger:
                 tx.execute(
                     sa.update(sdk_budgets)
                     .where(sdk_budgets.c.scope_id == item["scope_id"])
-                    .values(used_json=json.dumps(used), updated_at=ts)
+                    .values(used_json=used, updated_at=ts)
                 )
                 item["used"] = used
             return chain[0]
@@ -248,7 +263,7 @@ class BudgetLedger:
                 tx.execute(
                     sa.update(sdk_budgets)
                     .where(sdk_budgets.c.scope_id == item["scope_id"])
-                    .values(used_json=json.dumps(used), updated_at=ts)
+                    .values(used_json=used, updated_at=ts)
                 )
 
     def snapshot(self, scope_id: str, *, now: float | None = None) -> dict[str, Any]:
@@ -299,9 +314,9 @@ class BudgetLedger:
             "scope_id": str(row["scope_id"]),
             "parent_scope_id": row["parent_scope_id"],
             "root_run_id": str(row["root_run_id"]),
-            "limits": json.loads(row["limits_json"]),
-            "used": json.loads(row["used_json"]),
-            "reserved": json.loads(row["reserved_json"]),
+            "limits": row["limits_json"],
+            "used": row["used_json"],
+            "reserved": row["reserved_json"],
         }
 
 

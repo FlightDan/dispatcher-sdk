@@ -8,7 +8,6 @@ import hmac
 import json
 import os
 from pathlib import Path
-import pickle
 import secrets
 import shlex
 import stat
@@ -155,13 +154,8 @@ def _spawn_posix_worker(
     )
     src_root = str(Path(__file__).resolve().parents[2])
     existing_pp = guard_env.get("PYTHONPATH", "")
-    guard_env["PYTHONPATH"] = f"{src_root}:{existing_pp}" if existing_pp else src_root
-    worker_script = Path(__file__).with_name("_subreaper_worker.py")
-    worker_cmd = (
-        [sys.executable, str(worker_script)]
-        if worker_script.is_file()
-        else [sys.executable, "-m", "dispatcher_sdk.core._subreaper_worker"]
-    )
+    guard_env["PYTHONPATH"] = os.pathsep.join([src_root, existing_pp]) if existing_pp else src_root
+    worker_cmd = [sys.executable, "-m", "dispatcher_sdk.core._subreaper_worker"]
     try:
         proc = subprocess.Popen(
             [*worker_cmd, "--subreaper-exec", str(ctrl_r), str(spec_r)],
@@ -501,6 +495,10 @@ def run_isolated_step(
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute a @step(isolate_process=True) function in an isolated supervised child process."""
+    import cloudpickle
+    from tblib import pickling_support
+
+    pickling_support.install()
     with tempfile.TemporaryDirectory(prefix="sdk-isostep-") as tmp:
         tmp_dir = Path(tmp)
         payload_path = tmp_dir / "payload.pkl"
@@ -519,31 +517,17 @@ def run_isolated_step(
             pp_parts.append(old_pp)
         child_pp = os.pathsep.join(pp_parts)
 
-        fn_obj: Any = target_fn
-        fn_file: str | None = None
-        fn_name: str | None = None
-        if mod_file and (
-            mod_name == "__main__"
-            or mod_name.startswith("_dispatcher_testrun_")
-            or Path(mod_file).stem != mod_name.rsplit(".", 1)[-1]
-        ):
-            fn_obj = None
-            fn_file = str(Path(mod_file).resolve())
-            fn_name = str(getattr(target_fn, "__name__", ""))
-
         try:
-            blob = pickle.dumps(
+            blob = cloudpickle.dumps(
                 {
-                    "fn": fn_obj,
-                    "fn_file": fn_file,
-                    "fn_name": fn_name,
+                    "fn": target_fn,
                     "args": args,
                     "kwargs": dict(kwargs),
                     "meta": dict(step_meta),
                 }
             )
         except Exception as exc:
-            raise ValueError(f"isolate_process=True requires a pickleable step function and inputs: {exc}") from exc
+            raise ValueError(f"isolate_process=True requires a serializable step function and inputs: {exc}") from exc
         payload_path.write_bytes(blob)
         res = run_supervised_subprocess(
             [sys.executable, "-m", "dispatcher_sdk.core._subreaper_worker", "--run-step", str(payload_path), str(result_path)],
@@ -564,58 +548,13 @@ def run_isolated_step(
             raise RuntimeError(
                 f"isolated step exited abnormally (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
             )
-        out = pickle.loads(result_path.read_bytes())
+        out = cloudpickle.loads(result_path.read_bytes())
         if not out["ok"]:
-            raise _reconstruct_isolated_error(out["error"], reaped=res.reaped)
+            worker_exc = out["exc"]
+            if isinstance(worker_exc, StepTimeoutError):
+                worker_exc.reaped = res.reaped and bool(getattr(worker_exc, "reaped", True))
+            raise worker_exc
         return out
-
-
-def _reconstruct_isolated_error(err: Mapping[str, Any], *, reaped: bool) -> BaseException:
-    etype = str(err.get("type") or "RuntimeError")
-    msg = str(err.get("message") or "")
-    if etype == "StepTimeoutError":
-        return StepTimeoutError(msg, reaped=reaped and bool(err.get("reaped", True)), timed_out=bool(err.get("timed_out", True)))
-    if etype == "ValueError":
-        return ValueError(msg)
-    if etype == "PermissionError":
-        return PermissionError(msg)
-    if etype == "TimeoutError":
-        return TimeoutError(msg)
-    if etype == "FileNotFoundError":
-        return FileNotFoundError(msg)
-    if etype == "TypeError":
-        return TypeError(msg)
-    if etype == "KeyError":
-        return KeyError(msg)
-    try:
-        from ..workflows import contracts as wf_contracts
-        from . import errors as core_errors
-
-        for mod in (wf_contracts, core_errors):
-            cls = getattr(mod, etype, None)
-            if isinstance(cls, type) and issubclass(cls, BaseException):
-                exc_cls: Any = cls
-                if etype == "DirtyWorkspaceError":
-                    return exc_cls(msg, dirty_paths=err.get("dirty_paths") or ())
-                if etype == "GitMergeConflictError":
-                    return exc_cls(msg, conflicts=err.get("conflicts") or ())
-                if etype == "WorkflowExecutionError":
-                    return exc_cls(
-                        msg,
-                        ticket_id=err.get("ticket_id"),
-                        error_type=err.get("error_type"),
-                        details=err.get("details") or {},
-                    )
-                if etype == "RecoveryRequiredError":
-                    return exc_cls(msg, intent_key=err.get("intent_key"), details=err.get("details") or {})
-                if etype in ("AdapterError", "AdapterUnavailableError"):
-                    return exc_cls(msg, code=err.get("code") or "adapter_error", details=err.get("details") or {})
-                if etype == "BudgetError":
-                    return exc_cls(msg, code=err.get("code") or "budget_exhausted")
-                return exc_cls(msg)
-    except Exception:
-        pass
-    return RuntimeError(f"{etype}: {msg}")
 
 
 __all__ = [

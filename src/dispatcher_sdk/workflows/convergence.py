@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-import json
 import time
 from typing import Any
 
 import sqlalchemy as sa
 
 from ..core.db import wf_converge_loops, wf_decisions, wf_tickets
-from ..core.errors import canonical_json
 from ..core.machines import TicketLineageMachine
+from ._rework_targets import (
+    _format_target_candidate,
+    collect_reachable_rework_targets,
+    resolve_rework_target,
+    resolve_rework_targets,
+)
 from .contracts import (
     CircuitBreakerPolicy,
     CircuitBreakerTrippedError,
@@ -20,121 +24,7 @@ from .contracts import (
     InvalidReworkTargetError,
     validate_schema,
 )
-from .store import WorkflowStore, _json_dumps
-from ._store_ops import _check_handle_limit
-
-
-def collect_reachable_rework_targets(
-    tickets_by_id: Mapping[str, Mapping[str, Any]],
-    seed_ticket_ids: Iterable[str],
-) -> dict[str, Mapping[str, Any]]:
-    """Collect all reworkable tickets upstream of ``seed_ticket_ids``, spanning settled subworkflows."""
-    visited: set[str] = set()
-    queue: list[str] = [str(tid) for tid in seed_ticket_ids]
-    targets: dict[str, Mapping[str, Any]] = {}
-
-    while queue:
-        tid = queue.pop(0)
-        if tid in visited:
-            continue
-        visited.add(tid)
-        row = tickets_by_id.get(tid)
-        if row is None:
-            continue
-        if bool(row.get("reworkable")):
-            targets[tid] = row
-
-        for dep in row.get("input_lineage") or ():
-            dep_id = str(dep[0])
-            if dep_id not in visited:
-                queue.append(dep_id)
-
-        if row.get("kind") == "subworkflow":
-            prefix = f"{tid}/"
-            for child_id, child_row in tickets_by_id.items():
-                scope = str(child_row.get("scope_path") or "")
-                if (scope == tid or scope.startswith(prefix)) and child_id not in visited:
-                    queue.append(child_id)
-
-    return targets
-
-
-def _format_target_candidate(row: Mapping[str, Any]) -> str:
-    role = str(row.get("role") or "")
-    key = row.get("instance_key")
-    return f"{role}[{key}]" if key is not None else role
-
-
-def resolve_rework_target(
-    target: Any,
-    *,
-    tickets_by_id: Mapping[str, Mapping[str, Any]],
-    allowed_target_ids: Iterable[str],
-) -> tuple[str, Mapping[str, Any]]:
-    """Resolve a Decision rework target (Ticket, BoundRole, Role, ticket_id, or role selector)."""
-    allowed = list(dict.fromkeys(str(tid) for tid in allowed_target_ids))
-    allowed_set = set(allowed)
-
-    explicit_tid = getattr(target, "ticket_id", None)
-    if isinstance(explicit_tid, str) and explicit_tid:
-        row = tickets_by_id.get(explicit_tid)
-        if row is None:
-            raise InvalidReworkTargetError(f"unknown rework target ticket {explicit_tid!r}")
-        if explicit_tid not in allowed_set:
-            raise InvalidReworkTargetError(
-                f"ticket {explicit_tid!r} is not reachable in this converge scope; allowed={allowed!r}"
-            )
-        if not bool(row.get("reworkable")):
-            raise InvalidReworkTargetError(f"ticket {explicit_tid!r} is marked non-reworkable")
-        return explicit_tid, row
-
-    role_attr = getattr(target, "role", None)
-    if role_attr is not None and hasattr(role_attr, "name"):
-        role_name = str(role_attr.name)
-        inst_key = getattr(target, "instance_key", None)
-    elif hasattr(target, "name") and (hasattr(target, "declared_artifacts") or hasattr(target, "reworkable")):
-        role_name = str(target.name)
-        inst_key = None
-    elif isinstance(target, str):
-        s = target.strip()
-        if s in tickets_by_id:
-            if s not in allowed_set:
-                raise InvalidReworkTargetError(f"ticket {s!r} is not reachable in allowed rework targets {allowed!r}")
-            row = tickets_by_id[s]
-            if not bool(row.get("reworkable")):
-                raise InvalidReworkTargetError(f"ticket {s!r} is marked non-reworkable")
-            return s, row
-        if "[" in s and s.endswith("]"):
-            role_name, rest = s.split("[", 1)
-            role_name = role_name.strip()
-            inst_key = rest[:-1]
-        else:
-            role_name = s
-            inst_key = None
-    else:
-        raise InvalidReworkTargetError(f"cannot interpret rework target {target!r}")
-
-    matches: list[tuple[str, Mapping[str, Any]]] = []
-    for tid in allowed:
-        row = tickets_by_id.get(tid)
-        if row is None or not bool(row.get("reworkable")):
-            continue
-        if str(row.get("role")) != role_name:
-            continue
-        if inst_key is not None and str(row.get("instance_key")) != str(inst_key):
-            continue
-        matches.append((tid, row))
-
-    if not matches:
-        raise InvalidReworkTargetError(
-            f"rework target {target!r} matched no reworkable ticket in allowed targets {allowed!r}"
-        )
-    if len(matches) > 1:
-        labels = [f"{tid}({_format_target_candidate(r)})" for tid, r in matches]
-        raise InvalidReworkTargetError(
-            f"rework target {target!r} is ambiguous across {labels!r}; pass a Ticket or Role[key]"
-        )
-    return matches[0]
+from .store import WorkflowStore
 
 
 def _apply_loop_breaker(
@@ -149,12 +39,19 @@ def _apply_loop_breaker(
     reviewer_ticket_id: str,
     decision: Decision,
     breaker: CircuitBreakerPolicy | None,
+    resolved_targets: tuple[tuple[str, Mapping[str, Any]], ...] | list[tuple[str, Mapping[str, Any]]] | None = None,
 ) -> tuple[CircuitBreakerTrippedError | None, str | None, dict[str, Any] | None]:
-    max_rounds = None if breaker is None else breaker.max_rounds
-    loop_row = store.get_or_create_loop(run_id, loop_key, max_rounds=max_rounds)
+    requested_max_rounds = None if breaker is None else breaker.max_rounds
+    loop_row = store.get_or_create_loop(run_id, loop_key, max_rounds=requested_max_rounds)
+    persisted_max = loop_row.get("max_rounds")
+    max_candidates = [int(v) for v in (requested_max_rounds, persisted_max) if v is not None]
+    max_rounds = max(max_candidates) if max_candidates else None
     counts: dict[str, int] = dict(loop_row.get("target_rework_counts") or {})
-    new_count = int(counts.get(target_tid, 0)) + 1
-    counts[target_tid] = new_count
+    targets_list = list(resolved_targets) if resolved_targets else [(target_tid, target_row)]
+    for tid, _ in targets_list:
+        counts[tid] = int(counts.get(tid, 0)) + 1
+    max_tid, max_row = max(targets_list, key=lambda pair: int(counts[pair[0]]))
+    new_count = int(counts[max_tid])
     verdict = TicketLineageMachine.evaluate_circuit_breaker(
         loop_key=loop_key,
         next_round=next_round,
@@ -166,10 +63,10 @@ def _apply_loop_breaker(
         max_rounds=max_rounds,
         max_rounds_per_target=None if breaker is None else breaker.max_rounds_per_target,
         max_stagnant_rounds=None if breaker is None else breaker.max_stagnant_rounds,
-        target_label=_format_target_candidate(target_row),
+        target_label=_format_target_candidate(max_row),
     )
     if verdict.tripped:
-        report = {
+        report: dict[str, Any] = {
             "loop_key": loop_key,
             "round": int(loop_row["current_round"]),
             "next_round": next_round,
@@ -179,16 +76,18 @@ def _apply_loop_breaker(
             "best_metric": verdict.next_best,
             "reason": verdict.reason,
         }
+        if len(targets_list) > 1:
+            report["target_ticket_ids"] = [tid for tid, _ in targets_list]
         conn.execute(
             sa.update(wf_converge_loops)
             .where(wf_converge_loops.c.run_id == run_id, wf_converge_loops.c.loop_key == loop_key)
             .values(
                 state="tripped",
                 stagnant_rounds=verdict.next_stagnant,
-                best_metric_json=(None if verdict.next_best is None else _json_dumps(verdict.next_best)),
-                target_rework_counts_json=_json_dumps(counts),
+                best_metric_json=verdict.next_best,
+                target_rework_counts_json=counts,
                 tripped_reason=verdict.reason,
-                blocker_report_json=_json_dumps(report),
+                blocker_report_json=report,
             )
         )
         store._trace(conn, run_id, "circuit_breaker_tripped", ticket_id=reviewer_ticket_id, payload=report)
@@ -202,30 +101,41 @@ def _apply_loop_breaker(
             converged_round=None,
             input_digest=None,
             stagnant_rounds=verdict.next_stagnant,
-            best_metric_json=(None if verdict.next_best is None else _json_dumps(verdict.next_best)),
-            target_rework_counts_json=_json_dumps(counts),
+            best_metric_json=verdict.next_best,
+            target_rework_counts_json=counts,
         )
     )
     return None, None, None
 
 
-def _invalidate_rework_lineage(
+def _invalidate_multi_rework_lineage(
     conn: sa.Connection,
     store: WorkflowStore,
     *,
     run_id: str,
     tickets_by_id: Mapping[str, Mapping[str, Any]],
-    target_tid: str,
-    feedback_obj: dict[str, Any] | None,
+    feedback_by_target: Mapping[str, dict[str, Any] | None],
     loop_key: str | None,
     now: float,
 ) -> tuple[dict[str, int], list[str]]:
-    invalidation = TicketLineageMachine.compute_rework_invalidation(tickets_by_id, target_tid)
+    per_target = {
+        tid: TicketLineageMachine.compute_rework_invalidation(tickets_by_id, tid)
+        for tid in feedback_by_target
+    }
+    invalidation: dict[str, int] = {}
+    for inv_map in per_target.values():
+        for tid, next_rev in inv_map.items():
+            invalidation[tid] = max(invalidation.get(tid, 0), next_rev)
+    root_targets = {
+        tid
+        for tid in feedback_by_target
+        if not any(tid in inv_map for other_tid, inv_map in per_target.items() if other_tid != tid)
+    }
     reopened_loops: list[str] = []
     for tid, next_rev in invalidation.items():
         row = tickets_by_id[tid]
-        fb_val = _json_dumps(feedback_obj) if tid == target_tid and feedback_obj is not None else None
-        next_state = "pending" if tid == target_tid else "invalidated"
+        fb_val = feedback_by_target.get(tid)
+        next_state = "pending" if tid in root_targets else "invalidated"
         conn.execute(
             sa.update(wf_tickets)
             .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == tid)
@@ -246,9 +156,31 @@ def _invalidate_rework_lineage(
                 run_id,
                 "loop_reopened",
                 ticket_id=tid,
-                payload={"loop_key": owner_lk, "new_round": reopened_round, "trigger_ticket": target_tid},
+                payload={"loop_key": owner_lk, "new_round": reopened_round, "trigger_ticket": next(iter(feedback_by_target))},
             )
     return invalidation, reopened_loops
+
+
+def _invalidate_rework_lineage(
+    conn: sa.Connection,
+    store: WorkflowStore,
+    *,
+    run_id: str,
+    tickets_by_id: Mapping[str, Mapping[str, Any]],
+    target_tid: str,
+    feedback_obj: dict[str, Any] | None,
+    loop_key: str | None,
+    now: float,
+) -> tuple[dict[str, int], list[str]]:
+    return _invalidate_multi_rework_lineage(
+        conn,
+        store,
+        run_id=run_id,
+        tickets_by_id=tickets_by_id,
+        feedback_by_target={target_tid: feedback_obj},
+        loop_key=loop_key,
+        now=now,
+    )
 
 
 def apply_unified_decision(
@@ -291,6 +223,7 @@ def apply_unified_decision(
         applied = 1
         decision_reason = decision.reason
         decision_report = decision.report
+        decision_data = dict(decision.data) if isinstance(decision.data, Mapping) else decision.data
 
         if action == "ok" and not (source_kind == "supervisor" and faulted_ticket_id is not None):
             if loop_key is not None and mark_converged:
@@ -311,7 +244,7 @@ def apply_unified_decision(
                     .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == wait_tid)
                     .values(
                         state="waiting",
-                        error_json=_json_dumps({"wait_key": decision.wait_key, "reason": decision.reason}),
+                        error_json={"wait_key": decision.wait_key, "reason": decision.reason},
                         updated_at=now,
                     )
                 )
@@ -325,11 +258,16 @@ def apply_unified_decision(
             outcome = {"action": "wait", "status": "waiting", "wait_key": decision.wait_key}
 
         elif action == "rework":
-            target_tid, target_row = resolve_rework_target(
-                decision.target,
+            resolved_targets = resolve_rework_targets(
+                decision,
                 tickets_by_id=tickets_by_id,
                 allowed_target_ids=allowed_list,
             )
+            target_tid, target_row = resolved_targets[0]
+            if len(resolved_targets) > 1:
+                base_data = dict(decision_data) if isinstance(decision_data, Mapping) else {}
+                base_data["target_ticket_ids"] = [tid for tid, _ in resolved_targets]
+                decision_data = base_data
 
             next_round = int(round_num or 1) + 1
             if loop_key is not None:
@@ -344,6 +282,7 @@ def apply_unified_decision(
                     reviewer_ticket_id=reviewer_ticket_id,
                     decision=decision,
                     breaker=breaker,
+                    resolved_targets=resolved_targets,
                 )
                 if tripped_error is not None:
                     applied = 0
@@ -351,38 +290,42 @@ def apply_unified_decision(
                     decision_report = trip_report
 
             if tripped_error is None:
-                feedback_obj = {
-                    "round": next_round if loop_key is not None else int(target_row["current_rev"]),
-                    "prior_rev": int(target_row["settled_rev"] or target_row["current_rev"]),
-                    "instructions": decision.instructions or "",
-                    "reason": decision.reason,
-                    "reviewer_ticket_id": reviewer_ticket_id,
-                    "supervisor_artifacts": supervisor_artifacts or {},
+                feedback_by_target = {
+                    tid: {
+                        "round": next_round if loop_key is not None else int(t_row["current_rev"]),
+                        "prior_rev": int(t_row["settled_rev"] or t_row["current_rev"]),
+                        "instructions": decision.instructions or "",
+                        "reason": decision.reason,
+                        "reviewer_ticket_id": reviewer_ticket_id,
+                        "supervisor_artifacts": supervisor_artifacts or {},
+                    }
+                    for tid, t_row in resolved_targets
                 }
-                invalidation, reopened_loops = _invalidate_rework_lineage(
+                invalidation, reopened_loops = _invalidate_multi_rework_lineage(
                     conn,
                     store,
                     run_id=run_id,
                     tickets_by_id=tickets_by_id,
-                    target_tid=target_tid,
-                    feedback_obj=feedback_obj,
+                    feedback_by_target=feedback_by_target,
                     loop_key=loop_key,
                     now=now,
                 )
-                store._trace(
-                    conn,
-                    run_id,
-                    "rework_triggered",
-                    ticket_id=target_tid,
-                    rev=invalidation[target_tid],
-                    payload={
-                        "loop_key": loop_key,
-                        "reviewer_ticket_id": reviewer_ticket_id,
-                        "instructions": decision.instructions,
-                        "affected_tickets": sorted(invalidation.keys()),
-                        "reopened_loops": reopened_loops,
-                    },
-                )
+                for tid, _ in resolved_targets:
+                    store._trace(
+                        conn,
+                        run_id,
+                        "rework_triggered",
+                        ticket_id=tid,
+                        rev=invalidation[tid],
+                        payload={
+                            "loop_key": loop_key,
+                            "reviewer_ticket_id": reviewer_ticket_id,
+                            "instructions": decision.instructions,
+                            "affected_tickets": sorted(invalidation.keys()),
+                            "reopened_loops": reopened_loops,
+                            **({"target_ticket_ids": [t for t, _ in resolved_targets]} if len(resolved_targets) > 1 else {}),
+                        },
+                    )
                 outcome = {
                     "action": "rework",
                     "status": "rework",
@@ -390,6 +333,8 @@ def apply_unified_decision(
                     "affected_tickets": sorted(invalidation.keys()),
                     "next_round": next_round,
                 }
+                if len(resolved_targets) > 1:
+                    outcome["target_ticket_ids"] = [t for t, _ in resolved_targets]
 
         elif action in ("retry", "ok"):
             retry_tid = faulted_ticket_id
@@ -585,20 +530,11 @@ def apply_unified_decision(
                     conn.execute(
                         sa.update(wf_tickets)
                         .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == subject_tid)
-                        .values(state="failed", error_json=_json_dumps(err_obj), updated_at=now)
+                        .values(state="failed", error_json=err_obj, updated_at=now)
                     )
                 store.update_run_status(run_id, "failed", error=err_obj)
             outcome = {"action": action, "status": action, "reason": decision.reason, "report": decision.report}
 
-        waive_fallback_json = None if decision.fallback_data is None else canonical_json(decision.fallback_data)
-        if waive_fallback_json is not None:
-            _check_handle_limit(waive_fallback_json, f"decision waive_fallback ({decision_key})")
-        report_json = None if decision_report is None else canonical_json(decision_report)
-        if report_json is not None:
-            _check_handle_limit(report_json, f"decision report ({decision_key})")
-        data_json = None if decision.data is None else canonical_json(decision.data)
-        if data_json is not None:
-            _check_handle_limit(data_json, f"decision data ({decision_key})")
         conn.execute(
             sa.insert(wf_decisions).values(
                 run_id=run_id,
@@ -611,19 +547,29 @@ def apply_unified_decision(
                 target_ticket_id=target_tid,
                 instructions=decision.instructions,
                 wait_key=decision.wait_key,
-                waive_fallback_json=waive_fallback_json,
-                report_json=report_json,
+                waive_fallback_json=decision.fallback_data,
+                report_json=decision_report,
                 reason=decision_reason,
-                progress_metric_json=(
-                    None if decision.progress_metric is None else json.dumps(decision.progress_metric)
-                ),
-                data_json=data_json,
-                allowed_targets_json=_json_dumps(allowed_list),
+                progress_metric_json=decision.progress_metric,
+                data_json=decision_data,
+                allowed_targets_json=allowed_list,
                 applied=applied,
                 created_at=now,
             )
         )
         if tripped_error is not None:
+            if faulted_ticket_id is not None and faulted_ticket_id in tickets_by_id:
+                park_err = {
+                    "type": type(tripped_error).__name__,
+                    "message": str(tripped_error),
+                    "ticket_id": faulted_ticket_id,
+                    "report": decision_report,
+                }
+                conn.execute(
+                    sa.update(wf_tickets)
+                    .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == faulted_ticket_id)
+                    .values(state="parked", error_json=park_err, updated_at=now)
+                )
             store.update_run_status(run_id, "parked_action_required", parked_report=decision_report)
         store._trace(
             conn,
@@ -647,4 +593,5 @@ __all__ = [
     "apply_unified_decision",
     "collect_reachable_rework_targets",
     "resolve_rework_target",
+    "resolve_rework_targets",
 ]

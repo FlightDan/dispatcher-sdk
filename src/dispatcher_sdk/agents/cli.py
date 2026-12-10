@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 from pathlib import Path
 import sys
 import tempfile
-import time
-from typing import Any
+from typing import Any, TypeVar
+
+import click
 
 from ..core.db import DatabaseManager, sdk_intents, sdk_invocations
 from ._lifecycle import resolve_invocation_recovery
@@ -18,6 +18,8 @@ from .app import AgentApp
 from .bash_harness import BashHarnessAdapter
 from .preflight import PreflightError, preflight_agents
 from .spec import AgentConfigurationError, ApplicationSpec
+
+_F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def _load_json_or_file(raw: str | None) -> Any:
@@ -28,59 +30,139 @@ def _load_json_or_file(raw: str | None) -> Any:
     return json.loads(raw)
 
 
-def _cmd_preflight(args: argparse.Namespace) -> int:
-    spec = ApplicationSpec.from_yaml(args.path)
-    if args.allow_internal_calls:
+def _db_options(*, default_state_dir: str | None = None, required_state_dir: bool = False) -> Callable[[_F], _F]:
+    def _decorator(fn: _F) -> _F:
+        fn = click.option("--database-url", default=None, help="Database URL override")(fn)
+        fn = click.option(
+            "--state-dir",
+            default=default_state_dir,
+            required=required_state_dir,
+            help="State directory path",
+        )(fn)
+        return fn
+
+    return _decorator
+
+
+def _json_option(fn: _F) -> _F:
+    return click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON output")(fn)
+
+
+@click.group(name="dispatcher-agents")
+def cli_app() -> None:
+    """Cleanroom CLI (`dispatcher-agents`) for preflight, run, inspect, resolve, terminate, and testrun."""
+
+
+def _run_preflight_impl(
+    path: str,
+    state_dir: str | None,
+    database_url: str | None,
+    env: bool,
+    allow_internal_calls: bool,
+    as_json: bool,
+) -> int:
+    spec = ApplicationSpec.from_yaml(path)
+    if allow_internal_calls:
         spec = spec.with_internal_calls()
     diags = preflight_agents(
         spec,
-        state_dir=args.state_dir,
-        database_url=args.database_url,
-        base_dir=Path(args.path).resolve().parent,
-        check_env=args.env,
-        adapters={"bash": BashHarnessAdapter()} if args.env else None,
+        state_dir=state_dir,
+        database_url=database_url,
+        base_dir=Path(path).resolve().parent,
+        check_env=env,
+        adapters={"bash": BashHarnessAdapter()} if env else None,
     )
-    if args.json:
+    if as_json:
         print(json.dumps({"ok": True, "diagnostics": [d.to_dict() for d in diags]}, ensure_ascii=False, indent=2))
     else:
         print(f"Preflight passed ({len(spec.to_dict()['agents'])} agents, {len(diags)} warnings).")
     return 0
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    prompt = args.prompt
+def _preflight_command() -> click.Command:
+    @click.command(help="Run side-effect-free preflight diagnostics")
+    @click.argument("path")
+    @_db_options()
+    @click.option("--env", is_flag=True)
+    @click.option("--allow-internal-calls", is_flag=True)
+    @_json_option
+    def _cmd(
+        path: str,
+        state_dir: str | None,
+        database_url: str | None,
+        env: bool,
+        allow_internal_calls: bool,
+        as_json: bool,
+    ) -> int:
+        return _run_preflight_impl(path, state_dir, database_url, env, allow_internal_calls, as_json)
+
+    return _cmd
+
+
+for _preflight_name in ("preflight", "validate"):
+    cli_app.add_command(_preflight_command(), name=_preflight_name)
+
+
+@cli_app.command("run", help="Run a single agent invocation")
+@click.argument("prompt", required=False, default=None)
+@click.option("-f", "--file", default=None)
+@click.option("-a", "--agent", default=None)
+@click.option("-m", "--model", default=None)
+@_db_options(default_state_dir="./.dispatcher-state")
+@click.option("--ephemeral", is_flag=True)
+@click.option("--timeout", type=float, default=300.0)
+@click.option("--request-id", default=None)
+@click.option("--no-preflight", is_flag=True)
+@click.option("--allow-internal-calls", is_flag=True)
+@_json_option
+def _cmd_run(
+    prompt: str | None,
+    file: str | None,
+    agent: str | None,
+    model: str | None,
+    state_dir: str,
+    database_url: str | None,
+    ephemeral: bool,
+    timeout: float,
+    request_id: str | None,
+    no_preflight: bool,
+    allow_internal_calls: bool,
+    as_json: bool,
+) -> int:
     if prompt is None and not sys.stdin.isatty():
         prompt = sys.stdin.read()
     if not prompt:
         raise ValueError("a prompt argument or piped stdin input is required")
 
-    if args.file:
-        spec = ApplicationSpec.from_yaml(args.file)
-        if args.allow_internal_calls:
+    if file:
+        spec = ApplicationSpec.from_yaml(file)
+        if allow_internal_calls:
             spec = spec.with_internal_calls()
     else:
-        if not args.model:
+        if not model:
             raise AgentConfigurationError("either --file or --model is required")
-        spec = ApplicationSpec({"agent": {}}, defaults={"runtime": {"name": "bash", "model": args.model}})
+        spec = ApplicationSpec({"agent": {}}, defaults={"runtime": {"name": "bash", "model": model}})
 
-    role = args.agent or next(iter(spec.to_dict()["agents"]))
+    role = agent or next(iter(spec.to_dict()["agents"]))
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    state_dir: str | Path = args.state_dir
-    if args.ephemeral:
+    eff_state_dir: str | Path = state_dir
+    if ephemeral:
         temp_dir = tempfile.TemporaryDirectory(prefix="dispatcher-ephemeral-")
-        state_dir = temp_dir.name
+        eff_state_dir = temp_dir.name
     try:
         with AgentApp(
             spec,
-            state_dir=state_dir,
-            database_url=args.database_url,
-            run_preflight_checks=not args.no_preflight,
-            base_dir=Path(args.file).resolve().parent if args.file else None,
+            state_dir=eff_state_dir,
+            database_url=database_url,
+            run_preflight_checks=not no_preflight,
+            base_dir=Path(file).resolve().parent if file else None,
         ) as app:
-            inv = app.invoke(role, prompt, request_id=args.request_id, timeout=args.timeout)
-            out = inv.wait(timeout=args.timeout)
-            if args.json:
-                print(json.dumps({"ok": True, "invocation_id": inv.invocation_id, "output": out}, ensure_ascii=False, indent=2))
+            inv = app.invoke(role, prompt, request_id=request_id, timeout=timeout)
+            out = inv.wait(timeout=timeout)
+            if as_json:
+                print(
+                    json.dumps({"ok": True, "invocation_id": inv.invocation_id, "output": out}, ensure_ascii=False, indent=2)
+                )
             else:
                 print(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=2))
             return 0
@@ -89,17 +171,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
             temp_dir.cleanup()
 
 
-def _cmd_inspect(args: argparse.Namespace) -> int:
+@cli_app.command("inspect", help="Inspect invocations and recovery intents")
+@_db_options(required_state_dir=True)
+@click.option("--agent", default=None)
+@click.option("--invocation-id", default=None)
+@click.option("--limit", type=int, default=50)
+def _cmd_inspect(
+    state_dir: str,
+    database_url: str | None,
+    agent: str | None,
+    invocation_id: str | None,
+    limit: int,
+) -> int:
     import sqlalchemy as sa
 
-    db = DatabaseManager(args.state_dir, database_url=args.database_url, enable_dbos=False, run_migrations=False)
+    db = DatabaseManager(state_dir, database_url=database_url, enable_dbos=False, run_migrations=False)
     try:
         with db.connect() as conn:
-            inv_stmt = sa.select(sdk_invocations).order_by(sdk_invocations.c.created_at.desc()).limit(args.limit)
-            if args.agent:
-                inv_stmt = inv_stmt.where(sdk_invocations.c.agent == args.agent)
-            if args.invocation_id:
-                inv_stmt = inv_stmt.where(sdk_invocations.c.invocation_id == args.invocation_id)
+            inv_stmt = sa.select(sdk_invocations).order_by(sdk_invocations.c.created_at.desc()).limit(limit)
+            if agent:
+                inv_stmt = inv_stmt.where(sdk_invocations.c.agent == agent)
+            if invocation_id:
+                inv_stmt = inv_stmt.where(sdk_invocations.c.invocation_id == invocation_id)
             invocations = [dict(r) for r in conn.execute(inv_stmt).mappings().all()]
             intents = [dict(r) for r in conn.execute(sa.select(sdk_intents)).mappings().all()]
         payload = {"invocations": invocations, "intents": intents}
@@ -109,18 +202,31 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         db.close()
 
 
-def _cmd_resolve(args: argparse.Namespace) -> int:
-    db = DatabaseManager(args.state_dir, database_url=args.database_url, enable_dbos=False, run_migrations=False)
+@cli_app.command("resolve", help="Explicitly resolve an indeterminate intent")
+@_db_options(required_state_dir=True)
+@click.option("--intent-key", required=True)
+@click.option("--resolution", type=click.Choice(["succeeded", "failed"]), required=True)
+@click.option("--result", default=None)
+@click.option("--error", default=None)
+def _cmd_resolve(
+    state_dir: str,
+    database_url: str | None,
+    intent_key: str,
+    resolution: str,
+    result: str | None,
+    error: str | None,
+) -> int:
+    db = DatabaseManager(state_dir, database_url=database_url, enable_dbos=False, run_migrations=False)
     try:
-        result_val = _load_json_or_file(args.result)
+        result_val = _load_json_or_file(result)
         receipt = resolve_invocation_recovery(
             db,
             db.target.state_dir,
-            intent_key=args.intent_key,
-            resolution=args.resolution,
+            intent_key=intent_key,
+            resolution=resolution,
             result=result_val,
-            error=args.error,
-            has_result=args.result is not None,
+            error=error,
+            has_result=result is not None,
         )
         print(json.dumps(receipt))
         return 0
@@ -128,18 +234,28 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
         db.close()
 
 
-def _cmd_terminate(args: argparse.Namespace) -> int:
-    db = DatabaseManager(args.state_dir, database_url=args.database_url, enable_dbos=False, run_migrations=False)
+def _terminate_impl(
+    state_dir: str,
+    database_url: str | None,
+    invocation_id: str | None,
+    run_id: str | None,
+    agent: str | None,
+    all_active: bool,
+    reason: str,
+    wait: bool,
+    timeout: float,
+) -> int:
+    db = DatabaseManager(state_dir, database_url=database_url, enable_dbos=False, run_migrations=False)
     try:
         receipt = terminate_store_tasks(
             db,
-            invocation_id=args.invocation_id,
-            run_id=args.run_id,
-            agent=args.agent,
-            all_active=bool(args.all_active),
-            reason=args.reason,
-            wait=bool(args.wait),
-            timeout=float(args.timeout),
+            invocation_id=invocation_id,
+            run_id=run_id,
+            agent=agent,
+            all_active=bool(all_active),
+            reason=reason,
+            wait=bool(wait),
+            timeout=float(timeout),
         )
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return 0 if receipt["ok"] else 2
@@ -147,138 +263,138 @@ def _cmd_terminate(args: argparse.Namespace) -> int:
         db.close()
 
 
-def _cmd_testrun(args: argparse.Namespace) -> int:
+def _terminate_command() -> click.Command:
+    @click.command(help="Force-terminate active AI invocations or workflow runs")
+    @_db_options(default_state_dir="./.dispatcher-state")
+    @click.option("--invocation-id", default=None)
+    @click.option("--run-id", default=None)
+    @click.option("--agent", default=None)
+    @click.option("--all", "all_active", is_flag=True)
+    @click.option("--reason", default="force_terminated")
+    @click.option("--wait", is_flag=True)
+    @click.option("--timeout", type=float, default=10.0)
+    @_json_option
+    def _cmd(
+        state_dir: str,
+        database_url: str | None,
+        invocation_id: str | None,
+        run_id: str | None,
+        agent: str | None,
+        all_active: bool,
+        reason: str,
+        wait: bool,
+        timeout: float,
+        as_json: bool,
+    ) -> int:
+        _ = as_json
+        return _terminate_impl(state_dir, database_url, invocation_id, run_id, agent, all_active, reason, wait, timeout)
+
+    return _cmd
+
+
+for _term_name in ("cancel", "terminate"):
+    cli_app.add_command(_terminate_command(), name=_term_name)
+
+
+@cli_app.group("config", help="Inspect effective configuration")
+def _config_group() -> None:
+    pass
+
+
+@_config_group.command("show")
+@click.argument("path")
+@click.option("--effective", is_flag=True, required=True)
+def _cmd_config_show(path: str, effective: bool) -> int:
+    _ = effective
+    print(json.dumps(ApplicationSpec.from_yaml(path).to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+@cli_app.command("testrun", help="Dry-run a workflow with mock Triad handoffs")
+@click.argument("target")
+@click.option("--workflow", default=None)
+@click.option("--spec", default=None)
+@click.option("--input", "input_raw", default=None)
+@click.option("--fixtures", default=None)
+@click.option("--expect-role", multiple=True)
+@click.option("--no-rework", is_flag=True)
+@click.option("--mock-steps", is_flag=True)
+@click.option("--state-dir", default=None)
+@click.option("--mermaid", default=None)
+@click.option("--html", default=None)
+@_json_option
+def _cmd_testrun(
+    target: str,
+    workflow: str | None,
+    spec: str | None,
+    input_raw: str | None,
+    fixtures: str | None,
+    expect_role: tuple[str, ...],
+    no_rework: bool,
+    mock_steps: bool,
+    state_dir: str | None,
+    mermaid: str | None,
+    html: str | None,
+    as_json: bool,
+) -> int:
     from ..workflows.testrun import load_workflow_target, testrun_workflow
 
-    wf = load_workflow_target(args.target, workflow_name=args.workflow)
+    wf = load_workflow_target(target, workflow_name=workflow)
     result = testrun_workflow(
         wf,
-        request=_load_json_or_file(args.input),
-        expected_roles=args.expect_role,
-        spec=args.spec,
-        seed_fixtures=_load_json_or_file(args.fixtures),
-        exercise_rework=not args.no_rework,
-        mock_steps=args.mock_steps,
-        state_dir=args.state_dir,
+        request=_load_json_or_file(input_raw),
+        expected_roles=list(expect_role) or None,
+        spec=spec,
+        seed_fixtures=_load_json_or_file(fixtures),
+        exercise_rework=not no_rework,
+        mock_steps=mock_steps,
+        state_dir=state_dir,
     )
     mermaid_text = result.to_mermaid()
-    if args.mermaid:
-        p = Path(args.mermaid)
+    if mermaid:
+        p = Path(mermaid)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(mermaid_text + "\n", encoding="utf-8")
-    if args.html:
-        hp = Path(args.html)
+    if html:
+        hp = Path(html)
         hp.parent.mkdir(parents=True, exist_ok=True)
         hp.write_text(result.to_html(), encoding="utf-8")
-    if args.json:
+    if as_json:
         payload = result.to_dict()
         payload["mermaid"] = mermaid_text
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         tag = "PASS" if result.ok else "FAIL"
-        print(f"[{tag}] workflow={result.workflow_name} status={result.status} nodes={len(result.nodes)} reworks={result.rework_count} cache_hits={result.cache_hits} errors={len(result.errors)}")
+        print(
+            f"[{tag}] workflow={result.workflow_name} status={result.status} nodes={len(result.nodes)} "
+            f"reworks={result.rework_count} cache_hits={result.cache_hits} errors={len(result.errors)}"
+        )
         for diag in result.diagnostics:
-            print(f"  [{diag.severity.upper()}] {diag.code} ({diag.role or '-'}): {diag.message}", file=sys.stderr if diag.severity == "error" else sys.stdout)
-        if not args.mermaid and not args.html:
+            print(
+                f"  [{diag.severity.upper()}] {diag.code} ({diag.role or '-'}): {diag.message}",
+                file=sys.stderr if diag.severity == "error" else sys.stdout,
+            )
+        if not mermaid and not html:
             print("\n" + mermaid_text)
     return 0 if result.ok else 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="dispatcher-agents")
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    for cmd_name in ("preflight", "validate"):
-        p = commands.add_parser(cmd_name, help="Run side-effect-free preflight diagnostics")
-        p.add_argument("path")
-        p.add_argument("--state-dir")
-        p.add_argument("--database-url")
-        p.add_argument("--env", action="store_true")
-        p.add_argument("--allow-internal-calls", action="store_true")
-        p.add_argument("--json", action="store_true")
-
-    run_p = commands.add_parser("run", help="Run a single agent invocation")
-    run_p.add_argument("prompt", nargs="?")
-    run_p.add_argument("-f", "--file")
-    run_p.add_argument("-a", "--agent")
-    run_p.add_argument("-m", "--model")
-    run_p.add_argument("--state-dir", default="./.dispatcher-state")
-    run_p.add_argument("--database-url")
-    run_p.add_argument("--ephemeral", action="store_true")
-    run_p.add_argument("--timeout", type=float, default=300.0)
-    run_p.add_argument("--request-id")
-    run_p.add_argument("--no-preflight", action="store_true")
-    run_p.add_argument("--allow-internal-calls", action="store_true")
-    run_p.add_argument("--json", action="store_true")
-
-    insp_p = commands.add_parser("inspect", help="Inspect invocations and recovery intents")
-    insp_p.add_argument("--state-dir", required=True)
-    insp_p.add_argument("--database-url")
-    insp_p.add_argument("--agent")
-    insp_p.add_argument("--invocation-id")
-    insp_p.add_argument("--limit", type=int, default=50)
-
-    res_p = commands.add_parser("resolve", help="Explicitly resolve an indeterminate intent")
-    res_p.add_argument("--state-dir", required=True)
-    res_p.add_argument("--database-url")
-    res_p.add_argument("--intent-key", required=True)
-    res_p.add_argument("--resolution", choices=("succeeded", "failed"), required=True)
-    res_p.add_argument("--result")
-    res_p.add_argument("--error")
-
-    for cmd_name in ("cancel", "terminate"):
-        term_p = commands.add_parser(cmd_name, help="Force-terminate active AI invocations or workflow runs")
-        term_p.add_argument("--state-dir", default="./.dispatcher-state")
-        term_p.add_argument("--database-url")
-        term_p.add_argument("--invocation-id")
-        term_p.add_argument("--run-id")
-        term_p.add_argument("--agent")
-        term_p.add_argument("--all", dest="all_active", action="store_true")
-        term_p.add_argument("--reason", default="force_terminated")
-        term_p.add_argument("--wait", action="store_true")
-        term_p.add_argument("--timeout", type=float, default=10.0)
-        term_p.add_argument("--json", action="store_true")
-
-    cfg_p = commands.add_parser("config", help="Inspect effective configuration")
-    cfg_sub = cfg_p.add_subparsers(dest="inspection", required=True)
-    show_p = cfg_sub.add_parser("show")
-    show_p.add_argument("path")
-    show_p.add_argument("--effective", action="store_true", required=True)
-
-    tr_p = commands.add_parser("testrun", help="Dry-run a workflow with mock Triad handoffs")
-    tr_p.add_argument("target")
-    tr_p.add_argument("--workflow")
-    tr_p.add_argument("--spec")
-    tr_p.add_argument("--input")
-    tr_p.add_argument("--fixtures")
-    tr_p.add_argument("--expect-role", action="append", default=None)
-    tr_p.add_argument("--no-rework", action="store_true")
-    tr_p.add_argument("--mock-steps", action="store_true")
-    tr_p.add_argument("--state-dir")
-    tr_p.add_argument("--mermaid")
-    tr_p.add_argument("--html")
-    tr_p.add_argument("--json", action="store_true")
-
-    args = parser.parse_args(argv)
+    args_list = list(argv) if argv is not None else sys.argv[1:]
+    want_json = "--json" in args_list
     try:
-        if args.command in ("preflight", "validate"):
-            return _cmd_preflight(args)
-        if args.command == "run":
-            return _cmd_run(args)
-        if args.command == "inspect":
-            return _cmd_inspect(args)
-        if args.command == "resolve":
-            return _cmd_resolve(args)
-        if args.command in ("cancel", "terminate"):
-            return _cmd_terminate(args)
-        if args.command == "config":
-            print(json.dumps(ApplicationSpec.from_yaml(args.path).to_dict(), ensure_ascii=False, indent=2))
-            return 0
-        if args.command == "testrun":
-            return _cmd_testrun(args)
-        return 2
+        rv = cli_app.main(args=args_list, prog_name="dispatcher-agents", standalone_mode=False)
+        return int(rv) if isinstance(rv, int) else 0
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code)
+    except click.ClickException as exc:
+        if want_json:
+            print(json.dumps({"ok": False, "code": type(exc).__name__, "error": exc.format_message()}, ensure_ascii=False))
+        else:
+            exc.show()
+        return int(exc.exit_code or 2)
     except (PreflightError, AgentConfigurationError, LookupError, ValueError, RuntimeError, OSError) as exc:
-        if getattr(args, "json", False):
+        if want_json:
             print(json.dumps({"ok": False, "code": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))
         else:
             print(str(exc), file=sys.stderr)

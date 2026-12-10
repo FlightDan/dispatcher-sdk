@@ -19,6 +19,7 @@ from ._sse_protocol import (
     _RETRYABLE_HTTP_STATUS,
     _RetryableStreamError,
     _apply_remaining_timeout,
+    _as_map,
     _close_http,
     _parse_json_args,
     _parse_json_object_body,
@@ -65,6 +66,9 @@ class ModelTurnResponse:
     reasoning_content: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    thinking_blocks: list[dict[str, Any]] | None = None
     stop_reason: str = "end_turn"
     raw: dict[str, Any] | None = None
 
@@ -74,21 +78,30 @@ class ModelTurnResponse:
             "tool_calls": [tc.to_dict() for tc in self.tool_calls],
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "cache_creation_input_tokens": self.cache_creation_input_tokens,
+            "cache_read_input_tokens": self.cache_read_input_tokens,
             "stop_reason": self.stop_reason,
         }
         if self.reasoning_content is not None:
             doc["reasoning_content"] = self.reasoning_content
+        if self.thinking_blocks is not None:
+            doc["thinking_blocks"] = [dict(b) for b in self.thinking_blocks]
         return doc
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelTurnResponse:
         rc = data.get("reasoning_content")
+        raw_tb = data.get("thinking_blocks")
+        tb = [dict(b) for b in raw_tb if isinstance(b, Mapping)] if isinstance(raw_tb, list) else None
         return cls(
             text=data.get("text"),
             tool_calls=[ToolCallRequest.from_dict(tc) for tc in data.get("tool_calls") or ()],
             reasoning_content=rc if isinstance(rc, str) else None,
             input_tokens=int(data.get("input_tokens") or 0),
             output_tokens=int(data.get("output_tokens") or 0),
+            cache_creation_input_tokens=int(data.get("cache_creation_input_tokens") or 0),
+            cache_read_input_tokens=int(data.get("cache_read_input_tokens") or 0),
+            thinking_blocks=tb,
             stop_reason=str(data.get("stop_reason") or "end_turn"),
         )
 
@@ -106,10 +119,6 @@ class ModelClient(Protocol):
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
     ) -> ModelTurnResponse: ...
-
-
-def _as_map(val: Any) -> Mapping[str, Any]:
-    return val if isinstance(val, Mapping) else {}
 
 
 def parse_model_spec(model: str) -> tuple[str, str]:
@@ -509,135 +518,10 @@ class StdlibSSEClient:
         timeout: float,
         max_output_tokens: int | None = None,
     ) -> ModelTurnResponse:
-        url = base if base.endswith("/messages") else (f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-            "anthropic-version": "2023-06-01",
-            **self._extra_headers,
-        }
-        if key:
-            headers["x-api-key"] = key
-        sys_text, conv = self._to_anthropic_messages(sanitize_messages_for_wire(messages))
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "max_tokens": int(max_output_tokens) if max_output_tokens is not None else 4096,
-            "messages": conv,
-            "stream": True,
-        }
-        if sys_text:
-            payload["system"] = sys_text
-        if tools:
-            payload["tools"] = [
-                {"name": t["name"], "description": t.get("description", ""), "input_schema": t.get("parameters", {"type": "object"})}
-                for t in tools
-            ]
-        if timeout <= 0.0:
-            raise TimeoutError("invocation budget deadline exceeded")
-        turn_deadline = time.monotonic() + timeout
-        conn, resp = self._open_stream(url, headers, payload, timeout)
-        text_parts: list[str] = []
-        blocks: dict[int, dict[str, Any]] = {}
-        in_tok = out_tok = 0
-        stop_reason = "end_turn"
-        saw_any_chunk = False
-        saw_message_stop = False
-        saw_stop_reason = False
-        try:
-            ctype = resp.getheader("Content-Type", "")
-            if "text/event-stream" not in ctype.lower():
-                doc = _parse_json_object_body(_read_body_with_deadline(conn, resp, turn_deadline))
-                raw_content = doc.get("content") or ()
-                if not isinstance(raw_content, (list, tuple)):
-                    raise _RetryableStreamError(
-                        AdapterError("Malformed Anthropic response: content must be a list", code="llm_protocol_error")
-                    )
-                tcalls_a: list[ToolCallRequest] = []
-                for idx, cb in enumerate(raw_content):
-                    if not isinstance(cb, Mapping):
-                        raise _RetryableStreamError(
-                            AdapterError("Malformed Anthropic response: content block must be an object", code="llm_protocol_error")
-                        )
-                    if cb.get("type") == "text" and isinstance(cb.get("text"), str):
-                        text_parts.append(cb["text"])
-                    elif cb.get("type") == "tool_use" and cb.get("name"):
-                        raw_inp = cb.get("input")
-                        tcalls_a.append(
-                            ToolCallRequest(
-                                id=str(cb.get("id") or f"call_{idx}"),
-                                name=str(cb["name"]),
-                                arguments=dict(raw_inp) if isinstance(raw_inp, Mapping) else {},
-                            )
-                        )
-                usage = _as_map(doc.get("usage"))
-                return ModelTurnResponse(
-                    text="".join(text_parts) if text_parts else None,
-                    tool_calls=tcalls_a,
-                    input_tokens=int(usage.get("input_tokens") or 0),
-                    output_tokens=int(usage.get("output_tokens") or 0),
-                    stop_reason=str(doc.get("stop_reason") or "end_turn"),
-                )
+        from ._anthropic_stream import stream_anthropic
 
-            for ev, data_str in self._iter_sse(conn, resp, turn_deadline):
-                if data_str == "[DONE]":
-                    saw_message_stop = True
-                    break
-                chunk = _parse_sse_chunk(ev, data_str)
-                saw_any_chunk = True
-                ev_type = ev or chunk.get("type")
-                if ev_type == "message_stop":
-                    saw_message_stop = True
-                    break
-                if ev_type == "message_start":
-                    msg_obj = _as_map(chunk.get("message"))
-                    u = _as_map(msg_obj.get("usage"))
-                    in_tok = int(u.get("input_tokens") or in_tok)
-                elif ev_type == "content_block_start":
-                    idx = int(chunk.get("index", 0))
-                    cb = _as_map(chunk.get("content_block"))
-                    blocks[idx] = {"type": cb.get("type"), "id": cb.get("id", f"call_{idx}"), "name": cb.get("name", ""), "json": ""}
-                elif ev_type == "content_block_delta":
-                    idx = int(chunk.get("index", 0))
-                    delta = _as_map(chunk.get("delta"))
-                    if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
-                        text_parts.append(delta["text"])
-                    elif delta.get("type") == "input_json_delta" and idx in blocks:
-                        blocks[idx]["json"] += str(delta.get("partial_json") or "")
-                elif ev_type == "message_delta":
-                    d = _as_map(chunk.get("delta"))
-                    if d.get("stop_reason"):
-                        saw_stop_reason = True
-                        stop_reason = str(d["stop_reason"])
-                    u = _as_map(chunk.get("usage"))
-                    out_tok = int(u.get("output_tokens") or out_tok)
-        except (TimeoutError, socket.timeout) as exc:
-            raise TimeoutError("invocation budget deadline exceeded") from exc
-        finally:
-            _close_http(conn, resp)
-
-        if not saw_any_chunk:
-            raise _RetryableStreamError(
-                AdapterError("Upstream Anthropic SSE stream returned 0 chunks", code="llm_incomplete_response")
-            )
-        if not saw_message_stop and not saw_stop_reason:
-            raise _RetryableStreamError(
-                AdapterError("Upstream Anthropic SSE stream ended prematurely before completion", code="llm_incomplete_response")
-            )
-        tool_calls = [
-            ToolCallRequest(id=str(b["id"]), name=str(b["name"]), arguments=_parse_tool_call_args_strict(str(b["json"])))
-            for _idx, b in sorted(blocks.items())
-            if b.get("type") == "tool_use" and b.get("name")
-        ]
-        if not tool_calls and not text_parts:
-            raise _RetryableStreamError(
-                AdapterError("Upstream Anthropic SSE stream produced empty turn without tool_calls", code="llm_incomplete_response")
-            )
-        return ModelTurnResponse(
-            text="".join(text_parts) if text_parts else None,
-            tool_calls=tool_calls,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            stop_reason=stop_reason,
+        return stream_anthropic(
+            self, base, key, model_id, messages, tools, reasoning, timeout, max_output_tokens=max_output_tokens
         )
 
 

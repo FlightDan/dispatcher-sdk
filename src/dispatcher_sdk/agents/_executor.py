@@ -178,7 +178,13 @@ def _execute_owned_invocation(app: AgentApp, invocation_id: str) -> Any:
                     artifacts_out[name] = val
                     return {"published": name}
 
-                def _wait_child(target_inv_id: str, tout: float | None, *, is_own_child: bool = True) -> Any:
+                def _wait_child(
+                    target_inv_id: str,
+                    tout: float | None,
+                    *,
+                    is_own_child: bool = True,
+                    cancel_on_timeout: bool = False,
+                ) -> Any:
                     app.admission.register_wait(invocation_id, target_inv_id)
                     app.admission.release_slot(invocation_id)
                     wait_failed = False
@@ -191,9 +197,16 @@ def _execute_owned_invocation(app: AgentApp, invocation_id: str) -> Any:
                                 raise RuntimeError("invocation cancelled")
                             rem = eff_dl - time.time()
                             if rem <= 0:
+                                if cancel_on_timeout and is_own_child:
+                                    app.terminate(
+                                        invocation_id=target_inv_id,
+                                        reason="wait_timeout",
+                                        wait=True,
+                                        timeout=2.0,
+                                    )
                                 raise TimeoutError(f"timed out waiting for invocation {target_inv_id!r}")
                             try:
-                                return app.wait(target_inv_id, timeout=min(0.05, rem))
+                                return app.wait(target_inv_id, timeout=min(0.05, rem), cancel_on_timeout=False)
                             except TimeoutError:
                                 continue
                     except BaseException:
@@ -233,7 +246,7 @@ def _execute_owned_invocation(app: AgentApp, invocation_id: str) -> Any:
                     )
                     actual_child = app.get_invocation(inv.invocation_id)
                     is_own = bool(actual_child is not None and actual_child.get("parent_invocation_id") == invocation_id)
-                    return _wait_child(inv.invocation_id, tout, is_own_child=is_own)
+                    return _wait_child(inv.invocation_id, tout, is_own_child=is_own, cancel_on_timeout=True)
 
                 def _child_send(target: str, inp: Any, req_id: str | None) -> str:
                     child_req = req_id or f"auto:{digest([invocation_id, target, inp])[:16]}"

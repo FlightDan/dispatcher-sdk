@@ -6,7 +6,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -30,6 +32,7 @@ from ._tables import (
     sdk_permissions,
     sdk_sessions,
     state_trigger_outbox,
+    validate_column_value,
     wf_converge_loops,
     wf_decisions,
     wf_effects,
@@ -39,7 +42,7 @@ from ._tables import (
     wf_trace,
     wf_waits,
 )
-from .errors import RecoveryRequiredError, assert_db_handle_size, canonical_json
+from .errors import RecoveryRequiredError
 from .machines import IntentMachine, IntentState, MonotonicFence
 
 _DBOS_LOCK = threading.RLock()
@@ -195,6 +198,9 @@ class DatabaseManager:
                         "notification_listener_polling_interval_sec": 0.1,
                         "scheduler_polling_interval_sec": 0.5,
                     }
+                    for _handler in logging.getLogger("dbos").handlers:
+                        if isinstance(_handler, logging.StreamHandler) and getattr(_handler.stream, "closed", False):
+                            _handler.stream = sys.stderr
                     DBOS(config=cfg)
                     DBOS.launch()
                     _ACTIVE_DBOS_URL = self.target.url
@@ -265,9 +271,6 @@ class DatabaseManager:
     ) -> IntentRecord:
         """Record intent before an external side effect, blocking indeterminate crash replays."""
         now = time.time()
-        payload_s = canonical_json(payload) if payload is not None else None
-        if payload_s is not None:
-            assert_db_handle_size(payload_s, label=f"intent payload ({intent_key})")
         recovery_exc: RecoveryRequiredError | None = None
         result_rec: IntentRecord | None = None
         with self.begin() as conn:
@@ -284,7 +287,7 @@ class DatabaseManager:
                                 attempt=fence.attempt,
                                 fence=fence.fence,
                                 state=next_s,
-                                payload_json=payload_s,
+                                payload_json=payload,
                                 result_json=None,
                                 error_json=None,
                                 created_at=now,
@@ -348,7 +351,7 @@ class DatabaseManager:
                             attempt=fence.attempt,
                             fence=fence.fence,
                             state=next_s,
-                            payload_json=payload_s,
+                            payload_json=payload,
                             updated_at=now,
                         )
                     )
@@ -433,9 +436,6 @@ class DatabaseManager:
 
     def commit_intent(self, intent_key: str, *, fence: MonotonicFence, result: Any = None) -> IntentRecord:
         now = time.time()
-        res_s = canonical_json(result) if result is not None else None
-        if res_s is not None:
-            assert_db_handle_size(res_s, label=f"intent result ({intent_key})")
         with self.begin() as conn:
             row = self._select_intent_for_update(conn, intent_key)
             if row is None:
@@ -457,7 +457,7 @@ class DatabaseManager:
                     sdk_intents.c.fence == fence.fence,
                     sdk_intents.c.state == cur_state,
                 )
-                .values(state=next_s, result_json=res_s, error_json=None, updated_at=now)
+                .values(state=next_s, result_json=result, error_json=None, updated_at=now)
             )
             if int(res.rowcount or 0) != 1:
                 raise RecoveryRequiredError(f"CAS conflict committing intent {intent_key!r}", intent_key=intent_key)
@@ -481,12 +481,7 @@ class DatabaseManager:
         if resolution not in ("succeeded", "failed"):
             raise ValueError("resolution must be 'succeeded' or 'failed'")
         now = time.time()
-        res_s = canonical_json(result) if result is not None else None
-        if res_s is not None:
-            assert_db_handle_size(res_s, label=f"intent result ({intent_key})")
-        err_s = canonical_json({"message": error}) if error else None
-        if err_s is not None:
-            assert_db_handle_size(err_s, label=f"intent error ({intent_key})")
+        err_obj = {"message": error} if error else None
         event = "resolve_succeeded" if resolution == "succeeded" else "resolve_failed"
         with self._tx(conn) as tx:
             row = self._select_intent_for_update(tx, intent_key)
@@ -502,8 +497,8 @@ class DatabaseManager:
                 .where(sdk_intents.c.intent_key == intent_key, sdk_intents.c.state == orig_state)
                 .values(
                     state=next_s,
-                    result_json=res_s if res_s is not None else row["result_json"],
-                    error_json=err_s if err_s is not None else row["error_json"],
+                    result_json=result if result is not None else row["result_json"],
+                    error_json=err_obj if err_obj is not None else row["error_json"],
                     updated_at=now,
                 )
             )
@@ -521,9 +516,9 @@ class DatabaseManager:
             attempt=int(row["attempt"]),
             fence=int(row["fence"]),
             state=row["state"],
-            payload=json.loads(row["payload_json"]) if row["payload_json"] else None,
-            result=json.loads(row["result_json"]) if row["result_json"] else None,
-            error=json.loads(row["error_json"]) if row["error_json"] else None,
+            payload=row["payload_json"],
+            result=row["result_json"],
+            error=row["error_json"],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -562,6 +557,7 @@ __all__ = [
     "sdk_permissions",
     "sdk_sessions",
     "upsert_row",
+    "validate_column_value",
     "wf_converge_loops",
     "wf_decisions",
     "wf_effects",

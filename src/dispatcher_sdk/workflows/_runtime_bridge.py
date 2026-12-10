@@ -13,6 +13,7 @@ from typing import Any, cast
 from urllib.parse import quote
 from uuid import uuid4
 
+from ..agents.bash_harness import commit_invocation_session, reset_session_messages, rollback_invocation_session
 from ..agents.files import FileTools
 from ..agents.host_services import HostToolGateway, MeteredModelProxy, ScopedKnowledge
 from ..agents.ports import RuntimeCapabilities, RuntimeRequest, RuntimeResult
@@ -79,7 +80,12 @@ class DirectWorkflowHostPort:
             on_agent_call=None,
             on_agent_send=None,
             on_agent_wait=None,
-            context_payload={"invocation_id": invocation_id, "agent": agent, "run_id": run_id},
+            context_payload={
+                "invocation_id": invocation_id,
+                "agent": agent,
+                "run_id": run_id,
+                "workspace": str(workspace),
+            },
             active_check=lambda: not self.cancelled(),
         )
         self._intents: dict[str, str] = {}
@@ -258,6 +264,7 @@ class EphemeralWorkspaceAdapter:
                 source_dir=Path(cm["source_dir"]),
                 target_rel=str(cm["target_rel"]),
                 read_only=bool(cm.get("read_only", True)),
+                strategy=cm.get("strategy", "copy"),
             )
             for cm in (ephem.get("cache_mounts") or ())
         ]
@@ -304,7 +311,16 @@ class EphemeralWorkspaceAdapter:
             deadline=request.deadline,
             metadata=clean_meta,
         )
+        app_db = getattr(getattr(host_port, "_app", None), "db", None)
         try:
+            if (
+                app_db is not None
+                and effective_session
+                and ephem.get("session_mode") == "keyed"
+                and ephem.get("resume_session_id") is None
+                and int(request.metadata.get("goal_round", 0)) == 0
+            ):
+                reset_session_messages(app_db, session_id=effective_session)
             result = self.adapter.execute(clean_request, host_port)
             published_raw = getattr(host_port, "published_artifacts", None) or {}
             published_handles: dict[str, ArtifactHandle] = {}
@@ -361,6 +377,7 @@ class EphemeralWorkspaceAdapter:
                 settle_tmp = settle_dir / f".{settle_file.stem}.tmp"
                 settle_tmp.write_text(_json_dumps(settlement_payload), encoding="utf-8")
                 settle_tmp.replace(settle_file)
+            commit_invocation_session(app_db, session_id=effective_session, invocation_id=request.invocation_id)
             return result
         except BaseException:
             git_store.wipe_workspace(
@@ -369,6 +386,10 @@ class EphemeralWorkspaceAdapter:
                 keep_empty_dir=True,
                 preserve_workspace_id=preserve_ws_id,
             )
+            try:
+                rollback_invocation_session(app_db, session_id=effective_session, invocation_id=request.invocation_id)
+            except Exception:
+                pass
             raise
 
 

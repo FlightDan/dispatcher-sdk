@@ -194,6 +194,25 @@ class ConvergeTurn:
                 data=dec.data,
             )
 
+        if dec.action == "escalate":
+            from ._escalation_audit import maybe_audit_review_escalation
+
+            dec = maybe_audit_review_escalation(
+                self._ctx.engine,
+                run_id=self._ctx.run_id,
+                ticket_id=ticket.ticket_id,
+                role_name=role_obj.name,
+                instance_key=inst_key,
+                rev=int(ticket.rev),
+                loop_key=self.loop_key,
+                round_num=self.round,
+                max_rounds=self.max_rounds,
+                decision_key=decision_key,
+                dec=dec,
+                allowed_meta=allowed_targets,
+                tickets_by_id=tickets_by_id,
+            )
+
         try:
             outcome = apply_unified_decision(
                 store,
@@ -529,18 +548,25 @@ class WorkflowContext:
         if loop_key in self._seen_loops:
             raise ContractError(f"duplicate converge loop name {name!r} in scope {self.scope_path!r}")
         self._seen_loops.add(loop_key)
+        loop_row = self.engine.store.get_or_create_loop(self.run_id, loop_key, max_rounds=max_rounds)
+        persisted_max = loop_row.get("max_rounds")
+        if max_rounds is not None and persisted_max is not None:
+            eff_max_rounds: int | None = max(int(max_rounds), int(persisted_max))
+        elif persisted_max is not None:
+            eff_max_rounds = int(persisted_max)
+        else:
+            eff_max_rounds = max_rounds
         breaker = (
             CircuitBreakerPolicy(
-                max_rounds=max_rounds,
+                max_rounds=eff_max_rounds,
                 max_stagnant_rounds=max_stagnant_rounds,
                 max_rounds_per_target=max_rounds_per_target,
                 metric_goal=metric_goal,  # type: ignore[arg-type]
                 progress_metric=progress_metric,
             )
-            if any(x is not None for x in (max_rounds, max_stagnant_rounds, max_rounds_per_target, progress_metric))
+            if any(x is not None for x in (eff_max_rounds, max_stagnant_rounds, max_rounds_per_target, progress_metric))
             else None
         )
-        loop_row = self.engine.store.get_or_create_loop(self.run_id, loop_key, max_rounds=max_rounds)
         if loop_row["state"] == "tripped":
             self._suspended_in_pass = True
             raise _SuspendWorkflow()
@@ -555,7 +581,7 @@ class WorkflowContext:
             ctx=self,
             loop_key=loop_key,
             round_num=round_num,
-            max_rounds=max_rounds,
+            max_rounds=eff_max_rounds,
             circuit_breaker=breaker,
             converged=is_converged,
             frozen=is_converged and freeze_on_converge,

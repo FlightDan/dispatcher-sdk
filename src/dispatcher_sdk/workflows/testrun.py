@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from ..agents.spec import ApplicationSpec
 from ..core.errors import digest
-from ..workspace.git_store import normalize_relative_path
+from ..workspace.git_store import BuildCacheMount, normalize_relative_path
 from .contracts import (
     ArtifactDecl,
     ContractError,
@@ -51,6 +51,18 @@ def roles_from_spec(spec: ApplicationSpec | Mapping[str, Any] | str | Path) -> d
         session_mode = cfg.get("session_mode") or session_cfg.get("mode") or "keyed"
         if session_mode not in ("keyed", "new"):
             session_mode = "keyed"
+        raw_mounts = cfg.get("cache_mounts") or ()
+        mounts = [
+            m
+            if isinstance(m, BuildCacheMount)
+            else BuildCacheMount(
+                source_dir=Path(m["source_dir"]),
+                target_rel=str(m["target_rel"]),
+                read_only=bool(m.get("read_only", True)),
+                strategy=m.get("strategy", "copy"),
+            )
+            for m in raw_mounts
+        ]
         roles[name] = Role(
             name,
             input_schema=inp_schema,
@@ -65,6 +77,7 @@ def roles_from_spec(spec: ApplicationSpec | Mapping[str, Any] | str | Path) -> d
             reworkable=bool(cfg.get("reworkable", True)),
             session_mode=session_mode,
             agent_config=cfg,
+            cache_mounts=mounts,
         )
     return roles
 
@@ -153,6 +166,8 @@ class _TestrunEngine(WorkflowEngine):
         self.seed_fixtures = dict(seed_fixtures or {})
         self.exercise_rework = exercise_rework
         self.mock_steps = mock_steps
+        self._skip_external_cache_mounts = bool(mock_steps)
+        self._is_testrun = True
         self._exercised_reworks: set[tuple[str, str]] = set()
         self._session_observations: dict[str, list[tuple[int, str | None]]] = {}
 

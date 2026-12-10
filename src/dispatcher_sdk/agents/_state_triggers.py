@@ -9,6 +9,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+from croniter import croniter
 import sqlalchemy as sa
 
 from ..core.db import sdk_invocations, state_trigger_outbox, upsert_row
@@ -172,3 +173,54 @@ def _deliver_pending(app: AgentApp, source_invocation_id: str | None = None) -> 
             ))
             retry |= state == "pending" and updated.rowcount == 1
     return retry
+
+
+def start_schedule_loop(app: AgentApp) -> threading.Thread:
+    last_slot: dict[str, int] = {}
+    next_cron_fire: dict[str, float] = {}
+
+    def _loop() -> None:
+        while not app._trigger_stop.is_set() and not app._closed:
+            if not app._triggers_paused:
+                now = time.time()
+                for role_name, cfg in app._agents.items():
+                    trig = cfg.get("trigger") or {}
+                    if trig.get("mode") != "schedule":
+                        continue
+                    if trig.get("interval_seconds"):
+                        interval = int(trig["interval_seconds"])
+                        slot = int(now // interval)
+                        if last_slot.get(role_name) != slot:
+                            last_slot[role_name] = slot
+                            req_id = f"agent-trigger:{role_name}:{slot}"
+                            try:
+                                app.invoke(role_name, {"trigger": "schedule", "slot": slot}, request_id=req_id)
+                            except Exception:
+                                pass
+                    elif trig.get("cron"):
+                        cron_expr = str(trig["cron"])
+                        if role_name not in next_cron_fire:
+                            next_cron_fire[role_name] = float(croniter(cron_expr, now).get_next(float))
+                        if now >= next_cron_fire[role_name]:
+                            fire_ts = next_cron_fire[role_name]
+                            next_cron_fire[role_name] = float(
+                                croniter(cron_expr, max(now, fire_ts)).get_next(float)
+                            )
+                            req_id = f"agent-trigger:{role_name}:cron:{int(round(fire_ts * 1000))}"
+                            try:
+                                app.invoke(
+                                    role_name,
+                                    {"trigger": "schedule", "cron": cron_expr, "scheduled_at": fire_ts},
+                                    request_id=req_id,
+                                )
+                            except Exception:
+                                pass
+            wait_for = 0.2
+            if not app._triggers_paused and next_cron_fire:
+                soonest = min(next_cron_fire.values()) - time.time()
+                wait_for = min(0.2, max(0.02, soonest))
+            app._trigger_stop.wait(wait_for)
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return thread

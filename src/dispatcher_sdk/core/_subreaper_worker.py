@@ -5,12 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import ctypes
 import importlib
-import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
-import pickle
 import secrets
 import selectors
 import signal
@@ -19,17 +17,7 @@ import sys
 import time
 from typing import Any
 
-if __package__:
-    from .errors import canonical_json, receipt_signature
-else:
-    import importlib.util as _ilu
-
-    _err_spec = _ilu.spec_from_file_location("_sdk_core_errors", str(Path(__file__).with_name("errors.py")))
-    assert _err_spec is not None and _err_spec.loader is not None
-    _err_mod = _ilu.module_from_spec(_err_spec)
-    _err_spec.loader.exec_module(_err_mod)
-    canonical_json = _err_mod.canonical_json
-    receipt_signature = _err_mod.receipt_signature
+from .errors import canonical_json, receipt_signature
 
 _WAIT_ALL = 0x40000000
 
@@ -261,16 +249,12 @@ def _subreaper_exec_main(ctrl_fd: int, spec_fd: int) -> int:
 
 
 def _run_step_worker(payload_file: str, result_file: str) -> int:
-    data = pickle.loads(Path(payload_file).read_bytes())
+    import cloudpickle
+    from tblib import pickling_support
+
+    pickling_support.install()
+    data = cloudpickle.loads(Path(payload_file).read_bytes())
     fn = data["fn"]
-    if fn is None and data.get("fn_file") and data.get("fn_name"):
-        spec = importlib.util.spec_from_file_location("_sdk_isolated_user_mod", str(data["fn_file"]))
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"failed to load isolated step module from {data['fn_file']!r}")
-        user_mod = importlib.util.module_from_spec(spec)
-        sys.modules["_sdk_isolated_user_mod"] = user_mod
-        spec.loader.exec_module(user_mod)
-        fn = getattr(user_mod, str(data["fn_name"]))
     args = data["args"]
     kwargs = data["kwargs"]
     meta = data["meta"]
@@ -326,7 +310,7 @@ def _run_step_worker(payload_file: str, result_file: str) -> int:
             if inspect.isawaitable(val):
                 val = ws_mod._run_awaitable_sync(val)
         Path(result_file).write_bytes(
-            pickle.dumps(
+            cloudpickle.dumps(
                 {
                     "ok": True,
                     "value": val,
@@ -337,16 +321,14 @@ def _run_step_worker(payload_file: str, result_file: str) -> int:
         )
         return 0
     except BaseException as exc:
-        err_doc: dict[str, Any] = {
-            "type": type(exc).__name__,
-            "module": type(exc).__module__,
-            "message": str(exc),
-        }
-        for attr in ("dirty_paths", "conflicts", "code", "ticket_id", "error_type", "details", "reaped", "timed_out", "intent_key"):
-            if hasattr(exc, attr):
-                v = getattr(exc, attr)
-                err_doc[attr] = list(v) if isinstance(v, tuple) else v
-        Path(result_file).write_bytes(pickle.dumps({"ok": False, "error": err_doc}))
+        pickling_support.install(exc)
+        try:
+            err_bytes = cloudpickle.dumps({"ok": False, "exc": exc})
+        except Exception:
+            fallback = RuntimeError(f"{type(exc).__name__}: {exc}").with_traceback(exc.__traceback__)
+            pickling_support.install(fallback)
+            err_bytes = cloudpickle.dumps({"ok": False, "exc": fallback})
+        Path(result_file).write_bytes(err_bytes)
         return 1
 
 

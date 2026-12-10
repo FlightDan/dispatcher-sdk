@@ -9,35 +9,29 @@ import time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from ..agents._runtime_support import Invocation
 from ..agents.ports import RuntimeRequest
 from ._definitions import definitions_for
 from ..core.errors import StepTimeoutError, digest
 from ..core.process_guard import run_isolated_step
 from ._dsl import (
-    Role,
-    StepContext,
-    StepHandle,
-    Ticket,
-    WorkflowContext,
-    WorkflowDefinition,
-    _collect_artifacts,
-    _collect_git_commits,
-    _encode_subworkflow_output,
-    _materialize_runtime_inputs,
-    _run_awaitable_sync,
-    _unwrap_for_input_schema,
+    Role, StepContext, StepHandle, Ticket, WorkflowContext, WorkflowDefinition,
+    _collect_artifacts, _collect_git_commits, _encode_subworkflow_output,
+    _materialize_runtime_inputs, _run_awaitable_sync, _unwrap_for_input_schema,
+)
+from ._executor_inputs import (
+    _compact_agent_payload_value,
+    _find_completed_ticket_invocation,
+    _infer_prior_upstream_lca,
+    _is_git_ancestor,
+    build_agent_input_payload,
+    resolve_base_sha,
 )
 from ._runtime_bridge import DirectWorkflowHostPort
 from ._triad_codec import _rebind_triad_refs
 from .contracts import (
-    ArtifactHandle,
-    ContractError,
-    Decision,
-    GitCommitRef,
-    Snapshot,
-    WorkflowError,
-    WorkflowExecutionError,
-    validate_schema,
+    ArtifactHandle, ContractError, Decision, GitCommitRef, Snapshot,
+    WorkflowError, WorkflowExecutionError, validate_schema,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +68,11 @@ def rebuild_arg_with_tickets(
                 kind=row["kind"],
                 reworkable=bool(row["reworkable"]),
             )
+        if "__sdk_snapshot__" in value and set(value) == {"__sdk_snapshot__", "rev"}:
+            tid = str(value["__sdk_snapshot__"])
+            if tid not in snaps_by_tid:
+                raise WorkflowError(f"upstream ticket {tid!r} snapshot is missing for subworkflow")
+            return snaps_by_tid[tid]
         if "_sdk_triad_snapshot" in value:
             tid = str(value["ticket_id"])
             return snaps_by_tid.get(tid, value)
@@ -85,104 +84,6 @@ def rebuild_arg_with_tickets(
     if isinstance(value, list):
         return [rebuild_arg_with_tickets(engine, v, ctx, snaps_by_tid) for v in value]
     return value
-
-
-def resolve_base_sha(
-    engine: WorkflowEngine,
-    ticket_row: Mapping[str, Any],
-    resolved_args: Sequence[Any],
-    resolved_kwargs: Mapping[str, Any],
-) -> str | None:
-    fb = ticket_row.get("rework_feedback")
-    if (
-        ticket_row["reworkable"]
-        and ticket_row["current_rev"] > 1
-        and isinstance(fb, dict)
-        and fb.get("prior_rev") == ticket_row["current_rev"] - 1
-        and ticket_row["last_head_sha"]
-    ):
-        return str(ticket_row["last_head_sha"])
-
-    explicit = resolved_kwargs.get("base_commit") or resolved_kwargs.get("base_sha")
-    if isinstance(explicit, Snapshot) and explicit.git_commit is not None:
-        return explicit.git_commit.head_sha
-    if isinstance(explicit, GitCommitRef):
-        return explicit.head_sha
-    if isinstance(explicit, str) and len(explicit) == 40:
-        return explicit
-
-    commits: list[GitCommitRef] = []
-    _collect_git_commits(list(resolved_args), commits)
-    _collect_git_commits(dict(resolved_kwargs), commits)
-    if not commits:
-        return None
-    unique_heads = list(dict.fromkeys(c.head_sha for c in commits))
-    if len(unique_heads) == 1:
-        return unique_heads[0]
-    result = engine.git.merge_commits(
-        None, unique_heads, ref_name=f"refs/sdk/merge-inputs/{uuid4().hex[:12]}", raise_on_conflict=True
-    )
-    assert result.merged_commit is not None
-    return result.merged_commit.head_sha
-
-
-def build_agent_input_payload(
-    engine: WorkflowEngine,
-    *,
-    run_id: str,
-    ticket_row: Mapping[str, Any],
-    callable_obj: Role | StepHandle,
-    raw_args: Sequence[Any],
-    raw_kwargs: Mapping[str, Any],
-    snaps_by_tid: Mapping[str, Snapshot[Any]],
-    base_sha: str | None,
-    to_materialize: Mapping[str, tuple[ArtifactHandle, str]],
-    decision_ctx: dict[str, Any] | None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    args_json = [_materialize_runtime_inputs(a, snapshots_by_tid=snaps_by_tid, for_agent_json=True) for a in raw_args]
-    kwargs_json = {
-        k: _materialize_runtime_inputs(v, snapshots_by_tid=snaps_by_tid, for_agent_json=True)
-        for k, v in raw_kwargs.items()
-    }
-    if len(args_json) == 1 and not kwargs_json and isinstance(args_json[0], dict):
-        payload = dict(args_json[0])
-    elif kwargs_json and not args_json:
-        payload = dict(kwargs_json)
-    elif len(args_json) == 1 and not kwargs_json:
-        payload = {"_value": args_json[0]}
-    else:
-        payload = {"args": args_json, "kwargs": kwargs_json}
-
-    if ticket_row.get("rework_feedback") is not None:
-        payload["_sdk_rework_feedback"] = ticket_row["rework_feedback"]
-    if decision_ctx is not None:
-        payload["_sdk_decision_context"] = decision_ctx
-
-    decls_json = {
-        k: {"path": d.path, "required": d.required, "media_type": d.media_type, "kind": d.kind, "include_in_git": d.include_in_git}
-        for k, d in callable_obj.declared_artifacts.items()
-    }
-    ephem_cfg = {
-        "blob_dir": str(engine.blobs.root),
-        "git_dir": str(engine.git.repo_path),
-        "run_id": run_id,
-        "ticket_id": ticket_row["ticket_id"],
-        "rev": int(ticket_row["current_rev"]),
-        "base_sha": base_sha,
-        "produces_git_commit": callable_obj.produces_git_commit,
-        "declared_artifacts": decls_json,
-        "writable_paths": list(callable_obj.writable_paths) if callable_obj.writable_paths is not None else None,
-        "forbidden_paths": list(callable_obj.forbidden_paths),
-        "ignored_paths": list(callable_obj.ignored_paths),
-        "input_artifacts": {k: {"handle": h.to_dict(), "dest": dest} for k, (h, dest) in to_materialize.items()},
-        "cache_mounts": [
-            {"source_dir": str(m.source_dir), "target_rel": m.target_rel, "read_only": m.read_only}
-            for m in callable_obj.cache_mounts
-        ],
-        "session_mode": callable_obj.session_mode,
-        "resume_session_id": ticket_row.get("last_session_id"),
-    }
-    return payload, ephem_cfg
 
 
 def _execute_subworkflow(
@@ -251,10 +152,10 @@ def execute_ticket(
 ) -> None:
     ticket_id = str(ticket_row["ticket_id"])
     rev = int(ticket_row["current_rev"])
-    attempts = engine.store.increment_ticket_attempt(run_id, ticket_id)
     reopen_epoch = engine.store.get_reopen_epoch(run_id)
 
     if ticket_row["kind"] == "subworkflow":
+        engine.store.increment_ticket_attempt(run_id, ticket_id)
         _execute_subworkflow(engine, run_id, ticket_row, cancel_ev)
         return
 
@@ -275,7 +176,11 @@ def execute_ticket(
         )
         for k, v in raw_kwargs.items()
     }
-    base_sha = resolve_base_sha(engine, ticket_row, resolved_args_py, resolved_kwargs_py)
+    base_sha = resolve_base_sha(
+        engine, ticket_row, resolved_args_py, resolved_kwargs_py,
+        produces_git_commit=bool(getattr(callable_obj, "produces_git_commit", False)),
+        run_id=run_id,
+    )
     if getattr(callable_obj, "requires_git_commit", False) and base_sha is None:
         raise ContractError(f"{callable_obj.name} requires an upstream Git commit (requires_git_commit=True)")
     if callable_obj.input_schema is not None:
@@ -322,7 +227,12 @@ def execute_ticket(
     run_deadline = wf_def.supervision.deadline if wf_def.supervision is not None else None
     cancel_check = engine._make_cancel_check(run_id, run_deadline, cancel_ev=cancel_ev)
     attempt_uid = uuid4().hex[:12]
+    is_role_ticket = isinstance(callable_obj, Role)
     if handler_fn is not None:
+        engine.store.increment_ticket_attempt(run_id, ticket_id)
+        if is_role_ticket:
+            engine._charge_run_role_budget(run_id)
+        active_mounts = () if getattr(engine, "_skip_external_cache_mounts", False) else tuple(callable_obj.cache_mounts)
         ws_dir = (
             engine.sdk_dir
             / "workspaces"
@@ -334,7 +244,7 @@ def execute_ticket(
             base_sha,
             artifacts_to_materialize=to_materialize,
             blob_store=engine.blobs,
-            cache_mounts=callable_obj.cache_mounts,
+            cache_mounts=active_mounts,
         )
         step_timeout = getattr(callable_obj, "timeout_seconds", None)
         init_sess = (
@@ -422,10 +332,10 @@ def execute_ticket(
                 if k in callable_obj.declared_artifacts and callable_obj.declared_artifacts[k].path
             ]
             eff_ignored = (*callable_obj.ignored_paths, *pub_ignored)
-            cache_rels = [m.target_rel for m in callable_obj.cache_mounts]
+            cache_rels = [m.target_rel for m in active_mounts]
             harvested, git_ref = engine.git.harvest_and_commit(
                 ws_dir,
-                resolved_base,
+                step_ctx.base_sha or resolved_base,
                 ticket_id=f"{ticket_id}/{attempt_uid}",
                 rev=rev,
                 run_id=run_id,
@@ -462,62 +372,69 @@ def execute_ticket(
         except BaseException:
             engine.git.wipe_workspace(
                 ws_dir,
-                cache_mount_rels=[m.target_rel for m in callable_obj.cache_mounts],
+                cache_mount_rels=[m.target_rel for m in active_mounts],
                 keep_empty_dir=False,
             )
             raise
 
     elif engine.agent_app is not None:
-        payload, ephem_cfg = build_agent_input_payload(
+        inv = _find_completed_ticket_invocation(
             engine,
             run_id=run_id,
-            ticket_row=ticket_row,
+            ticket_id=ticket_id,
+            role=str(ticket_row["role"]),
+            reopen_epoch=reopen_epoch,
+            rev=rev,
             callable_obj=callable_obj,
-            raw_args=raw_args,
-            raw_kwargs=raw_kwargs,
-            snaps_by_tid=snaps_by_tid,
-            base_sha=base_sha,
-            to_materialize=to_materialize,
-            decision_ctx=decision_ctx,
         )
-        resume_inv: str | None = None
-        last_inv = ticket_row.get("last_invocation_id")
-        if callable_obj.session_mode == "keyed" and last_inv:
-            prior = engine.agent_app.get_invocation(last_inv)
-            if prior is not None and prior.get("session_id"):
-                resume_inv = str(last_inv)
-        if cancel_check():
-            if run_deadline is not None and time.time() >= run_deadline:
-                raise StepTimeoutError("workflow deadline exceeded", reaped=True, timed_out=True)
-            raise WorkflowExecutionError("workflow cancelled", ticket_id=ticket_id, error_type="Cancelled")
-        inv_timeout = None if run_deadline is None else max(0.05, run_deadline - time.time())
-        inv_meta: dict[str, Any] = {"_sdk_internal_ephemeral": ephem_cfg, "_sdk_internal_allow_prompt_file": False}
-        if decision_ctx is not None:
-            inv_meta["decision_context"] = decision_ctx
-        inv = engine._invoke_agent(
-            run_id, str(ticket_row["role"]),
-            payload,
-            request_id=f"wf:{run_id}:{ticket_id}:e{reopen_epoch}:v{rev}:a{attempts}",
-            root_run_id=run_id,
-            session_key=f"{run_id}:{ticket_id}",
-            session_mode=callable_obj.session_mode,
-            resume_from=resume_inv,
-            timeout=inv_timeout,
-            metadata=inv_meta,
-        )
+        if inv is None:
+            payload, ephem_cfg = build_agent_input_payload(
+                engine,
+                run_id=run_id,
+                ticket_row=ticket_row,
+                callable_obj=callable_obj,
+                raw_args=raw_args,
+                raw_kwargs=raw_kwargs,
+                snaps_by_tid=snaps_by_tid,
+                base_sha=base_sha,
+                to_materialize=to_materialize,
+                decision_ctx=decision_ctx,
+            )
+            resume_inv: str | None = None
+            last_inv = ticket_row.get("last_invocation_id")
+            if callable_obj.session_mode == "keyed" and last_inv:
+                prior = engine.agent_app.get_invocation(last_inv)
+                if prior is not None and prior.get("session_id"):
+                    resume_inv = str(last_inv)
+            if cancel_check():
+                if run_deadline is not None and time.time() >= run_deadline:
+                    raise StepTimeoutError("workflow deadline exceeded", reaped=True, timed_out=True)
+                raise WorkflowExecutionError("workflow cancelled", ticket_id=ticket_id, error_type="Cancelled")
+            attempts = engine.store.increment_ticket_attempt(run_id, ticket_id)
+            inv_timeout = None if run_deadline is None else max(0.05, run_deadline - time.time())
+            inv_meta: dict[str, Any] = {"_sdk_internal_ephemeral": ephem_cfg, "_sdk_internal_allow_prompt_file": False}
+            if decision_ctx is not None:
+                inv_meta["decision_context"] = decision_ctx
+            inv = engine._invoke_agent(
+                run_id, str(ticket_row["role"]),
+                payload,
+                request_id=f"wf:{run_id}:{ticket_id}:e{reopen_epoch}:v{rev}:a{attempts}",
+                root_run_id=run_id,
+                session_key=f"{run_id}:{ticket_id}",
+                session_mode=callable_obj.session_mode,
+                resume_from=resume_inv,
+                timeout=inv_timeout,
+                metadata=inv_meta,
+            )
         raw_out = None
         while True:
             if cancel_check():
-                inv.cancel()
-                try:
-                    inv.wait(timeout=5.0)
-                except Exception:
-                    pass
+                inv.terminate(reason="workflow_cancelled", wait=True, timeout=5.0)
                 if run_deadline is not None and time.time() >= run_deadline:
                     raise StepTimeoutError("workflow deadline exceeded", reaped=True, timed_out=True)
                 raise WorkflowExecutionError("workflow cancelled", ticket_id=ticket_id, error_type="Cancelled")
             try:
-                raw_out = inv.wait(timeout=0.05)
+                raw_out = inv.wait(timeout=0.05, cancel_on_timeout=False)
                 break
             except TimeoutError:
                 continue
@@ -551,6 +468,9 @@ def execute_ticket(
         engine._delete_settlement(inv.invocation_id)
 
     elif engine._ephemeral_adapter is not None:
+        attempts = engine.store.increment_ticket_attempt(run_id, ticket_id)
+        if is_role_ticket:
+            engine._charge_run_role_budget(run_id)
         payload, ephem_cfg = build_agent_input_payload(
             engine,
             run_id=run_id,
@@ -627,7 +547,7 @@ def execute_ticket(
             host_port.close()
             engine.git.wipe_workspace(
                 ws_dir,
-                cache_mount_rels=[m.target_rel for m in callable_obj.cache_mounts],
+                cache_mount_rels=[cm["target_rel"] for cm in ephem_cfg["cache_mounts"]],
                 keep_empty_dir=False,
             )
     else:

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 import contextvars
-import json
 from pathlib import Path
 import threading
 import time
@@ -14,10 +13,10 @@ from typing import TYPE_CHECKING, Any
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 import sqlalchemy as sa
 
-from ..core.db import sdk_budgets, sdk_intents, sdk_invocations, sdk_permissions
-from ..core.errors import RecoveryRequiredError, WorkspaceBusyError, assert_db_handle_size, canonical_json
+from ..core.db import sdk_budgets, sdk_intents, sdk_invocations, sdk_permissions, validate_column_value
+from ..core.errors import RecoveryRequiredError, WorkspaceBusyError
 from ._execution_owner import recovery_can_claim
-from ._state_triggers import dispatch_state_triggers, persist_state_triggers
+from ._state_triggers import dispatch_state_triggers, persist_state_triggers, start_schedule_loop
 from ._termination import TERMINAL_INVOCATION_STATES, resolve_invocation_recovery
 from .host_services import pack_invocation_output
 
@@ -82,32 +81,6 @@ def reconcile_app_startup(app: AgentApp) -> dict[str, list[str]]:
         if changed:
             recovered_invs.append(invocation_id)
     return {"recovery_intents": recovered_intents, "recovered_invocations": recovered_invs}
-
-
-def start_schedule_loop(app: AgentApp) -> threading.Thread:
-    last_slot: dict[str, int] = {}
-
-    def _loop() -> None:
-        while not app._trigger_stop.is_set() and not app._closed:
-            if not app._triggers_paused:
-                now = time.time()
-                for role_name, cfg in app._agents.items():
-                    trig = cfg.get("trigger") or {}
-                    if trig.get("mode") == "schedule" and trig.get("interval_seconds"):
-                        interval = int(trig["interval_seconds"])
-                        slot = int(now // interval)
-                        if last_slot.get(role_name) != slot:
-                            last_slot[role_name] = slot
-                            req_id = f"agent-trigger:{role_name}:{slot}"
-                            try:
-                                app.invoke(role_name, {"trigger": "schedule", "slot": slot}, request_id=req_id)
-                            except Exception:
-                                pass
-            app._trigger_stop.wait(0.2)
-
-    thread = threading.Thread(target=_loop, daemon=True)
-    thread.start()
-    return thread
 
 
 def mark_invocation_running(app: AgentApp, invocation_id: str) -> None:
@@ -183,7 +156,7 @@ def validate_and_prepare_invoke_tx(
             if mb_policy == "reject":
                 raise WorkspaceBusyError(f"mailbox busy for {role!r} (policy=reject)")
             if mb_policy == "replace_pending":
-                err_json = json.dumps({"type": "Cancelled", "message": "replaced by mailbox.policy=replace_pending"})
+                err_doc = {"type": "Cancelled", "message": "replaced by mailbox.policy=replace_pending"}
                 for row in active_for_target:
                     if row["state"] == "queued":
                         res = conn.execute(
@@ -192,7 +165,7 @@ def validate_and_prepare_invoke_tx(
                                 sdk_invocations.c.invocation_id == row["invocation_id"],
                                 sdk_invocations.c.state == "queued",
                             )
-                            .values(state="cancelled", cancel_requested=1, error_json=err_json, updated_at=now)
+                            .values(state="cancelled", cancel_requested=1, error_json=err_doc, updated_at=now)
                         )
                         if int(res.rowcount or 0) > 0:
                             to_cancel.append(str(row["invocation_id"]))
@@ -278,7 +251,7 @@ def finalize_cancelled_if_unstarted(app: AgentApp, invocation_id: str) -> None:
                 )
                 .values(
                     state="cancelled",
-                    error_json=json.dumps({"type": "Cancelled", "message": "cancelled before start"}),
+                    error_json={"type": "Cancelled", "message": "cancelled before start"},
                     updated_at=time.time(),
                 )
             )
@@ -354,7 +327,7 @@ def resolve_session_id(
     session_mode: str | None = None,
 ) -> str:
     sess = cfg.get("session") or {}
-    mode = session_mode or sess.get("mode", "problem")
+    mode = session_mode or cfg.get("session_mode") or sess.get("mode", "problem")
     if mode == "new":
         return f"{role}:new:{invocation_id}"
     if mode == "keyed":
@@ -412,24 +385,24 @@ def set_invocation_terminal(
     try:
         if output is not None:
             out_json = pack_invocation_output(app.state_dir, invocation_id, output)
-            assert_db_handle_size(out_json, label=f"invocation output ({invocation_id})")
+            validate_column_value(sdk_invocations.c.output_json, out_json)
             values["output_json"] = out_json
         if artifacts is not None:
-            art_json = json.dumps(dict(artifacts), ensure_ascii=False)
-            assert_db_handle_size(art_json, label=f"invocation artifact handles ({invocation_id})")
-            values["artifacts_json"] = art_json
+            art_dict = dict(artifacts)
+            validate_column_value(sdk_invocations.c.artifacts_json, art_dict)
+            values["artifacts_json"] = art_dict
     except ValueError as exc:
         state = "failed"
-        values = {"state": "failed", "updated_at": time.time(), "error_json": json.dumps({"type": "ValueError", "message": str(exc)})}
+        values = {"state": "failed", "updated_at": time.time(), "error_json": {"type": "ValueError", "message": str(exc)}}
         error = None
     if session_id is not None:
         values["session_id"] = session_id
     if error is not None:
-        values["error_json"] = json.dumps(dict(error), ensure_ascii=False)
+        values["error_json"] = dict(error)
     elif state in ("succeeded", "resolved_succeeded"):
         values["error_json"] = None
     if metadata is not None:
-        values["metadata_json"] = json.dumps(dict(metadata), ensure_ascii=False)
+        values["metadata_json"] = dict(metadata)
     with app.db.begin() as conn:
         res = conn.execute(
             sa.update(sdk_invocations)
@@ -446,7 +419,14 @@ def set_invocation_terminal(
         dispatch_state_triggers(app, invocation_id)
 
 
-def wait_for_invocation(app: AgentApp, invocation_id: str, *, timeout: float | None = None) -> Any:
+def wait_for_invocation(
+    app: AgentApp,
+    invocation_id: str,
+    *,
+    timeout: float | None = None,
+    cancel_on_timeout: bool = True,
+    terminate_timeout: float | None = None,
+) -> Any:
     from ._runtime_support import AgentExecutionError
 
     deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -491,8 +471,23 @@ def wait_for_invocation(app: AgentApp, invocation_id: str, *, timeout: float | N
             err = row.get("error") or {}
             raise AgentExecutionError(str(err.get("message") or f"invocation {st}"), completion_state=st, invocation_id=invocation_id)
         if deadline is not None and time.monotonic() >= deadline:
+            if cancel_on_timeout:
+                if terminate_timeout is None:
+                    raw_grace = ((app._agents.get(str(row["agent"])) or {}).get("recovery") or {}).get(
+                        "cancel_grace_seconds", 2
+                    )
+                    grace = max(0.5, float(2.0 if raw_grace is None else raw_grace))
+                else:
+                    grace = max(0.0, float(terminate_timeout))
+                term = app.terminate(invocation_id=invocation_id, reason="wait_timeout", wait=True, timeout=grace)
+                if term["states"].get(invocation_id) in ("succeeded", "resolved_succeeded"):
+                    app._drain_wf_handle(invocation_id)
+                    return (app.get_invocation(invocation_id) or row)["output"]
             raise TimeoutError(f"timed out waiting for invocation {invocation_id!r}")
-        time.sleep(0.02)
+        if deadline is not None:
+            time.sleep(min(0.02, max(0.001, deadline - time.monotonic())))
+        else:
+            time.sleep(0.02)
 
 
 def _enqueue_with_cancel_check(app: AgentApp, invocation_id: str, enqueue: Callable[[], Any]) -> Any:

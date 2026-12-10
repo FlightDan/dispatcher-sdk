@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -18,14 +17,22 @@ from ..workflows.contracts import (
     ContractError,
     DirtyWorkspaceError,
     GitCommitRef,
-    GitMergeConflictError,
     UndeclaredArtifactError,
+)
+from ._git_overlay import (
+    MergeResult,
+    _SHA_RE,
+    _split_nul_paths,
+    merge_commits as _merge_commits,
+    merge_nonconflicting_overlay as _merge_nonconflicting_overlay,
 )
 from ._paths import (
     BuildCacheMount,
     _assert_no_symlinks,
     _force_rmtree,
+    _is_link_or_junction,
     _matches_any_glob,
+    _unlink_link_or_junction,
     mount_build_caches,
     normalize_relative_path,
     resolve_confined_file,
@@ -50,24 +57,6 @@ def _safe_ref_component(value: str) -> str:
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
     prefix = cleaned[:48] if cleaned else "ticket"
     return f"{prefix}-{digest}"
-
-
-def _split_nul_paths(raw: bytes | str) -> list[str]:
-    if isinstance(raw, str):
-        return [p for p in raw.split("\0") if p]
-    return [p.decode("utf-8", errors="replace") for p in raw.split(b"\0") if p]
-
-
-@dataclass(frozen=True, slots=True)
-class MergeResult:
-    """Outcome of a zero-workdir three-way / multi-way commit merge in the bare store."""
-
-    merged_commit: GitCommitRef | None
-    conflicts: tuple[str, ...] = ()
-
-    @property
-    def ok(self) -> bool:
-        return self.merged_commit is not None and not self.conflicts
 
 
 class GitStore:
@@ -266,8 +255,8 @@ class GitStore:
             index_path.unlink(missing_ok=True)
         for rel in cache_mount_rels:
             mount_pt = workspace / normalize_relative_path(rel)
-            if mount_pt.is_symlink():
-                mount_pt.unlink(missing_ok=True)
+            if _is_link_or_junction(mount_pt):
+                _unlink_link_or_junction(mount_pt)
         if keep_empty_dir:
             if workspace.exists() or workspace.is_symlink():
                 if workspace.is_symlink() or workspace.is_file():
@@ -514,103 +503,32 @@ class GitStore:
         raise_on_conflict: bool = True,
     ) -> MergeResult:
         """Three-way / sequential multi-way merge directly in the bare Git object store."""
-        if base_sha is not None:
-            self.validate_sha(base_sha, "base_sha")
-        unique_heads: list[str] = []
-        seen: set[str] = set()
-        for sha in head_shas:
-            self.validate_sha(sha, "head_sha")
-            if (base_sha is None or sha != base_sha) and sha not in seen:
-                seen.add(sha)
-                unique_heads.append(sha)
+        return _merge_commits(
+            self,
+            base_sha,
+            head_shas,
+            ref_name=ref_name,
+            message=message,
+            raise_on_conflict=raise_on_conflict,
+        )
 
-        if not unique_heads:
-            resolved_empty = base_sha if base_sha is not None else self.ensure_empty_root_commit()
-            return MergeResult(
-                merged_commit=GitCommitRef(
-                    repo_id=self.repo_id,
-                    base_sha=resolved_empty,
-                    head_sha=resolved_empty,
-                    ref_name=ref_name,
-                    changed_paths=(),
-                    _git_store=self,
-                )
-            )
-        if len(unique_heads) == 1:
-            only = unique_heads[0]
-            resolved_single_base = base_sha
-            if resolved_single_base is None:
-                p_proc = self._run_git(["rev-parse", f"{only}^"], check=False)
-                resolved_single_base = p_proc.stdout.strip() if p_proc.returncode == 0 else self.ensure_empty_root_commit()
-            if ref_name is not None:
-                self._run_git(["update-ref", ref_name, only])
-            return MergeResult(
-                merged_commit=GitCommitRef(
-                    repo_id=self.repo_id,
-                    base_sha=resolved_single_base,
-                    head_sha=only,
-                    ref_name=ref_name,
-                    changed_paths=self.changed_paths(resolved_single_base, only),
-                    _git_store=self,
-                )
-            )
-
-        current = unique_heads[0]
-        resolved_base = base_sha
-        for next_sha in unique_heads[1:]:
-            if base_sha is not None:
-                cmd = ["merge-tree", "--write-tree", "--name-only", f"--merge-base={base_sha}", current, next_sha]
-            else:
-                mb_proc = self._run_git(["merge-base", current, next_sha], check=False)
-                if mb_proc.returncode == 0 and mb_proc.stdout.strip():
-                    lca = mb_proc.stdout.strip()
-                    if resolved_base is None:
-                        resolved_base = lca
-                    cmd = ["merge-tree", "--write-tree", "--name-only", current, next_sha]
-                else:
-                    cmd = ["merge-tree", "--write-tree", "--name-only", "--allow-unrelated-histories", current, next_sha]
-            proc = self._run_git(cmd, check=False)
-            raw_lines = [line.strip() for line in proc.stdout.splitlines()]
-            non_empty = [line for line in raw_lines if line]
-            if proc.returncode != 0:
-                conflict_paths: list[str] = []
-                for line in raw_lines[1:]:
-                    if not line:
-                        break
-                    if not _SHA_RE.fullmatch(line) and line not in conflict_paths:
-                        conflict_paths.append(line)
-                conflicts = tuple(conflict_paths) if conflict_paths else (
-                    tuple(
-                        line
-                        for line in non_empty[1:]
-                        if not line.startswith("CONFLICT") and not line.startswith("Auto-merging") and not _SHA_RE.fullmatch(line)
-                    )
-                    or ("merge conflict",)
-                )
-                if raise_on_conflict:
-                    base_tag = base_sha[:12] if base_sha else "auto"
-                    raise GitMergeConflictError(
-                        f"git merge conflict merging {next_sha[:12]} onto {current[:12]} (base={base_tag}): {conflicts!r}",
-                        conflicts=conflicts,
-                    )
-                return MergeResult(merged_commit=None, conflicts=conflicts)
-            tree_sha = non_empty[0]
-            merge_msg = message or f"sdk: three-way merge {current[:12]} + {next_sha[:12]}"
-            current = self._run_git(["commit-tree", tree_sha, "-p", current, "-p", next_sha, "-m", merge_msg]).stdout.strip()
-
-        final_base = resolved_base if resolved_base is not None else self.ensure_empty_root_commit()
-        if ref_name is not None:
-            with self._ref_lock:
-                self._run_git(["update-ref", ref_name, current])
-        return MergeResult(
-            merged_commit=GitCommitRef(
-                repo_id=self.repo_id,
-                base_sha=final_base,
-                head_sha=current,
-                ref_name=ref_name,
-                changed_paths=self.changed_paths(final_base, current),
-                _git_store=self,
-            )
+    def merge_nonconflicting_overlay(
+        self,
+        primary_sha: str,
+        secondary_sha: str,
+        *,
+        lca_sha: str | None = None,
+        ref_name: str | None = None,
+        message: str | None = None,
+    ) -> GitCommitRef | None:
+        """Overlay non-conflicting secondary changes onto primary_sha, keeping primary on conflicts."""
+        return _merge_nonconflicting_overlay(
+            self,
+            primary_sha,
+            secondary_sha,
+            lca_sha=lca_sha,
+            ref_name=ref_name,
+            message=message,
         )
 
     def read_bytes(self, commit_sha: str, rel_path: str) -> bytes:

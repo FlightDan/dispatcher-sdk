@@ -12,7 +12,7 @@ Use this directory when building multi-agent applications or reactive workflows 
 - **Agent Control Plane (`dispatcher_sdk.agents`)**:
   - Entry points: `AgentApp`, `open_agents`, `preflight_agents`, `ApplicationSpec`, `dispatcher-agents {preflight, validate, run, inspect, resolve, cancel, terminate, config, testrun}`.
   - Embedded default harness: `BashHarnessAdapter` with swappable `ModelClient` (default `StdlibSSEClient`, zero third-party HTTP/LLM SDK dependencies in core).
-  - Governance & OS safety: 5-action default-deny ACLs (`invoke`, `send`, `read_artifacts`, `cancel`, `resume`), dynamic `PermissionJournal` subtree revocation, `.AgentAppinfo` atomic workspace mutexes, OS process-tree reaping (`PR_SET_CHILD_SUBREAPER` + HMAC receipts / Windows Job Objects), and `IntentMachine` quarantine for indeterminate crashes.
+  - Governance & OS safety: 5-action default-deny ACLs (`invoke`, `send`, `read_artifacts`, `cancel`, `resume`), dynamic `PermissionJournal` subtree revocation, `.AgentAppinfo` atomic workspace mutexes, OS process-tree reaping (`PR_SET_CHILD_SUBREAPER` + HMAC receipts / Windows Job Objects), `IntentMachine` quarantine for indeterminate crashes, `.wait(..., cancel_on_timeout=True)` default timeout termination/workspace-lock release, and `cancel_run` sealing reopenable `failed` runs into `cancelled`.
 - **Peripheral Runtime Adapters (`dispatcher_sdk.adapters`)**:
   - `CallableAgentAdapter`, `HeadlessCLIAdapter`, `OpenCodeAdapter`, and `OpenSandboxBackend`.
 

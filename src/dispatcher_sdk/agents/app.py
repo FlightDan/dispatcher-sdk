@@ -20,31 +20,13 @@ from ..core.errors import SubmissionConflictError, WorkspaceBusyError, assert_db
 from ..core.workspace_guard import preflight_workspace_roots, read_persisted_roots_readonly
 from ._executor import execute_invocation
 from ._lifecycle import (
-    ancestor_ids,
-    check_invocation_write,
-    dispatch_state_triggers,
-    drain_wf_handle,
-    enqueue_invocation_isolated,
-    ensure_invocation_enqueued,
-    finalize_cancelled_if_unstarted,
-    reconcile_app_startup,
-    reconcile_queued_invocations,
-    resolve_instance_key,
-    resolve_invocation_recovery,
-    resolve_session_id,
-    set_invocation_terminal,
-    start_schedule_loop,
-    validate_and_prepare_invoke_tx,
-    wait_for_invocation,
+    ancestor_ids, check_invocation_write, dispatch_state_triggers, drain_wf_handle, enqueue_invocation_isolated,
+    ensure_invocation_enqueued, finalize_cancelled_if_unstarted, reconcile_app_startup, reconcile_queued_invocations,
+    resolve_instance_key, resolve_invocation_recovery, resolve_session_id, set_invocation_terminal,
+    start_schedule_loop, validate_and_prepare_invoke_tx, wait_for_invocation,
 )
 from ._runtime_support import (
-    AgentExecutionError,
-    AgentRoleHandle,
-    AgentRun,
-    Invocation,
-    decode_invocation,
-    has_unrecovered_intent,
-    open_agents,
+    AgentExecutionError, AgentRoleHandle, AgentRun, Invocation, decode_invocation, has_unrecovered_intent, open_agents,
 )
 from ._state_triggers import StateTriggerRetry
 from ._termination import terminate_app_tasks
@@ -231,31 +213,14 @@ class AgentApp:
         return inv.wait(timeout=timeout)
 
     def send(
-        self,
-        role: str,
-        input_data: Any = "",
-        *,
-        request_id: str | None = None,
-        caller_agent: str | None = None,
-        parent_invocation_id: str | None = None,
-        root_run_id: str | None = None,
-        session_key: str | None = None,
-        resume_from: str | None = None,
-        timeout: float | None = None,
-        metadata: Mapping[str, Any] | None = None,
+        self, role: str, input_data: Any = "", *, request_id: str | None = None, caller_agent: str | None = None,
+        parent_invocation_id: str | None = None, root_run_id: str | None = None, session_key: str | None = None,
+        resume_from: str | None = None, timeout: float | None = None, metadata: Mapping[str, Any] | None = None,
     ) -> Invocation:
         return self.invoke(
-            role,
-            input_data,
-            request_id=request_id,
-            caller_agent=caller_agent,
-            parent_invocation_id=parent_invocation_id,
-            root_run_id=root_run_id,
-            session_key=session_key,
-            resume_from=resume_from,
-            timeout=timeout,
-            metadata=metadata,
-            acl_action="send",
+            role, input_data, request_id=request_id, caller_agent=caller_agent, parent_invocation_id=parent_invocation_id,
+            root_run_id=root_run_id, session_key=session_key, resume_from=resume_from, timeout=timeout,
+            metadata=metadata, acl_action="send",
         )
 
     def invoke(
@@ -266,6 +231,8 @@ class AgentApp:
         request_id: str | None = None,
         caller_agent: str | None = None,
         parent_invocation_id: str | None = None,
+        parent_budget_scope_id: str | None = None,
+        charge_parent_call: bool = True,
         root_run_id: str | None = None,
         session_key: str | None = None,
         session_mode: str | None = None,
@@ -326,7 +293,7 @@ class AgentApp:
                         existing_stmt = existing_stmt.with_for_update()
                     existing = conn.execute(existing_stmt).mappings().first()
                     if existing is not None:
-                        existing_meta = json.loads(existing["metadata_json"]) if existing["metadata_json"] else {}
+                        existing_meta = existing["metadata_json"] or {}
                         if (
                             existing["agent"] != role
                             or existing["input_json"] != norm_input_json
@@ -364,19 +331,26 @@ class AgentApp:
                             tokens=b_cfg.tokens,
                             call_depth=b_cfg.call_depth,
                         )
+                    eff_budget_parent = (
+                        parent_budget_scope_id if parent_budget_scope_id is not None else parent_invocation_id
+                    )
                     b_scope = self.budget.initialize_scope(
                         scope_id=invocation_id,
                         root_run_id=run_id,
                         configured=b_cfg,
-                        parent_scope_id=parent_invocation_id,
+                        parent_scope_id=eff_budget_parent,
                         now=now,
                         conn=conn,
                     )
-                    if parent_invocation_id is not None:
-                        self.budget.charge(parent_invocation_id, agent_calls=1, now=now, conn=conn)
+                    if eff_budget_parent is not None and charge_parent_call:
+                        self.budget.charge(eff_budget_parent, agent_calls=1, now=now, conn=conn)
 
                     deadline = float(b_scope["limits"]["deadline"] or (now + 3600.0))
-                    eff_sess_mode = session_mode or (cfg.get("session") or {}).get("mode", "problem")
+                    eff_sess_mode = (
+                        session_mode
+                        or cfg.get("session_mode")
+                        or (cfg.get("session") or {}).get("mode", "problem")
+                    )
                     if eff_sess_mode == "new":
                         session_id = f"{role}:new:{invocation_id}"
                     else:
@@ -421,9 +395,9 @@ class AgentApp:
                             session_id=session_id,
                             input_json=norm_input_json,
                             output_json=None,
-                            artifacts_json="{}",
+                            artifacts_json={},
                             error_json=None,
-                            metadata_json=canonical_json(meta_dict),
+                            metadata_json=meta_dict,
                             cancel_requested=0,
                             deadline=deadline,
                             created_at=now,
@@ -439,13 +413,18 @@ class AgentApp:
             for cid in to_cancel:
                 self._signal_cancel(cid)
             queue = self._agent_queues.get(role) or self._app_queue
+            eff_refund_scope = (
+                (parent_budget_scope_id if parent_budget_scope_id is not None else parent_invocation_id)
+                if charge_parent_call
+                else None
+            )
             wf_handle = enqueue_invocation_isolated(
                 self,
                 queue,
                 _agent_invocation_wf,
                 invocation_id=invocation_id,
                 deadline=deadline,
-                parent_invocation_id=parent_invocation_id,
+                parent_invocation_id=eff_refund_scope,
             )
             with self._lock:
                 self._wf_handles[invocation_id] = wf_handle
@@ -516,8 +495,21 @@ class AgentApp:
     def _drain_wf_handle(self, invocation_id: str, timeout: float = 2.0) -> None:
         drain_wf_handle(self, invocation_id, timeout=timeout)
 
-    def wait(self, invocation_id: str, *, timeout: float | None = None) -> Any:
-        return wait_for_invocation(self, invocation_id, timeout=timeout)
+    def wait(
+        self,
+        invocation_id: str,
+        *,
+        timeout: float | None = None,
+        cancel_on_timeout: bool = True,
+        terminate_timeout: float | None = None,
+    ) -> Any:
+        return wait_for_invocation(
+            self,
+            invocation_id,
+            timeout=timeout,
+            cancel_on_timeout=cancel_on_timeout,
+            terminate_timeout=terminate_timeout,
+        )
 
     def cancel(self, invocation_id: str, *, caller_agent: str | None = None) -> None:
         authorized_cancel(self, invocation_id, caller_agent=caller_agent)

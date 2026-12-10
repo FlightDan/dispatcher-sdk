@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import json
 import time
 from typing import Any
 
@@ -97,7 +96,8 @@ class PermissionJournal:
         if reason is not None and (type(reason) is not str or not reason.strip() or len(reason) > 4096 or "\x00" in reason):
             raise ValueError("reason must be null or a non-empty string")
         now = time.time()
-        content = canonical_json({"agent": agent, "action": action, "reason": reason})
+        content_obj = {"agent": agent, "action": action, "reason": reason}
+        content = canonical_json(content_obj)
 
         cancelled_targets: list[str] = []
         with self.db.begin() as conn:
@@ -107,9 +107,9 @@ class PermissionJournal:
                 )
             ).first()
             if old is not None:
-                if old[0] != content:
+                if canonical_json(old[0]) != content:
                     raise AgentConflictError("permission request_id already has different content")
-                return json.loads(old[1])
+                return dict(old[1])
 
             upsert_row(
                 conn,
@@ -189,8 +189,8 @@ class PermissionJournal:
                     agent=agent,
                     action=action,
                     reason=reason,
-                    content_json=content,
-                    receipt_json=canonical_json(receipt),
+                    content_json=content_obj,
+                    receipt_json=receipt,
                     created_at=now,
                 )
             )

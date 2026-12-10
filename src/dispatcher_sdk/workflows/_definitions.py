@@ -15,6 +15,7 @@ class RunDefinitions:
     run_id: str
     callables: dict[str, Role | StepHandle] = field(default_factory=dict)
     subworkflows: dict[str, SubworkflowDefinition] = field(default_factory=dict)
+    supervision: Any = None
 
 
 active_definitions: ContextVar[RunDefinitions] = ContextVar("dispatcher_run_definitions")
@@ -28,9 +29,11 @@ def definitions_for(run_id: str) -> RunDefinitions:
 
 
 def collect_definitions(run_id: str, wf_def: WorkflowDefinition) -> RunDefinitions:
-    definitions = RunDefinitions(run_id)
-    if wf_def.supervision is not None and isinstance(wf_def.supervision.supervisor, (Role, StepHandle)):
-        definitions.callables[wf_def.supervision.supervisor.name] = wf_def.supervision.supervisor
+    definitions = RunDefinitions(run_id, supervision=wf_def.supervision)
+    if wf_def.supervision is not None:
+        for sup_obj in (wf_def.supervision.supervisor, wf_def.supervision.escalation_supervisor):
+            if isinstance(sup_obj, (Role, StepHandle)):
+                definitions.callables[sup_obj.name] = sup_obj
     seen_fns: set[int] = set()
 
     def _register_item(item: Any) -> None:

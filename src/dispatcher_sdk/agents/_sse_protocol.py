@@ -57,6 +57,10 @@ def _parse_retry_after(raw: str | None) -> float | None:
         return None
 
 
+def _as_map(val: Any) -> Mapping[str, Any]:
+    return val if isinstance(val, Mapping) else {}
+
+
 def _parse_json_args(raw: str) -> dict[str, Any]:
     """Lenient JSON argument parser for converting historical session messages."""
     if not raw or not raw.strip():
@@ -233,6 +237,24 @@ def _append_coalesced(out: list[dict[str, Any]], role: str, content: Any) -> Non
     out.append({"role": role, "content": content})
 
 
+def _extract_valid_thinking_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_blocks, (list, tuple)):
+        return []
+    valid: list[dict[str, Any]] = []
+    for item in raw_blocks:
+        if not isinstance(item, Mapping):
+            continue
+        btype = item.get("type")
+        if btype == "thinking" and isinstance(item.get("thinking"), str):
+            blk: dict[str, Any] = {"type": "thinking", "thinking": item["thinking"]}
+            if isinstance(item.get("signature"), str) and item["signature"]:
+                blk["signature"] = item["signature"]
+            valid.append(blk)
+        elif btype == "redacted_thinking" and isinstance(item.get("data"), str) and item["data"]:
+            valid.append({"type": "redacted_thinking", "data": item["data"]})
+    return valid
+
+
 def to_anthropic_messages(messages: Sequence[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
     """Convert OpenAI-style chat messages to Anthropic format preserving strict role alternation."""
     sys_msgs: list[str] = []
@@ -244,31 +266,38 @@ def to_anthropic_messages(messages: Sequence[dict[str, Any]]) -> tuple[str | Non
             if isinstance(content, str) and content:
                 sys_msgs.append(content)
             continue
-        if role == "assistant" and msg.get("tool_calls"):
-            blocks: list[dict[str, Any]] = []
-            txt = msg.get("content")
-            if isinstance(txt, str) and txt:
-                blocks.append({"type": "text", "text": txt})
-            for idx, tc in enumerate(msg.get("tool_calls") or ()):
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments")
-                parsed_args = dict(raw_args) if isinstance(raw_args, Mapping) else _parse_json_args(str(raw_args or ""))
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "id": str(tc.get("id") or f"call_{idx}"),
-                        "name": str(fn.get("name") or ""),
-                        "input": parsed_args,
-                    }
-                )
-            _append_coalesced(out, "assistant", blocks)
-            continue
+        if role == "assistant":
+            tblocks = _extract_valid_thinking_blocks(msg.get("thinking_blocks"))
+            tcalls = msg.get("tool_calls") or ()
+            if tblocks or tcalls:
+                blocks: list[dict[str, Any]] = list(tblocks)
+                txt = msg.get("content")
+                if isinstance(txt, str) and txt:
+                    blocks.append({"type": "text", "text": txt})
+                elif isinstance(txt, list):
+                    blocks.extend(_to_blocks(txt))
+                for idx, tc in enumerate(tcalls):
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments")
+                    parsed_args = dict(raw_args) if isinstance(raw_args, Mapping) else _parse_json_args(str(raw_args or ""))
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": str(tc.get("id") or f"call_{idx}"),
+                            "name": str(fn.get("name") or ""),
+                            "input": parsed_args,
+                        }
+                    )
+                _append_coalesced(out, "assistant", blocks)
+                continue
         if role == "tool":
-            tr_block = {
+            tr_block: dict[str, Any] = {
                 "type": "tool_result",
                 "tool_use_id": str(msg.get("tool_call_id") or ""),
                 "content": str(msg.get("content") or ""),
             }
+            if msg.get("is_error"):
+                tr_block["is_error"] = True
             _append_coalesced(out, "user", [tr_block])
             continue
         norm_role = "assistant" if role == "assistant" else "user"
@@ -280,6 +309,7 @@ __all__ = [
     "_RETRYABLE_HTTP_STATUS",
     "_RetryableStreamError",
     "_apply_remaining_timeout",
+    "_as_map",
     "_close_http",
     "_parse_json_args",
     "_parse_json_object_body",

@@ -5,10 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 import math
 import os
 import re
 from typing import Any
+
+from croniter import croniter
+import yaml
 
 from ..core.errors import DispatcherError
 
@@ -17,20 +21,8 @@ _REF_RE = re.compile(rf"^(?P<agent>{_IDENTIFIER})\.(?P<member>output|status|prog
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _RUNTIME_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 
-SUPPORTED_METRICS = (
-    "artifact_versions",
-    "native_activity",
-    "model_turns",
-    "validation_steps",
-    "custom_progress",
-)
-SUPPORTED_ACTIONS = (
-    "diagnose",
-    "inject_guidance",
-    "rework",
-    "cancel_and_retry",
-    "escalate",
-)
+SUPPORTED_METRICS = ("artifact_versions", "native_activity", "model_turns", "validation_steps", "custom_progress")
+SUPPORTED_ACTIONS = ("diagnose", "inject_guidance", "rework", "cancel_and_retry", "escalate")
 
 
 class AgentConfigurationError(DispatcherError, ValueError):
@@ -43,9 +35,7 @@ class AgentRef:
     member: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.agent, str) or not re.fullmatch(_IDENTIFIER, self.agent):
-            raise ValueError("invalid agent reference")
-        if self.member not in {"output", "status", "progress", "tags"}:
+        if not isinstance(self.agent, str) or not re.fullmatch(_IDENTIFIER, self.agent) or self.member not in {"output", "status", "progress", "tags"}:
             raise ValueError("invalid agent reference")
 
     @classmethod
@@ -67,9 +57,7 @@ class ArtifactRef:
     name: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.agent, str) or not re.fullmatch(_IDENTIFIER, self.agent):
-            raise ValueError("invalid artifact reference")
-        if not isinstance(self.name, str) or not re.fullmatch(_IDENTIFIER, self.name):
+        if not isinstance(self.agent, str) or not re.fullmatch(_IDENTIFIER, self.agent) or not isinstance(self.name, str) or not re.fullmatch(_IDENTIFIER, self.name):
             raise ValueError("invalid artifact reference")
 
     @classmethod
@@ -86,14 +74,11 @@ class ArtifactRef:
 
 
 _DEFAULTS: dict[str, Any] = {
-    "tags": [],
-    "soul": None,
-    "prompt": None,
+    "tags": [], "soul": None, "prompt": None, "prompt_text": None,
     "runtime": {"name": "bash", "model": None, "reasoning": None, "fallbacks": []},
-    "lifetime": "task",
-    "instance": {"mode": "per_task", "key": None},
-    "trigger": {"mode": "inputs_ready", "events": [], "interval_seconds": None, "session_key": None},
-    "session": {"mode": "problem", "key": None},
+    "lifetime": "task", "instance": {"mode": "per_task", "key": None},
+    "trigger": {"mode": "inputs_ready", "events": [], "interval_seconds": None, "cron": None, "session_key": None},
+    "session": {"mode": "problem", "key": None}, "session_mode": None,
     "mailbox": {"capacity": 100, "policy": "queue"},
     "concurrency": {"application": 4, "agent": None, "session": 1},
     "resources": {"memory": {"capacity_bytes": None, "reservation_bytes": None}},
@@ -102,14 +87,14 @@ _DEFAULTS: dict[str, Any] = {
     "tools": {"shell": False, "mcp": [], "network": False},
     "workspace": {"mode": "private", "path": None, "shared": []},
     "completion": {"mode": "response", "validator": None},
-    "output": {"required": [], "declared": {}},
+    "input": {"schema": None}, "output": {"required": [], "declared": {}, "schema": None},
+    "consumed_artifacts": {}, "produces_git_commit": False, "requires_git_commit": False,
+    "writable_paths": None, "forbidden_paths": [], "ignored_paths": [], "reworkable": True, "cache_mounts": [],
     "budget": {"seconds": 3600, "agent_calls": 64, "model_turns": 128, "tokens": None, "call_depth": 8},
     "recovery": {"technical_retries": 0, "cancel_grace_seconds": 2, "rework": None},
     "supervision": {"enabled": False, "interval_seconds": None, "metrics": [], "diagnostic_agent": None, "actions": []},
-    "knowledge": {"read": [], "write": []},
-    "service_stop": {"mode": "drain"},
-    "dependencies": [],
-    "inputs": {},
+    "knowledge": {"read": [], "write": []}, "service_stop": {"mode": "drain"},
+    "dependencies": [], "inputs": {},
 }
 
 
@@ -119,26 +104,13 @@ def agent_defaults() -> dict[str, Any]:
 
 _CALLER_ACL_SUGAR = {"can_invoke": "invoke", "can_send": "send", "can_cancel": "cancel"}
 _NULLABLE_STR = {
-    "soul",
-    "prompt",
-    "runtime.model",
-    "runtime.reasoning",
-    "instance.key",
-    "session.key",
-    "workspace.path",
-    "completion.validator",
-    "recovery.rework",
-    "supervision.diagnostic_agent",
-    "trigger.session_key",
+    "soul", "prompt", "prompt_text", "runtime.model", "runtime.reasoning", "instance.key",
+    "session.key", "session_mode", "workspace.path", "completion.validator", "recovery.rework",
+    "supervision.diagnostic_agent", "trigger.cron", "trigger.session_key",
 }
 _NULLABLE_INT = {
-    "concurrency.agent",
-    "resources.memory.capacity_bytes",
-    "resources.memory.reservation_bytes",
-    "budget.tokens",
-    "budget.agent_calls",
-    "budget.model_turns",
-    "supervision.interval_seconds",
+    "concurrency.agent", "resources.memory.capacity_bytes", "resources.memory.reservation_bytes",
+    "budget.tokens", "budget.agent_calls", "budget.model_turns", "supervision.interval_seconds",
     "trigger.interval_seconds",
 }
 _ENUMS = {
@@ -146,6 +118,7 @@ _ENUMS = {
     "instance.mode": {"per_task", "fixed", "keyed"},
     "trigger.mode": {"inputs_ready", "call", "message", "schedule", "state"},
     "session.mode": {"problem", "new", "keyed"},
+    "session_mode": {"new", "keyed"},
     "mailbox.policy": {"queue", "reject", "replace_pending", "cancel_and_replace"},
     "files.mode": {"tools", "strict"},
     "workspace.mode": {"private", "persistent", "shared"},
@@ -153,13 +126,7 @@ _ENUMS = {
     "service_stop.mode": {"drain", "cancel"},
 }
 _FREE_MAPS = {"inputs", "output.declared"}
-
-
-class _OmittedDefaults:
-    pass
-
-
-_OMITTED_DEFAULTS = _OmittedDefaults()
+_OMITTED_DEFAULTS = object()
 
 
 def _error(path: str, message: str) -> None:
@@ -171,12 +138,7 @@ def validate_supervision_policy(policy: dict[str, Any], *, agent: str | None = N
     if type(policy) is not dict or set(policy) != fields or type(policy["enabled"]) is not bool:
         raise ValueError("invalid supervision policy")
     if not policy["enabled"]:
-        if (
-            policy["interval_seconds"] is not None
-            or policy["metrics"] != []
-            or policy["diagnostic_agent"] is not None
-            or policy["actions"] != []
-        ):
+        if policy["interval_seconds"] is not None or policy["metrics"] != [] or policy["diagnostic_agent"] is not None or policy["actions"] != []:
             raise ValueError("disabled supervision cannot declare active settings")
         return
     if type(policy["interval_seconds"]) is not int or policy["interval_seconds"] < 1:
@@ -256,8 +218,13 @@ def _validate(value: Any, default: Any, path: str) -> Any:
     if path in _NULLABLE_STR:
         if not isinstance(value, str) or not value:
             _error(path, "must be a non-empty string or null")
+        if path == "trigger.cron":
+            stripped = value.strip()
+            if not stripped or not croniter.is_valid(stripped):
+                _error(path, "must be a valid cron expression")
+            return stripped
     elif path in _NULLABLE_INT or type(default) is int:
-        nonnegative = path in {"recovery.technical_retries", "recovery.cancel_grace_seconds"}
+        nonnegative = path in {"recovery.technical_retries", "recovery.cancel_grace_seconds", "budget.agent_calls", "budget.tokens"}
         if type(value) is not int or value < (0 if nonnegative else 1):
             _error(path, "must be a non-negative integer" if nonnegative else "must be a positive integer")
         if path == "recovery.technical_retries" and value > 16:
@@ -271,8 +238,10 @@ def _validate(value: Any, default: Any, path: str) -> Any:
         if path == "runtime.name" and not _RUNTIME_NAME.fullmatch(value):
             _error(path, "must be a valid runtime identifier")
     elif isinstance(default, list):
-        if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+        seq = list(value) if isinstance(value, tuple) and path in {"forbidden_paths", "ignored_paths"} else value
+        if not isinstance(seq, list) or any(not isinstance(item, str) or not item for item in seq):
             _error(path, "must be a list of non-empty strings")
+        value = seq
     if path in _ENUMS and value not in _ENUMS[path]:
         _error(path, f"must be one of {', '.join(sorted(_ENUMS[path]))}")
     if path == "concurrency.session" and value != 1:
@@ -293,6 +262,66 @@ def _merge(base: dict[str, Any], override: Mapping[str, Any], prefix: str = "") 
             if not isinstance(val, Mapping):
                 _error(path, "must be a mapping")
             result[key] = _merge_free(default, _json(val, path))
+        elif path in {"input.schema", "output.schema"}:
+            if val is None or isinstance(val, bool):
+                result[key] = val
+            elif isinstance(val, Mapping):
+                result[key] = _json(val, path)
+            else:
+                _error(path, "must be a JSON schema mapping, boolean, or null")
+        elif path == "consumed_artifacts":
+            if val is None:
+                result[key] = {}
+            elif isinstance(val, Mapping):
+                if any(not isinstance(k, str) or not k or not isinstance(v, str) or not v for k, v in val.items()):
+                    _error(path, "must map non-empty artifact names to relative paths")
+                result[key] = {str(k): str(v) for k, v in val.items()}
+            elif isinstance(val, (list, tuple)):
+                if any(not isinstance(item, str) or not item for item in val):
+                    _error(path, "must be a mapping or list of non-empty artifact names")
+                result[key] = list(val)
+            else:
+                _error(path, "must be a mapping or list of non-empty artifact names")
+        elif path == "writable_paths":
+            if val is None:
+                result[key] = None
+            elif isinstance(val, (list, tuple)) and all(isinstance(item, str) and item for item in val):
+                result[key] = list(val)
+            else:
+                _error(path, "must be a list of non-empty strings or null")
+        elif path == "cache_mounts":
+            if not isinstance(val, (list, tuple)):
+                _error(path, "must be a list of cache mount specs")
+            norm_mounts: list[dict[str, Any]] = []
+            for idx, item in enumerate(val):
+                m_path = f"{path}[{idx}]"
+                if hasattr(item, "source_dir") and hasattr(item, "target_rel"):
+                    src_dir = os.fspath(item.source_dir)
+                    tgt_rel = str(item.target_rel)
+                    ro = bool(getattr(item, "read_only", True))
+                    strat = str(getattr(item, "strategy", "copy"))
+                elif isinstance(item, Mapping):
+                    unknown_m = set(item) - {"source_dir", "target_rel", "read_only", "strategy"}
+                    if unknown_m:
+                        _error(m_path, f"unknown fields: {', '.join(sorted(map(str, unknown_m)))}")
+                    if "source_dir" not in item or "target_rel" not in item:
+                        _error(m_path, "requires source_dir and target_rel")
+                    src_dir = os.fspath(item["source_dir"]) if isinstance(item["source_dir"], (str, os.PathLike)) else ""
+                    tgt_rel = item["target_rel"] if isinstance(item["target_rel"], str) else ""
+                    ro_raw = item.get("read_only", True)
+                    if type(ro_raw) is not bool:
+                        _error(f"{m_path}.read_only", "must be a boolean")
+                    ro = ro_raw
+                    strat = item.get("strategy", "copy")
+                else:
+                    _error(m_path, "must be a BuildCacheMount or mapping")
+                    continue
+                if not isinstance(src_dir, str) or not src_dir or not isinstance(tgt_rel, str) or not tgt_rel:
+                    _error(m_path, "source_dir and target_rel must be non-empty strings")
+                if strat not in {"copy", "symlink"}:
+                    _error(f"{m_path}.strategy", "must be one of copy, symlink")
+                norm_mounts.append({"source_dir": src_dir, "target_rel": tgt_rel, "read_only": ro, "strategy": strat})
+            result[key] = norm_mounts
         elif isinstance(default, dict):
             result[key] = _merge(default, val, path)
         else:
@@ -306,17 +335,27 @@ def _validate_effective(settings: dict[str, Any], path: str) -> None:
     except ValueError as exc:
         _error(path + ".supervision", str(exc))
     trigger = settings["trigger"]
-    mode, events, interval, session = (trigger[k] for k in ("mode", "events", "interval_seconds", "session_key"))
+    mode, events, interval, cron_expr, session = (
+        trigger[k] for k in ("mode", "events", "interval_seconds", "cron", "session_key")
+    )
     if session is not None and not session.strip():
         _error(path + ".trigger.session_key", "must not be blank")
     if mode == "schedule":
-        if interval is None or events:
-            _error(path + ".trigger", "schedule requires interval_seconds and no events")
+        if (interval is not None) == (cron_expr is not None) or events:
+            _error(
+                path + ".trigger",
+                "schedule trigger requires exactly one of trigger.interval_seconds or trigger.cron",
+            )
     elif mode == "state":
+        if cron_expr is not None:
+            _error(path + ".trigger.cron", "must be None when trigger.mode='state'")
         if not events or interval is not None or len(set(events)) != len(events):
             _error(path + ".trigger", "state requires distinct events and no interval_seconds")
-    elif events or interval is not None or session is not None:
-        _error(path + ".trigger", "events, interval and session key require schedule or state mode")
+    else:
+        if cron_expr is not None:
+            _error(path + ".trigger.cron", "requires trigger.mode='schedule'")
+        if events or interval is not None or session is not None:
+            _error(path + ".trigger", "events, interval and session key require schedule or state mode")
     if mode in ("schedule", "state"):
         if settings["lifetime"] == "service":
             if settings["session"]["mode"] == "new" and session is not None:
@@ -368,14 +407,14 @@ class ApplicationSpec:
     def __init__(
         self,
         agents: Mapping[str, AgentSpec | Mapping[str, Any]],
-        defaults: Mapping[str, Any] | _OmittedDefaults = _OMITTED_DEFAULTS,
+        defaults: Any = _OMITTED_DEFAULTS,
         schema_version: int = 1,
     ) -> None:
         if type(schema_version) is not int or schema_version != 1:
             _error("schema_version", "only schema version 1 is supported")
         if not isinstance(agents, Mapping) or not agents:
             _error("agents", "must be a non-empty mapping")
-        if isinstance(defaults, _OmittedDefaults):
+        if defaults is _OMITTED_DEFAULTS:
             defaults_map: Mapping[str, Any] = {}
         elif not isinstance(defaults, Mapping):
             _error("defaults", "must be a mapping")
@@ -453,22 +492,10 @@ class ApplicationSpec:
                 if source not in agents or source == name:
                     _error(f"agents.{name}.trigger.events", "unknown or self source role")
                 graph[name].append(source)
-        done: set[str] = set()
-        active: set[str] = set()
-
-        def visit(name: str) -> None:
-            if name in active:
-                _error("agents", f"state trigger cycle involving {name!r}")
-            if name in done:
-                return
-            active.add(name)
-            for src in graph[name]:
-                visit(src)
-            active.remove(name)
-            done.add(name)
-
-        for name in graph:
-            visit(name)
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as exc:
+            _error("agents", f"state trigger graph contains a cycle involving {exc.args[1][0]!r}")
 
     @staticmethod
     def _validate_graph(agents: dict[str, dict[str, Any]]) -> None:
@@ -502,24 +529,10 @@ class ApplicationSpec:
                     _error(f"agents.{name}.dependencies", f"unknown agent {dep!r}")
             graph[name] = deps
 
-        done: set[str] = set()
-        for root in graph:
-            if root in done:
-                continue
-            active = {root}
-            stack = [(root, iter(graph[root]))]
-            while stack:
-                name, children = stack[-1]
-                dep = next(children, None)
-                if dep is None:
-                    stack.pop()
-                    active.remove(name)
-                    done.add(name)
-                elif dep in active:
-                    _error("agents", f"dependency cycle involving {dep!r}")
-                elif dep not in done:
-                    active.add(dep)
-                    stack.append((dep, iter(graph[dep])))
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as exc:
+            _error("agents", f"agent routing/IO graph contains a cycle involving {exc.args[1][0]!r}")
 
         for name, cfg in agents.items():
             for action, targets in cfg["access"].items():
@@ -549,12 +562,14 @@ class ApplicationSpec:
     def from_mapping(cls, mapping: Mapping[str, Any]) -> ApplicationSpec:
         if not isinstance(mapping, Mapping):
             _error("application", "must be a mapping")
-        unknown = set(mapping) - {"schema_version", "defaults", "agents"}
+        unknown = set(mapping) - {"schema_version", "version", "defaults", "agents"}
         if unknown:
             _error("application", f"unknown fields: {', '.join(map(str, unknown))}")
         if "agents" not in mapping:
             _error("agents", "is required")
-        version = mapping.get("schema_version", 1)
+        if "schema_version" in mapping and "version" in mapping and mapping["schema_version"] != mapping["version"]:
+            _error("version", "conflicts with schema_version")
+        version = mapping.get("schema_version", mapping.get("version", 1))
         if "defaults" not in mapping:
             return cls(mapping["agents"], schema_version=version)
         if not isinstance(mapping["defaults"], Mapping):
@@ -563,11 +578,6 @@ class ApplicationSpec:
 
     @classmethod
     def from_yaml(cls, path: str | os.PathLike[str]) -> ApplicationSpec:
-        try:
-            import yaml
-        except ImportError as exc:
-            raise AgentConfigurationError("YAML support requires PyYAML") from exc
-
         class UniqueLoader(yaml.SafeLoader):
             pass
 
@@ -612,13 +622,6 @@ class ApplicationSpec:
 
 
 __all__ = [
-    "AgentConfigurationError",
-    "AgentRef",
-    "AgentSpec",
-    "ApplicationSpec",
-    "ArtifactRef",
-    "SUPPORTED_ACTIONS",
-    "SUPPORTED_METRICS",
-    "agent_defaults",
-    "validate_supervision_policy",
+    "AgentConfigurationError", "AgentRef", "AgentSpec", "ApplicationSpec", "ArtifactRef",
+    "SUPPORTED_ACTIONS", "SUPPORTED_METRICS", "agent_defaults", "validate_supervision_policy",
 ]

@@ -469,7 +469,7 @@ def test_anthropic_sse_and_json_tool_turn_translation() -> None:
         res_sse = client.complete_turn(msgs, [], model="anthropic/claude-sonnet-4")
         assert res_sse.text == "ANTH_TOOL_OK"
         sent = seen_bodies[-1]
-        assert sent["system"] == "be helpful"
+        assert sent["system"] == [{"type": "text", "text": "be helpful", "cache_control": {"type": "ephemeral"}}]
         assert sent["messages"][1]["role"] == "assistant"
         assert sent["messages"][1]["content"][0]["type"] == "tool_use"
         assert sent["messages"][1]["content"][0]["input"] == {"command": "ls"}

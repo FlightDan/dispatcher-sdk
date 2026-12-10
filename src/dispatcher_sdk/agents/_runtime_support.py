@@ -196,8 +196,19 @@ class AgentRun:
     run_id: str
     root_invocation_id: str
 
-    def wait(self, timeout: float | None = None) -> Any:
-        return self.app.wait(self.root_invocation_id, timeout=timeout)
+    def wait(
+        self,
+        timeout: float | None = None,
+        *,
+        cancel_on_timeout: bool = True,
+        terminate_timeout: float | None = None,
+    ) -> Any:
+        return self.app.wait(
+            self.root_invocation_id,
+            timeout=timeout,
+            cancel_on_timeout=cancel_on_timeout,
+            terminate_timeout=terminate_timeout,
+        )
 
     def cancel(self) -> dict[str, Any]:
         return self.app.terminate(run_id=self.run_id, wait=False)
@@ -237,8 +248,19 @@ class Invocation:
             raise KeyError(self.invocation_id)
         return row
 
-    def wait(self, timeout: float | None = None) -> Any:
-        return self.app.wait(self.invocation_id, timeout=timeout)
+    def wait(
+        self,
+        timeout: float | None = None,
+        *,
+        cancel_on_timeout: bool = True,
+        terminate_timeout: float | None = None,
+    ) -> Any:
+        return self.app.wait(
+            self.invocation_id,
+            timeout=timeout,
+            cancel_on_timeout=cancel_on_timeout,
+            terminate_timeout=terminate_timeout,
+        )
 
     def cancel(self, *, caller_agent: str | None = None) -> None:
         self.app.cancel(self.invocation_id, caller_agent=caller_agent)
@@ -286,6 +308,9 @@ def _load_prompt_text(base_dir: Path, cfg: Mapping[str, Any]) -> str:
                 p = (base_dir / p).resolve()
             if p.is_file():
                 parts.append(p.read_text(encoding="utf-8"))
+    inline = cfg.get("prompt_text")
+    if isinstance(inline, str) and inline:
+        parts.append(inline)
     return "\n\n".join(parts)
 
 
@@ -347,9 +372,9 @@ def decode_invocation(row: Any, *, state_dir: Path | None = None) -> dict[str, A
             if row["output_json"]
             else None
         ),
-        "artifacts": json.loads(row["artifacts_json"]),
-        "error": json.loads(row["error_json"]) if row["error_json"] else None,
-        "metadata": json.loads(row["metadata_json"]),
+        "artifacts": row["artifacts_json"],
+        "error": row["error_json"],
+        "metadata": row["metadata_json"],
         "cancel_requested": bool(row["cancel_requested"]),
         "deadline": float(row["deadline"]),
     }

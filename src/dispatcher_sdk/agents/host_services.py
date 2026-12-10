@@ -251,9 +251,22 @@ class HostToolGateway:
                 wait_key = arguments.get("wait_key")
                 if action == "wait" and (not isinstance(wait_key, str) or not wait_key.strip()):
                     raise ValueError("wait decision requires a non-empty wait_key")
-                dec = {
+                raw_targets = arguments.get("targets")
+                clean_targets: list[str] | None = None
+                if raw_targets is not None:
+                    if not isinstance(raw_targets, (list, tuple)):
+                        raise ValueError("submit_decision 'targets' must be a list of non-empty strings")
+                    clean_targets = []
+                    for raw_target in raw_targets:
+                        if not isinstance(raw_target, str) or not raw_target.strip():
+                            raise ValueError("submit_decision 'targets' elements must be non-empty strings")
+                        clean_targets.append(raw_target.strip())
+                target_val = arguments.get("target")
+                if (target_val is None or (isinstance(target_val, str) and not target_val.strip())) and clean_targets:
+                    target_val = clean_targets[0]
+                dec: dict[str, Any] = {
                     "action": action,
-                    "target": arguments.get("target"),
+                    "target": target_val,
                     "instructions": arguments.get("instructions"),
                     "wait_key": wait_key,
                     "fallback_data": arguments.get("fallback_data"),
@@ -262,6 +275,8 @@ class HostToolGateway:
                     "progress_metric": arguments.get("progress_metric"),
                     "data": arguments.get("data"),
                 }
+                if clean_targets is not None:
+                    dec["targets"] = clean_targets
                 return {"isError": False, "decision": dec, "value": dec}
             return {"isError": True, "error": f"unknown tool {name!r}"}
         except Exception as exc:

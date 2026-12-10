@@ -5,10 +5,18 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-import math
 from pathlib import Path
 from typing import Any, Callable, Generic, Literal, TypeVar
 
+from ._decisions import (
+    VALID_DECISION_ACTIONS,
+    CircuitBreakerPolicy,
+    Decision,
+    InvalidReworkTargetError,
+    SupervisionPolicy,
+    _normalize_decision_targets,
+    _stringify_decision_target,
+)
 from ._schema import (
     ContractError,
     SchemaValidationError,
@@ -20,7 +28,6 @@ from ._schema import (
 
 T = TypeVar("T")
 
-VALID_DECISION_ACTIONS = frozenset({"ok", "rework", "retry", "wait", "waive", "escalate", "abort"})
 _MEDIA_TYPES = {
     ".json": "application/json",
     ".txt": "text/plain; charset=utf-8",
@@ -51,10 +58,6 @@ class DirtyWorkspaceError(ContractError):
     def __init__(self, message: str, *, dirty_paths: Sequence[str] = ()) -> None:
         self.dirty_paths = tuple(dirty_paths)
         super().__init__(message)
-
-
-class InvalidReworkTargetError(ContractError):
-    """Raised when a decision requests rework on an unreachable, non-reworkable, or unknown target."""
 
 
 class GitMergeConflictError(WorkflowError, RuntimeError):
@@ -416,6 +419,31 @@ class Snapshot(Generic[T]):
             "waived": self.waived,
         }
 
+    def to_agent_ref(self, *, max_changed_paths: int = 24) -> dict[str, Any]:
+        """Return a bounded snapshot handle safe for <16 KiB DB storage without full changed_paths lists."""
+        gc_dict: dict[str, Any] | None = None
+        if self.git_commit is not None:
+            paths = self.git_commit.changed_paths
+            gc_dict = {
+                "repo_id": self.git_commit.repo_id,
+                "base_sha": self.git_commit.base_sha,
+                "head_sha": self.git_commit.head_sha,
+                "ref_name": self.git_commit.ref_name,
+                "changed_path_count": len(paths),
+                "changed_paths": list(paths[:max_changed_paths]),
+                "changed_paths_truncated": len(paths) > max_changed_paths,
+            }
+        return {
+            "_sdk_triad_snapshot": True,
+            "ticket_id": self.ticket_id,
+            "rev": self.rev,
+            "role": self.role,
+            "instance_key": self.instance_key,
+            "data": self.data,
+            "git_commit": gc_dict,
+            "waived": self.waived,
+        }
+
     def __repr__(self) -> str:
         return (
             f"Snapshot(ticket_id={self.ticket_id!r}, rev={self.rev}, role={self.role!r}, "
@@ -428,170 +456,6 @@ class Snapshot(Generic[T]):
     def __setstate__(self, state: dict[str, Any]) -> None:
         for slot, val in state.items():
             setattr(self, slot, val)
-
-
-@dataclass(frozen=True, slots=True)
-class Decision:
-    """Unified decision receipt shared by Reviewer `decide()` and branch-scoped Fault Supervisors."""
-
-    action: Literal["ok", "rework", "retry", "wait", "waive", "escalate", "abort"]
-    target: Any = None
-    instructions: str | None = None
-    wait_key: str | None = None
-    fallback_data: Any = None
-    report: dict[str, Any] | None = None
-    reason: str | None = None
-    progress_metric: float | int | None = None
-    data: dict[str, Any] | None = None
-
-    def __post_init__(self) -> None:
-        if self.action not in VALID_DECISION_ACTIONS:
-            raise ContractError(f"unsupported decision action {self.action!r}")
-
-    @classmethod
-    def ok(
-        cls,
-        reason: str | None = None,
-        *,
-        data: dict[str, Any] | None = None,
-        progress_metric: float | int | None = None,
-    ) -> Decision:
-        return cls(action="ok", reason=reason, data=data, progress_metric=progress_metric)
-
-    @classmethod
-    def rework(
-        cls,
-        target: Any,
-        instructions: str = "",
-        *,
-        progress_metric: float | int | None = None,
-        reason: str | None = None,
-    ) -> Decision:
-        if target is None or (isinstance(target, str) and not target.strip()):
-            raise InvalidReworkTargetError("rework decision requires a non-empty target")
-        return cls(
-            action="rework",
-            target=target,
-            instructions=instructions,
-            progress_metric=progress_metric,
-            reason=reason,
-        )
-
-    @classmethod
-    def retry(cls, instructions: str = "", *, target: Any = None, reason: str | None = None) -> Decision:
-        return cls(action="retry", target=target, instructions=instructions, reason=reason)
-
-    @classmethod
-    def wait(cls, wait_key: str, *, reason: str | None = None) -> Decision:
-        if not isinstance(wait_key, str) or not wait_key.strip():
-            raise ContractError("wait decision requires a non-empty wait_key")
-        return cls(action="wait", wait_key=wait_key, reason=reason)
-
-    @classmethod
-    def waive(cls, fallback_data: Any = None, *, target: Any = None, reason: str | None = None) -> Decision:
-        return cls(action="waive", target=target, fallback_data=fallback_data, reason=reason)
-
-    @classmethod
-    def escalate(cls, report: dict[str, Any] | None = None, *, reason: str | None = None) -> Decision:
-        return cls(action="escalate", report=report, reason=reason)
-
-    @classmethod
-    def abort(cls, reason: str = "aborted", *, report: dict[str, Any] | None = None) -> Decision:
-        return cls(action="abort", reason=reason, report=report)
-
-    def to_dict(self) -> dict[str, Any]:
-        target_val: str | None = None
-        if self.target is not None:
-            tid = getattr(self.target, "ticket_id", None)
-            if isinstance(tid, str) and tid:
-                target_val = tid
-            elif getattr(self.target, "instance_key", None) is not None and hasattr(self.target, "name"):
-                target_val = f"{self.target.name}[{self.target.instance_key}]"
-            elif hasattr(self.target, "name"):
-                target_val = str(self.target.name)
-            else:
-                target_val = str(self.target)
-        return {
-            "action": self.action,
-            "target": target_val,
-            "instructions": self.instructions,
-            "wait_key": self.wait_key,
-            "fallback_data": self.fallback_data,
-            "report": self.report,
-            "reason": self.reason,
-            "progress_metric": self.progress_metric,
-            "data": self.data,
-        }
-
-    @classmethod
-    def coerce(cls, raw: Any) -> Decision:
-        if isinstance(raw, Decision):
-            return raw
-        if isinstance(raw, Snapshot):
-            raw = raw.data
-        if isinstance(raw, bool):
-            if raw is True:
-                return cls.ok()
-            raise ContractError("boolean False cannot specify a rework target; return Decision.rework(target, ...)")
-        if isinstance(raw, Mapping):
-            action = raw.get("action")
-            if not isinstance(action, str) or action not in VALID_DECISION_ACTIONS:
-                raise ContractError(f"invalid or missing decision action in {raw!r}")
-            return cls(
-                action=action,  # type: ignore[arg-type]
-                target=raw.get("target"),
-                instructions=raw.get("instructions"),
-                wait_key=raw.get("wait_key"),
-                fallback_data=raw.get("fallback_data"),
-                report=raw.get("report"),
-                reason=raw.get("reason"),
-                progress_metric=raw.get("progress_metric"),
-                data=raw.get("data"),
-            )
-        raise ContractError(f"cannot coerce {type(raw).__name__} into Decision")
-
-
-@dataclass(frozen=True, slots=True)
-class CircuitBreakerPolicy:
-    """Convergence loop safety bounds."""
-
-    max_rounds: int | None = None
-    max_stagnant_rounds: int | None = None
-    max_rounds_per_target: int | None = None
-    metric_goal: Literal["minimize", "maximize"] = "minimize"
-    progress_metric: Callable[..., float | int] | None = None
-
-    def __post_init__(self) -> None:
-        for name in ("max_rounds", "max_stagnant_rounds", "max_rounds_per_target"):
-            val = getattr(self, name)
-            if val is not None and (type(val) is not int or val < 1):
-                raise ContractError(f"{name} must be a positive integer or None")
-        if self.metric_goal not in ("minimize", "maximize"):
-            raise ContractError("metric_goal must be 'minimize' or 'maximize'")
-
-
-@dataclass(frozen=True, slots=True)
-class SupervisionPolicy:
-    """Branch-scoped fault supervision and periodic inspection policy."""
-
-    supervisor: Any
-    every_assignments: int | None = None
-    max_retries: int = 1
-    deadline: float | None = None
-
-    def __post_init__(self) -> None:
-        if self.supervisor is None:
-            raise ContractError("SupervisionPolicy requires a supervisor role or callable")
-        if self.every_assignments is not None and (
-            type(self.every_assignments) is not int or self.every_assignments < 1
-        ):
-            raise ContractError("every_assignments must be a positive integer or None")
-        if type(self.max_retries) is not int or self.max_retries < 0:
-            raise ContractError("max_retries must be a non-negative integer")
-        if self.deadline is not None and (
-            type(self.deadline) not in (int, float) or not math.isfinite(self.deadline) or self.deadline <= 0
-        ):
-            raise ContractError("deadline must be a finite positive timestamp or None")
 
 
 __all__ = [

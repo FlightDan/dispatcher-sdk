@@ -11,9 +11,8 @@ import time
 from typing import Any
 
 from dbos import DBOS, StepOptions
-import sqlalchemy as sa
 
-from ..core.db import DatabaseManager, sdk_sessions, upsert_row
+from ..core.db import DatabaseManager
 from ..core.errors import AdapterError
 from ._context import (
     DEFAULT_COMPACTION_RESERVED_TOKENS,
@@ -27,6 +26,13 @@ from ._context import (
     sanitize_messages_for_wire,
     truncate_text_head_tail,
 )
+from ._session_store import (
+    _load_session_messages,
+    _save_session_messages,
+    commit_invocation_session,
+    reset_session_messages,
+    rollback_invocation_session,
+)
 from .model_client import ModelClient, ModelTurnResponse, StdlibSSEClient, parse_model_spec
 from .ports import HostExecutionPort, RuntimeCapabilities, RuntimeRequest, RuntimeResult
 from .preflight import DiagnosticItem
@@ -35,75 +41,6 @@ _SYSTEM_BASE = (
     "You are an autonomous agent executing inside a host-controlled sandbox. "
     "Use the provided tools carefully, adhere to your role constraints, and return a concise final answer when done."
 )
-
-
-def _load_session_messages(
-    db: DatabaseManager | None,
-    *,
-    session_id: str | None,
-    agent: str,
-    round_key: str,
-) -> list[dict[str, Any]]:
-    if db is None or not session_id:
-        return []
-    with db.begin() as conn:
-        row = conn.execute(
-            sa.select(sdk_sessions.c.messages_json, sdk_sessions.c.metadata_json).where(
-                sdk_sessions.c.session_key == session_id
-            )
-        ).first()
-        if row is None:
-            return []
-        meta = json.loads(row[1]) if row[1] else {}
-        round_base = meta.get("round_base") if isinstance(meta, dict) else None
-        if isinstance(round_base, dict) and round_key in round_base:
-            saved = round_base[round_key]
-            return json.loads(json.dumps(saved)) if isinstance(saved, list) else []
-        loaded = json.loads(row[0]) if row[0] else []
-        base_msgs = list(loaded) if isinstance(loaded, list) else []
-        if not isinstance(meta, dict):
-            meta = {}
-        rb = dict(meta.get("round_base") or {})
-        rb[round_key] = base_msgs
-        meta["round_base"] = rb
-        conn.execute(
-            sa.update(sdk_sessions)
-            .where(sdk_sessions.c.session_key == session_id)
-            .values(metadata_json=json.dumps(meta, ensure_ascii=False), updated_at=time.time())
-        )
-        return base_msgs
-
-
-def _save_session_messages(
-    db: DatabaseManager | None,
-    *,
-    session_id: str,
-    agent: str,
-    messages: list[dict[str, Any]],
-) -> None:
-    if db is None:
-        return
-    with db.begin() as conn:
-        existing = conn.execute(
-            sa.select(sdk_sessions.c.metadata_json).where(sdk_sessions.c.session_key == session_id)
-        ).first()
-        meta_str = existing[0] if existing and existing[0] else "{}"
-        upsert_row(
-            conn,
-            sdk_sessions,
-            values={
-                "session_key": session_id,
-                "agent": agent,
-                "instance_key": None,
-                "native_session_id": session_id,
-                "config_epoch": "1",
-                "state": "active",
-                "messages_json": json.dumps(messages, ensure_ascii=False),
-                "metadata_json": meta_str,
-                "updated_at": time.time(),
-            },
-            conflict_cols=("session_key",),
-        )
 
 
 def _run_dbos_step(
@@ -263,12 +200,18 @@ def _build_tool_specs(request: RuntimeRequest) -> list[dict[str, Any]]:
         specs.append(
             {
                 "name": "submit_decision",
-                "description": "Submit convergence decision (ok/rework/retry/wait/waive/escalate/abort).",
+                "description": (
+                    "Submit convergence decision (REQUIRED: you must invoke submit_decision before finishing your turn "
+                    "for any decision to take effect; action='wait' requires a non-empty wait_key and is reserved "
+                    "exclusively for external human intervention; action='rework' should pass targets=[...] whenever "
+                    "multiple non-overlapping units can be reworked in parallel)."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["ok", "rework", "retry", "wait", "waive", "escalate", "abort"]},
                         "target": {"type": "string"},
+                        "targets": {"type": "array", "items": {"type": "string"}},
                         "instructions": {"type": "string"},
                         "wait_key": {"type": "string"},
                         "fallback_data": {},
@@ -383,10 +326,11 @@ class BashHarnessAdapter:
             agent=request.agent,
             round_key=round_key,
         )
+        pre_inv_base = json.loads(json.dumps(messages)) if goal_round == 0 else None
+        sys_prompt = _SYSTEM_BASE
+        if request.prompt:
+            sys_prompt = f"{_SYSTEM_BASE}\n\n{request.prompt}"
         if not messages:
-            sys_prompt = _SYSTEM_BASE
-            if request.prompt:
-                sys_prompt = f"{_SYSTEM_BASE}\n\n{request.prompt}"
             messages.append({"role": "system", "content": sys_prompt})
 
         goal_feedback = request.metadata.get("goal_feedback")
@@ -421,6 +365,8 @@ class BashHarnessAdapter:
         submitted_decision: dict[str, Any] | None = None
         turns_executed = 0
         last_reported_input_tokens = 0
+        continuation_nudges = 0
+        pending_text_chunks: list[str] = []
 
         for turn_idx in range(max_turns):
             if host_port.cancelled():
@@ -492,23 +438,26 @@ class BashHarnessAdapter:
                 ),
             )
             resp = ModelTurnResponse.from_dict(raw_resp)
-            last_reported_input_tokens = resp.input_tokens
+            total_in_tokens = (
+                resp.input_tokens
+                + resp.cache_creation_input_tokens
+                + resp.cache_read_input_tokens
+            )
+            last_reported_input_tokens = total_in_tokens
             if step_executed:
-                host_port.charge_turn(tokens=resp.input_tokens + resp.output_tokens)
+                host_port.charge_turn(tokens=total_in_tokens + resp.output_tokens)
             if host_port.cancelled():
                 raise RuntimeError("invocation cancelled")
             turns_executed += 1
 
             asst_content = resp.text or ""
-            if not resp.tool_calls and not asst_content.strip():
-                asst_content = (
-                    resp.reasoning_content.strip()
-                    if isinstance(resp.reasoning_content, str) and resp.reasoning_content.strip()
-                    else "[empty assistant turn]"
-                )
+            if not resp.tool_calls and not resp.thinking_blocks and not asst_content.strip():
+                asst_content = "[empty assistant turn]"
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": asst_content}
             if resp.reasoning_content is not None:
                 assistant_msg["reasoning_content"] = resp.reasoning_content
+            if resp.thinking_blocks:
+                assistant_msg["thinking_blocks"] = [dict(b) for b in resp.thinking_blocks]
             if resp.tool_calls:
                 assistant_msg["tool_calls"] = [
                     {
@@ -521,8 +470,39 @@ class BashHarnessAdapter:
             messages.append(assistant_msg)
 
             if not resp.tool_calls:
-                final_text = resp.text or ""
+                is_truncated = resp.stop_reason in ("max_tokens", "length")
+                is_empty = not (resp.text or "").strip()
+                if submitted_decision is not None and not is_truncated:
+                    final_text = "".join([*pending_text_chunks, resp.text or ""]) if pending_text_chunks else (resp.text or "")
+                    break
+                if is_truncated or is_empty:
+                    if is_truncated and resp.text:
+                        pending_text_chunks.append(resp.text)
+                    if continuation_nudges >= 2:
+                        err_code = "max_tokens_truncated" if is_truncated else "empty_assistant_turn"
+                        raise AdapterError(
+                            f"Assistant failed to complete turn after {continuation_nudges} continuation prompts "
+                            f"(stop_reason={resp.stop_reason!r})",
+                            code=err_code,
+                        )
+                    continuation_nudges += 1
+                    if is_truncated:
+                        nudge_text = (
+                            "[System notice: Your previous response hit max_output_tokens and was truncated. "
+                            "Continue directly from where you stopped without repeating prior text, or invoke the required tool now.]"
+                        )
+                    else:
+                        nudge_text = (
+                            "[System notice: Your previous turn produced empty output and no tool call. "
+                            "Provide your required final output or invoke the required tool (e.g. submit_decision) now.]"
+                        )
+                    messages.append({"role": "user", "content": nudge_text})
+                    continue
+                final_text = "".join([*pending_text_chunks, resp.text or ""]) if pending_text_chunks else (resp.text or "")
                 break
+
+            continuation_nudges = 0
+            pending_text_chunks.clear()
 
             for call_idx, tc in enumerate(resp.tool_calls):
                 if host_port.cancelled():
@@ -546,7 +526,7 @@ class BashHarnessAdapter:
                     raise RuntimeError("invocation cancelled")
                 if tc.name in ("submit_decision", "modport_rework_submit_decision") and not tool_out.get("isError"):
                     submitted_decision = tool_out.get("decision")
-                meter_line = host_port.resource_meter(context_tokens=resp.input_tokens + resp.output_tokens)
+                meter_line = host_port.resource_meter(context_tokens=total_in_tokens + resp.output_tokens)
                 content_str = format_bounded_tool_content(tool_out)
                 messages.append(
                     {
@@ -554,12 +534,20 @@ class BashHarnessAdapter:
                         "tool_call_id": tc.id,
                         "name": tc.name,
                         "content": f"{content_str}\n{meter_line}",
+                        "is_error": bool(tool_out.get("isError")),
                     }
                 )
         else:
             raise AdapterError(f"BashHarness exceeded max turns ({max_turns})", code="max_turns_exceeded")
 
-        _save_session_messages(self._db, session_id=session_id, agent=request.agent, messages=messages)
+        _save_session_messages(
+            self._db,
+            session_id=session_id,
+            agent=request.agent,
+            messages=messages,
+            invocation_id=request.invocation_id,
+            pre_inv_base=pre_inv_base,
+        )
         use_decision = submitted_decision is not None and (
             bool(request.metadata.get("decision_context")) or not (final_text or "").strip()
         )
@@ -618,4 +606,9 @@ class BashHarnessAdapter:
         return host_port.call_tool(name, arguments)
 
 
-__all__ = ["BashHarnessAdapter"]
+__all__ = [
+    "BashHarnessAdapter",
+    "commit_invocation_session",
+    "reset_session_messages",
+    "rollback_invocation_session",
+]

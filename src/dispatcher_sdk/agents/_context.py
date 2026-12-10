@@ -105,7 +105,11 @@ def sanitize_messages_for_wire(messages: Sequence[Mapping[str, Any]]) -> list[di
         role = str(msg.get("role") or "")
         content = msg.get("content")
         if role == "assistant":
-            if not msg.get("tool_calls") and (content is None or (isinstance(content, str) and not content.strip())):
+            if (
+                not msg.get("tool_calls")
+                and not msg.get("thinking_blocks")
+                and (content is None or (isinstance(content, str) and not content.strip()))
+            ):
                 rc = msg.get("reasoning_content")
                 msg["content"] = rc.strip() if isinstance(rc, str) and rc.strip() else "[empty assistant turn]"
         elif role in ("system", "user", "tool"):
@@ -127,6 +131,8 @@ def is_non_retryable_client_error(exc: BaseException) -> bool:
     """Return True for deterministic client/account errors that should not be DBOS-retried."""
     if not isinstance(exc, AdapterError):
         return False
+    if getattr(exc, "code", None) == "llm_refusal":
+        return True
     return bool(_NON_RETRYABLE_HTTP_RE.search(str(exc))) or is_hard_quota_exhausted(exc)
 
 
@@ -172,6 +178,8 @@ def _estimate_message_tokens(msg: Mapping[str, Any]) -> int:
     rc = msg.get("reasoning_content")
     if isinstance(rc, str) and rc:
         total += estimate_text_tokens(rc)
+    elif isinstance(msg.get("thinking_blocks"), list) and msg["thinking_blocks"]:
+        total += estimate_text_tokens(json.dumps(msg["thinking_blocks"], ensure_ascii=False))
     tcalls = msg.get("tool_calls")
     if isinstance(tcalls, list):
         for tc in tcalls:
@@ -284,18 +292,25 @@ def compact_messages_for_budget(
         return work, False
 
     pinned, groups = _split_pinned_and_groups(work)
+    protected = max(1, min(keep_recent_groups, len(groups)))
+    recent_start = max(0, len(groups) - protected)
 
-    # Pass 1: Strip reasoning_content from all earlier assistant messages (keep latest group intact).
+    # Pass 1: Strip reasoning_content from earlier assistant messages while protecting
+    # retained recent turns with thinking_blocks from in-place mutation or fabricated text.
     last_grp_idx = len(groups) - 1
     for gi, grp in enumerate(groups):
         if gi == last_grp_idx:
             continue
         for mi, msg in enumerate(grp):
+            if msg.get("role") == "assistant" and msg.get("thinking_blocks") and gi >= recent_start:
+                continue
             if msg.get("role") == "assistant" and "reasoning_content" in msg:
                 nm = dict(msg)
                 rc_val = nm.pop("reasoning_content", None)
-                if not nm.get("tool_calls") and (
-                    nm.get("content") is None or (isinstance(nm.get("content"), str) and not nm["content"].strip())
+                if (
+                    not nm.get("tool_calls")
+                    and not nm.get("thinking_blocks")
+                    and (nm.get("content") is None or (isinstance(nm.get("content"), str) and not nm["content"].strip()))
                 ):
                     nm["content"] = rc_val.strip()[:512] if isinstance(rc_val, str) and rc_val.strip() else "[empty assistant turn]"
                 grp[mi] = nm
@@ -340,8 +355,11 @@ def compact_messages_for_budget(
     if estimate_messages_tokens(assembled, tools) <= target_tokens:
         return assembled, True
 
-    # Pass 4: Hard ceiling — strip remaining reasoning_content and bound oversized message bodies.
+    # Pass 4: Hard ceiling — strip remaining reasoning_content and bound oversized message bodies,
+    # never fabricating text or rewriting retained assistant turns carrying signed thinking_blocks.
     for idx, msg in enumerate(assembled):
+        if msg.get("role") == "assistant" and msg.get("thinking_blocks"):
+            continue
         if msg.get("role") == "assistant" and "reasoning_content" in msg:
             nm = dict(msg)
             rc_val = nm.pop("reasoning_content", None)
@@ -365,7 +383,9 @@ def compact_messages_for_budget(
         candidates = [
             i
             for i, m in enumerate(assembled)
-            if isinstance(m.get("content"), str) and (include_system or m.get("role") != "system")
+            if isinstance(m.get("content"), str)
+            and not (m.get("role") == "assistant" and m.get("thinking_blocks"))
+            and (include_system or m.get("role") != "system")
         ]
         if not candidates:
             continue

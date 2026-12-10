@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-import json
 import re
 import time
 from typing import Any
@@ -11,9 +10,8 @@ from typing import Any
 import sqlalchemy as sa
 
 from ..core.db import DatabaseManager, sdk_knowledge
-from ..core.errors import canonical_json
+from ..core.errors import canonical
 
-_MAX_KNOWLEDGE_VALUE_BYTES = 256 * 1024
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z", re.ASCII)
 
 
@@ -38,13 +36,6 @@ def _validate_k_version(version: int | None, *, optional: bool = True) -> None:
         raise ValueError("knowledge version must be a positive integer")
 
 
-def _encode_k_value(value: Any) -> str:
-    encoded = canonical_json(value)
-    if len(encoded.encode("utf-8")) > _MAX_KNOWLEDGE_VALUE_BYTES:
-        raise ValueError("knowledge value exceeds maximum serialized byte limit")
-    return encoded
-
-
 class KnowledgeStore:
     """Versioned optimistic-concurrency JSON store inside the single SDK database."""
 
@@ -63,12 +54,12 @@ class KnowledgeStore:
             row = conn.execute(stmt).first()
             if row is None:
                 raise KeyError((name, version))
-            return {"name": name, "version": int(row[0]), "value": json.loads(row[1])}
+            return {"name": name, "version": int(row[0]), "value": row[1]}
 
     def commit(self, name: str, value: Any, expected_version: int | None) -> dict[str, Any]:
         _validate_k_name(name)
         _validate_k_version(expected_version)
-        encoded = _encode_k_value(value)
+        normalized = canonical(value)
         now = time.time()
         with self.db.begin() as conn:
             cur: Any = conn.execute(
@@ -83,11 +74,11 @@ class KnowledgeStore:
                 sa.insert(sdk_knowledge).values(
                     name=name,
                     version=new_version,
-                    value_json=encoded,
+                    value_json=normalized,
                     created_at=now,
                 )
             )
-            return {"name": name, "version": new_version, "value": json.loads(encoded)}
+            return {"name": name, "version": new_version, "value": normalized}
 
 
 class ScopedKnowledge:

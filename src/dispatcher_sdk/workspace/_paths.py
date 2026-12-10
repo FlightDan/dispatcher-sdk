@@ -4,14 +4,34 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import functools
 import os
 from pathlib import Path, PurePosixPath
-import re
 import shutil
 import stat
-from typing import Any
+from typing import Any, Literal
+
+from pathspec import PathSpec
+from pathspec.patterns.gitignore.basic import GitIgnoreBasicPattern
 
 from ..workflows.contracts import ContractError, TriadBoundaryError
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    return bool(is_junc()) if callable(is_junc) else False
+
+
+def _unlink_link_or_junction(path: Path) -> None:
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+    elif _is_link_or_junction(path):
+        try:
+            os.rmdir(path)
+        except FileNotFoundError:
+            pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +41,11 @@ class BuildCacheMount:
     source_dir: Path
     target_rel: str
     read_only: bool = True
+    strategy: Literal["copy", "symlink"] = "copy"
+
+    def __post_init__(self) -> None:
+        if self.strategy not in ("copy", "symlink"):
+            raise ContractError(f"unsupported BuildCacheMount strategy: {self.strategy!r}")
 
     def normalized_target(self) -> str:
         return normalize_relative_path(self.target_rel)
@@ -54,51 +79,31 @@ def resolve_confined_file(root: Path, rel_path: str) -> Path:
     return cur
 
 
-def _compile_glob(pattern: str) -> re.Pattern[str]:
-    norm = pattern.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.lstrip("/")
-    if not norm:
-        return re.compile(r"^$")
-    has_slash = "/" in norm
-    trailing_dir = norm.endswith("/")
-    if trailing_dir:
-        norm = norm + "**"
-    i = 0
-    parts: list[str] = []
-    n = len(norm)
-    while i < n:
-        ch = norm[i]
-        if ch == "*":
-            if i + 1 < n and norm[i + 1] == "*":
-                if i + 2 < n and norm[i + 2] == "/":
-                    parts.append("(?:.+/)?")
-                    i += 3
-                else:
-                    parts.append(".*")
-                    i += 2
-            else:
-                parts.append("[^/]*")
-                i += 1
-        elif ch == "?":
-            parts.append("[^/]")
-            i += 1
-        else:
-            parts.append(re.escape(ch))
-            i += 1
-    body = "".join(parts)
-    if not has_slash:
-        if "*" not in norm and "?" not in norm:
-            return re.compile(f"^(?:.+/)?{body}(?:/.*)?$")
-        return re.compile(f"^(?:.+/)?{body}$")
-    if not trailing_dir and "*" not in norm and "?" not in norm:
-        return re.compile(f"^{body}(?:/.*)?$")
-    return re.compile(f"^{body}$")
+def _normalize_glob_pattern(pattern: str) -> str:
+    s = pattern.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if not s.strip("/"):
+        return ""
+    if "*" not in s and "?" not in s and not s.startswith("!"):
+        had_lead = s.startswith("/")
+        had_trail = s.endswith("/")
+        core = s.strip("/")
+        escaped = "/".join(GitIgnoreBasicPattern.escape(seg) for seg in core.split("/"))
+        return ("/" if had_lead else "") + escaped + ("/" if had_trail else "")
+    return s
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_pathspec(patterns: tuple[str, ...]) -> PathSpec:
+    norm = [p for raw in patterns if (p := _normalize_glob_pattern(raw))]
+    return PathSpec.from_lines("gitignore", norm)
 
 
 def _matches_any_glob(rel_path: str, patterns: Sequence[str]) -> bool:
-    return any(_compile_glob(p).fullmatch(rel_path) is not None for p in patterns)
+    if not patterns:
+        return False
+    return _compile_pathspec(tuple(patterns)).match_file(rel_path)
 
 
 def _assert_no_symlinks(root: Path, *, allowed_mount_rels: Sequence[str] = ()) -> None:
@@ -106,26 +111,31 @@ def _assert_no_symlinks(root: Path, *, allowed_mount_rels: Sequence[str] = ()) -
     allowed = {normalize_relative_path(m) for m in allowed_mount_rels}
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         dp = Path(dirpath)
-        for name in dirnames:
+        for name in list(dirnames):
             candidate = dp / name
             rel = candidate.relative_to(root_resolved).as_posix()
-            if candidate.is_symlink() and rel not in allowed:
-                raise TriadBoundaryError(f"symbolic links are forbidden in ephemeral workspaces: {rel}")
+            if _is_link_or_junction(candidate):
+                if rel not in allowed:
+                    raise TriadBoundaryError(f"symbolic links are forbidden in ephemeral workspaces: {rel}")
+                dirnames.remove(name)
         for name in filenames:
             candidate = dp / name
             rel = candidate.relative_to(root_resolved).as_posix()
-            if candidate.is_symlink() and rel not in allowed:
+            if _is_link_or_junction(candidate) and rel not in allowed:
                 raise TriadBoundaryError(f"symbolic links are forbidden in ephemeral workspaces: {rel}")
 
 
 def _force_rmtree(target: Path, *, unmount_rels: Sequence[str] = ()) -> None:
     for rel in unmount_rels:
         mount_pt = target / normalize_relative_path(rel)
-        if mount_pt.is_symlink():
-            mount_pt.unlink(missing_ok=True)
-    if not target.exists() and not target.is_symlink():
+        if _is_link_or_junction(mount_pt):
+            _unlink_link_or_junction(mount_pt)
+    if not target.exists() and not _is_link_or_junction(target):
         return
-    if target.is_symlink() or target.is_file():
+    if _is_link_or_junction(target):
+        _unlink_link_or_junction(target)
+        return
+    if target.is_file():
         try:
             target.unlink(missing_ok=True)
         except PermissionError:
@@ -174,15 +184,23 @@ def mount_build_caches(workspace: Path, mounts: Sequence[BuildCacheMount]) -> li
         rel = mount.normalized_target()
         dest = resolve_confined_file(workspace, rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.is_symlink():
-            dest.unlink(missing_ok=True)
+        if _is_link_or_junction(dest):
+            _unlink_link_or_junction(dest)
         elif dest.exists():
             _force_rmtree(dest)
-        if mount.read_only:
+        if mount.read_only and mount.strategy == "copy":
             # Copy read-only files into workspace snapshot so target cache cannot be mutated
             _copy_readonly_tree(src, dest)
         else:
-            os.symlink(src, dest, target_is_directory=src.is_dir())
+            try:
+                os.symlink(src, dest, target_is_directory=src.is_dir())
+            except OSError:
+                if os.name == "nt" and src.is_dir():
+                    import _winapi
+
+                    getattr(_winapi, "CreateJunction")(str(src), str(dest))
+                else:
+                    raise
         mounted_rels.append(rel)
     return mounted_rels
 

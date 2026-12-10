@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-import json
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
@@ -72,14 +71,11 @@ def resolve_invocation_recovery(
                 )
                 .values(
                     state="recovery_required",
-                    error_json=json.dumps(
-                        {
-                            "type": "RecoveryRequiredError",
-                            "message": f"intent {next_ik!r} still requires recovery",
-                            "intent_key": next_ik,
-                        },
-                        ensure_ascii=False,
-                    ),
+                    error_json={
+                        "type": "RecoveryRequiredError",
+                        "message": f"intent {next_ik!r} still requires recovery",
+                        "intent_key": next_ik,
+                    },
                     updated_at=now,
                 )
             )
@@ -88,11 +84,9 @@ def resolve_invocation_recovery(
         failed_rows = [r for r in all_intents if r["state"] == "resolved_failed"]
         if failed_rows:
             err_msg = error
-            if not err_msg and failed_rows[0]["error_json"]:
-                try:
-                    err_msg = str(json.loads(failed_rows[0]["error_json"]).get("message") or "failed")
-                except Exception:
-                    err_msg = "failed"
+            err_payload = failed_rows[0]["error_json"]
+            if not err_msg and isinstance(err_payload, Mapping):
+                err_msg = str(err_payload.get("message") or "failed")
             err_doc = {"message": err_msg or "failed"}
             conn.execute(
                 sa.update(sdk_invocations)
@@ -100,7 +94,7 @@ def resolve_invocation_recovery(
                     sdk_invocations.c.invocation_id == rec.invocation_id,
                     sdk_invocations.c.state.notin_(TERMINAL_INVOCATION_STATES),
                 )
-                .values(state="resolved_failed", error_json=json.dumps(err_doc, ensure_ascii=False), updated_at=now)
+                .values(state="resolved_failed", error_json=err_doc, updated_at=now)
             )
         else:
             values: dict[str, Any] = {"state": "resolved_succeeded", "error_json": None, "updated_at": now}
@@ -187,7 +181,7 @@ def terminate_app_tasks(
     from ._lifecycle import dispatch_state_triggers, persist_state_triggers
 
     now = time.time()
-    err_json = json.dumps({"type": "Cancelled", "message": reason}, ensure_ascii=False)
+    err_doc = {"type": "Cancelled", "message": reason}
     with app.db.begin() as conn:
         stmt = sa.select(
             sdk_invocations.c.invocation_id,
@@ -213,7 +207,7 @@ def terminate_app_tasks(
             res = conn.execute(
                 sa.update(sdk_invocations)
                 .where(sdk_invocations.c.invocation_id == qid, sdk_invocations.c.state == "queued")
-                .values(state="cancelled", cancel_requested=1, error_json=err_json, updated_at=now)
+                .values(state="cancelled", cancel_requested=1, error_json=err_doc, updated_at=now)
             )
             if int(res.rowcount or 0) > 0:
                 cancelled_queued.append(qid)
@@ -286,7 +280,6 @@ def terminate_store_tasks(
 
     now = time.time()
     err_doc = {"type": "Cancelled", "message": reason}
-    err_json = json.dumps(err_doc, ensure_ascii=False)
     cancelled_runs: list[str] = []
     with db.begin() as conn:
         run_rows: list[Any] = []
@@ -325,7 +318,7 @@ def terminate_store_tasks(
             conn.execute(
                 sa.update(sdk_invocations)
                 .where(sdk_invocations.c.invocation_id.in_(queued_ids), sdk_invocations.c.state == "queued")
-                .values(state="cancelled", cancel_requested=1, error_json=err_json, updated_at=now)
+                .values(state="cancelled", cancel_requested=1, error_json=err_doc, updated_at=now)
             )
         if running_ids:
             conn.execute(
@@ -334,18 +327,23 @@ def terminate_store_tasks(
                 .values(cancel_requested=1, updated_at=now)
             )
 
+        cancelable_run_states = (
+            ("running", "waiting", "parked_action_required", "failed")
+            if run_id is not None
+            else ("running", "waiting", "parked_action_required")
+        )
         for rrow in run_rows:
             rid = str(rrow["run_id"])
-            if str(rrow["status"]) in ("running", "waiting", "parked_action_required"):
+            if str(rrow["status"]) in cancelable_run_states:
                 res_run = conn.execute(
                     sa.update(wf_runs)
                     .where(
                         wf_runs.c.run_id == rid,
-                        wf_runs.c.status.in_(("running", "waiting", "parked_action_required")),
+                        wf_runs.c.status.in_(cancelable_run_states),
                     )
                     .values(
                         status="cancelled",
-                        error_json=err_json,
+                        error_json=err_doc,
                         revision=wf_runs.c.revision + 1,
                         updated_at=now,
                     )
@@ -363,7 +361,7 @@ def terminate_store_tasks(
                             wf_tickets.c.run_id == rid,
                             wf_tickets.c.state.in_(("pending", "running", "waiting", "supervising")),
                         )
-                        .values(state="cancelled", error_json=err_json, updated_at=now)
+                        .values(state="cancelled", error_json=err_doc, updated_at=now)
                     )
                     max_seq_stmt: Any = sa.select(sa.func.coalesce(sa.func.max(wf_trace.c.seq), 0)).where(
                         wf_trace.c.run_id == rid
@@ -376,7 +374,7 @@ def terminate_store_tasks(
                             event_type="run_cancelled",
                             ticket_id=None,
                             rev=None,
-                            payload_json=json.dumps({"reason": reason}, ensure_ascii=False),
+                            payload_json={"reason": reason},
                             created_at=now,
                         )
                     )
