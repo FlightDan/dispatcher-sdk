@@ -76,7 +76,18 @@ def create_sdk_engine(target: DatabaseTarget) -> sa.Engine:
 
         return engine
 
-    return sa.create_engine(target.url, pool_pre_ping=True)
+    sa_url = target.url
+    if sa_url.startswith("postgresql://"):
+        try:
+            import psycopg2  # noqa: F401
+        except ModuleNotFoundError:
+            try:
+                import psycopg  # noqa: F401
+
+                sa_url = "postgresql+psycopg://" + sa_url[len("postgresql://") :]
+            except ModuleNotFoundError:
+                pass
+    return sa.create_engine(sa_url, pool_pre_ping=True)
 
 
 def upsert_row(

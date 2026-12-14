@@ -895,6 +895,26 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
             reviewer_calls = 0
             coder_seen: list[tuple[int, list[str], str]] = []
 
+            import sys
+            from dispatcher_sdk.agents.files import FileTools
+
+            use_file_tools = FileTools._supported()
+
+            def _write_call(tc_id: str, rel_path: str, content: str) -> ToolCallRequest:
+                if use_file_tools:
+                    return ToolCallRequest(
+                        id=tc_id,
+                        name="file_write",
+                        arguments={"path": rel_path, "content": content},
+                    )
+                cmd = (
+                    f'"{sys.executable}" -c "import pathlib; '
+                    f"p = pathlib.Path({rel_path!r}); "
+                    "p.parent.mkdir(parents=True, exist_ok=True); "
+                    f"p.write_text({content!r}, encoding='utf-8')\""
+                )
+                return ToolCallRequest(id=tc_id, name="bash", arguments={"command": cmd})
+
             class _S15ModelClient:
                 def complete_turn(self, messages, tools, *, model: str, **kwargs) -> ModelTurnResponse:
                     nonlocal coder_calls, reviewer_calls
@@ -957,16 +977,8 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                                 return ModelTurnResponse(
                                     text="",
                                     tool_calls=[
-                                        ToolCallRequest(
-                                            id="tc-a-bad1",
-                                            name="file_write",
-                                            arguments={"path": "src/owned/A.java", "content": "class A {}\n"},
-                                        ),
-                                        ToolCallRequest(
-                                            id="tc-a-bad2",
-                                            name="file_write",
-                                            arguments={"path": "src/other/Bad.java", "content": "class Bad {}\n"},
-                                        ),
+                                        _write_call("tc-a-bad1", "src/owned/A.java", "class A {}\n"),
+                                        _write_call("tc-a-bad2", "src/other/Bad.java", "class Bad {}\n"),
                                     ],
                                     input_tokens=20,
                                     output_tokens=10,
@@ -975,11 +987,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                                 return ModelTurnResponse(
                                     text="",
                                     tool_calls=[
-                                        ToolCallRequest(
-                                            id="tc-a-good",
-                                            name="file_write",
-                                            arguments={"path": "src/owned/A.java", "content": "class A { int ok = 1; }\n"},
-                                        )
+                                        _write_call("tc-a-good", "src/owned/A.java", "class A { int ok = 1; }\n"),
                                     ],
                                     input_tokens=20,
                                     output_tokens=10,
@@ -987,11 +995,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                             return ModelTurnResponse(
                                 text="",
                                 tool_calls=[
-                                    ToolCallRequest(
-                                        id="tc-b-good",
-                                        name="file_write",
-                                        arguments={"path": "src/owned/B.java", "content": "class B {}\n"},
-                                    )
+                                    _write_call("tc-b-good", "src/owned/B.java", "class B {}\n"),
                                 ],
                                 input_tokens=20,
                                 output_tokens=10,
@@ -1006,6 +1010,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                     "coder_s15": {
                         "prompt_text": "You code S15.",
                         "files": {"mode": "tools", "read": ["."], "write": ["."]},
+                        "tools": {"shell": not use_file_tools},
                         "produces_git_commit": True,
                         "reworkable": True,
                         "session_mode": "keyed",
