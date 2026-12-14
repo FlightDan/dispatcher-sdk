@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from ..core.errors import RecoveryRequiredError
+from ..recovery import Reconciler
+from ._recovery import WorkflowRecovery
 from contextvars import copy_context
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -29,10 +32,14 @@ from ._definitions import RunDefinitions, active_definitions, collect_definition
 from ._executor import execute_ticket
 from ._run_lease import (
     DriverLease, LeaseLostError, acquire_run_lease, heartbeat_run_lease,
-    park_run_waiting_if_blocked, ready_tickets_for_run, release_run_lease,
+    park_run_waiting_if_blocked, ready_tickets_for_run, release_run_lease, subworkflow_waiter_pending,
 )
 from ._runtime_bridge import EphemeralWorkspaceAdapter, settlement_path
-from ._supervision import handle_branch_fault, maybe_periodic_supervision, reconcile_interrupted_tickets
+from ._supervision import (
+    _build_fault_error_dict, _is_budget_fault, handle_branch_fault,
+    maybe_periodic_supervision, reconcile_interrupted_tickets,
+)
+from ._user_state import TicketFaultError
 from .contracts import (
     ArtifactHandle, CircuitBreakerTrippedError, ContractError, GitCommitRef, Snapshot,
     WorkflowExecutionError, validate_schema,
@@ -102,7 +109,7 @@ class WorkflowRun:
         return self.engine.cancel_run(self.run_id, reason=reason, wait=wait, timeout=timeout)
 
 
-class WorkflowEngine:
+class WorkflowEngine(WorkflowRecovery):
     """Reactive durable execution engine backed by DBOS, BlobStore, GitStore, and single-DB WorkflowStore."""
 
     def __init__(
@@ -110,12 +117,14 @@ class WorkflowEngine:
         state_dir: str | Path,
         *,
         database_url: str | None = None,
+        reconciler: Reconciler | None = None,
         handlers: Mapping[str, Callable[..., Any]] | None = None,
         adapter: Any = None,
         agent_app: Any = None,
         max_workers: int = 8,
         enable_dbos: bool = True,
     ) -> None:
+        self.reconciler = reconciler
         self.state_dir = Path(state_dir).resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.sdk_dir = self.state_dir / ".sdk"
@@ -146,8 +155,11 @@ class WorkflowEngine:
         if agent_app is not None:
             self._wrap_agent_app_adapters(agent_app)
         self._subworkflow_waiters: dict[tuple[str, int, str], set[str]] = {}
-        self._run_cancel_events: dict[str, set[threading.Event]] = {}
         self._lock = threading.RLock()
+        self._blob_access = self.blobs.catalog.access()
+        with self.blobs.catalog.access():
+            self.blobs.catalog.mark_managed(self.db)
+            self._blob_access.__enter__()
 
     def _make_cancel_check(
         self,
@@ -234,6 +246,7 @@ class WorkflowEngine:
             app._override_default_adapter = EphemeralWorkspaceAdapter(default_adp)
 
     def close(self) -> None:
+        self._blob_access.__exit__(None, None, None)
         if self._owns_db:
             self.db.close()
 
@@ -324,15 +337,15 @@ class WorkflowEngine:
         request: Any = ...,
         reset_stage: str | None = None,
         allow_cancelled: bool = False,
+        max_rounds_delta: int | Mapping[str, int] = 0,
+        release_waits: bool | Sequence[str] | None = None,
     ) -> dict[str, Any]:
         from ._store_ops import _UNSET
 
         return self.store.reopen_run(
-            run_id,
-            reason=reason,
+            run_id, reason=reason, reset_stage=reset_stage,
             request_obj=_UNSET if request is ... else request,
-            reset_stage=reset_stage,
-            allow_cancelled=allow_cancelled,
+            allow_cancelled=allow_cancelled, max_rounds_delta=max_rounds_delta, release_waits=release_waits,
         )
 
     def recover_failed_run(self, run_id: str, *, reason: str, expected_epoch: int, expected_revision: int) -> dict[str, Any]:
@@ -346,16 +359,7 @@ class WorkflowEngine:
                     or store.get_reopen_epoch(run_id) != expected_epoch or store.list_open_waits(run_id)):
                 return {"run_id": run_id, "status": "blocked", "reason": "recovery_guard_changed"}
             return store._reopen(run_id, reason=reason, request_obj=_UNSET, reset_stage=None,
-                                allow_cancelled=False, release_open_waits=False)
-
-    def cancel_run(self, run_id: str, *, reason: str = "cancelled", wait: bool = False, timeout: float = 10.0) -> dict[str, Any]:
-        with self._lock:
-            for ev in self._run_cancel_events.get(run_id, ()):
-                ev.set()
-        res = self.store.cancel_run(run_id, reason=reason)
-        if self.agent_app is not None:
-            self.agent_app.terminate(run_id=run_id, reason=reason, wait=wait, timeout=timeout)
-        return res
+                                allow_cancelled=False, release_waits=False)
 
     def _drive_replay(
         self,
@@ -404,8 +408,6 @@ class WorkflowEngine:
         req_json = lease.request
         deadline = wf_def.supervision.deadline if wf_def.supervision is not None else None
         cancel_ev = lease.cancel_event
-        with self._lock:
-            self._run_cancel_events.setdefault(resolved_run_id, set()).add(cancel_ev)
         in_flight: dict[Future[None], dict[str, Any]] = {}
         pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="wf-worker")
         needs_replay = True
@@ -436,7 +438,11 @@ class WorkflowEngine:
                     if cur_waits != last_open_waits:
                         needs_replay = True
 
-                if needs_replay:
+                periodic_wait = any(
+                    (w.get("payload") or {}).get("reviewer_ticket_id") == "supervisor:periodic"
+                    for w in self.store.list_open_waits(resolved_run_id) if isinstance(w.get("payload"), Mapping)
+                )
+                if needs_replay and not periodic_wait:
                     ctx = WorkflowContext(self, run_id=resolved_run_id, scope_path="root")
                     try:
                         replay_status, replay_val = (
@@ -446,10 +452,25 @@ class WorkflowEngine:
                         )
                     except LeaseLostError:
                         raise
-                    except Exception as exc:
+                    except RecoveryRequiredError as exc:
+                        self.store.update_run_status(resolved_run_id, "parked_action_required", parked_report={
+                            "type": "RecoveryRequiredError", "key": exc.intent_key, "message": str(exc),
+                        })
+                        break
+                    except TicketFaultError as exc:
+                        self.store.set_ticket_state(resolved_run_id, exc.ticket_id, "failed", error=exc.error)
                         self.store.update_run_status(
-                            resolved_run_id, "failed", error={"type": type(exc).__name__, "message": str(exc)},
-                            replay_error=True,
+                            resolved_run_id, "failed", error={**exc.error, "ticket_id": exc.ticket_id},
+                        )
+                        break
+                    except Exception as exc:
+                        err_doc = _build_fault_error_dict(exc)
+                        is_budget = _is_budget_fault(exc)
+                        if is_budget:
+                            err_doc["error_type"] = "BudgetError"
+                        self.store.update_run_status(
+                            resolved_run_id, "failed", error=err_doc,
+                            replay_error=not is_budget,
                         )
                         break
 
@@ -461,11 +482,18 @@ class WorkflowEngine:
                         continue
                     if replay_status == "completed" and not in_flight:
                         try:
-                            if isinstance(replay_val, Snapshot):
-                                result_store_val = replay_val.to_triad_ref()
-                            else:
-                                result_store_val = validate_schema(replay_val, None, path="workflow.result")
-                            self.store.update_run_status(resolved_run_id, "succeeded", result=result_store_val)
+                            result_store_val = (replay_val.to_triad_ref() if isinstance(replay_val, Snapshot)
+                                                else validate_schema(replay_val, None, path="workflow.result"))
+                            pub_kw: dict[str, Any] = {"state_updates": dict(ctx._state_overlay)} if ctx._state_overlay else {}
+                            if self.store.update_run_status(
+                                resolved_run_id, "succeeded", result=result_store_val, **pub_kw
+                            ):
+                                ctx._state_overlay.clear()
+                        except TicketFaultError as exc:
+                            self.store.set_ticket_state(resolved_run_id, exc.ticket_id, "failed", error=exc.error)
+                            self.store.update_run_status(
+                                resolved_run_id, "failed", error={**exc.error, "ticket_id": exc.ticket_id},
+                            )
                         except (ValueError, RecursionError) as exc:
                             err_doc = {"type": type(exc).__name__, "message": str(exc)}
                             self.store.update_run_status(resolved_run_id, "failed", error=err_doc)
@@ -474,7 +502,7 @@ class WorkflowEngine:
                     last_open_waits = tuple(w["wait_key"] for w in self.store.list_open_waits(resolved_run_id))
 
                 in_flight_tids = {row["ticket_id"] for row in in_flight.values()}
-                ready = [t for t in self._ready_tickets(resolved_run_id) if t["ticket_id"] not in in_flight_tids]
+                ready = [] if periodic_wait else [t for t in self._ready_tickets(resolved_run_id) if t["ticket_id"] not in in_flight_tids]
                 for trow in ready:
                     if self.store.claim_ticket_for_execution(resolved_run_id, trow["ticket_id"], int(trow["current_rev"])):
                         in_flight[pool.submit(
@@ -509,11 +537,7 @@ class WorkflowEngine:
                             if cur_t is not None and int(cur_t["current_rev"]) > int(trow["current_rev"]):
                                 continue
                             handle_branch_fault(
-                                self,
-                                resolved_run_id,
-                                trow,
-                                exc,
-                                wf_def,
+                                self, resolved_run_id, trow, exc, wf_def,
                                 cancel_check=lambda: cancel_ev.is_set() or self.store.get_run(resolved_run_id)["status"] == "cancelled",
                             )
                 else:
@@ -533,7 +557,7 @@ class WorkflowEngine:
                             by_id = {t["ticket_id"]: t for t in tickets}
                             for (w_run, w_epoch, w_tid), w_set in list(self._subworkflow_waiters.items()):
                                 if (w_run, w_epoch) == (resolved_run_id, lease.driver_epoch) and not any(
-                                    (wait_t := by_id.get(wid)) is not None and (wait_t["state"] != "settled" or wait_t["settled_rev"] < wait_t["current_rev"])
+                                    subworkflow_waiter_pending(by_id.get(wid))
                                     for wid in w_set
                                 ):
                                     self._subworkflow_waiters.pop((w_run, w_epoch, w_tid), None)
@@ -552,11 +576,6 @@ class WorkflowEngine:
                 for key in tuple(self._subworkflow_waiters):
                     if key[:2] == (resolved_run_id, lease.driver_epoch):
                         del self._subworkflow_waiters[key]
-                evs = self._run_cancel_events.get(resolved_run_id)
-                if evs is not None:
-                    evs.discard(cancel_ev)
-                    if not evs:
-                        self._run_cancel_events.pop(resolved_run_id, None)
             if in_flight:
                 wait(list(in_flight.keys()), timeout=5.0)
             pool.shutdown(wait=False, cancel_futures=True)
@@ -581,7 +600,8 @@ class WorkflowEngine:
         if not wf_def.accepts_request and request is not None:
             raise ContractError(f"workflow {wf_def.name!r} does not accept a request parameter")
         req_json = validate_schema(request, None, path="workflow.request")
-        self.store.create_or_get_run(resolved_run_id, wf_def.name, req_json)
+        prior_run = self.store.create_or_get_run(resolved_run_id, wf_def.name, req_json)
+        self._resume_parked_operation(prior_run)
         lease = acquire_run_lease(
             self.store, resolved_run_id, f"drv-{uuid4().hex[:16]}", request_json=canonical_json(req_json)
         )
@@ -611,13 +631,8 @@ class WorkflowEngine:
                 final_value = self._hydrate_snapshot(snap_raw, definitions)
 
         wf_run = WorkflowRun(
-            engine=self,
-            _definitions=definitions,
-            run_id=resolved_run_id,
-            status=final_run["status"],
-            value=final_value,
-            parked_report=final_run["parked_report"],
-            error=final_run["error"],
+            engine=self, _definitions=definitions, run_id=resolved_run_id, status=final_run["status"],
+            value=final_value, parked_report=final_run["parked_report"], error=final_run["error"],
             application_state=self._summarize_run(final_run, counts, open_waits),
         )
         if raise_on_park and wf_run.status != "succeeded":

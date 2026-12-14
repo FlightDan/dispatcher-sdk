@@ -148,7 +148,14 @@ class DatabaseManager:
         with self.begin() as conn:
             if conn.dialect.name == "postgresql":
                 conn.execute(sa.select(sa.func.pg_advisory_xact_lock(191734208)))
+            old = sa.inspect(conn)
+            upgrading_effects = old.has_table("wf_runs") and not old.has_table("wf_effect_claims")
             metadata.create_all(conn)
+            inspector = sa.inspect(conn)
+            if "application_key" not in {c["name"] for c in inspector.get_columns("sdk_invocations")}:
+                conn.exec_driver_sql("ALTER TABLE sdk_invocations ADD COLUMN application_key TEXT NOT NULL DEFAULT ''")
+            if "claim_token" not in {c["name"] for c in inspector.get_columns("sdk_mailbox")}:
+                conn.exec_driver_sql("ALTER TABLE sdk_mailbox ADD COLUMN claim_token TEXT")
             columns = {column["name"] for column in sa.inspect(conn).get_columns("wf_runs")}
             additions = (
                 ("driver_owner", "TEXT"),
@@ -174,6 +181,27 @@ class DatabaseManager:
                 if updates:
                     conn.execute(sa.update(wf_runs).where(wf_runs.c.run_id == sa.bindparam("legacy_run_id"))
                                  .values(reopen_epoch=sa.bindparam("legacy_epoch")), updates)
+
+            if upgrading_effects:
+                self._mark_unjournaled_operations(conn)
+
+    @staticmethod
+    def _mark_unjournaled_operations(conn: sa.Connection) -> None:
+        from ..recovery import direct_invocation_id
+
+        now = time.time()
+        active_runs = conn.execute(sa.select(wf_runs.c.run_id, wf_runs.c.reopen_epoch).where(
+            wf_runs.c.status.in_(("running", "waiting", "parked_action_required"))))
+        for rid, epoch in active_runs:
+            upsert_row(conn, sdk_kv_meta, values={"namespace": "legacy_effect_run", "k": rid,
+                       "v": str(epoch), "updated_at": now}, conflict_cols=("namespace", "k"), update_cols=())
+        tickets = conn.execute(sa.select(wf_tickets.c.run_id, wf_tickets.c.ticket_id,
+            wf_runs.c.reopen_epoch, wf_tickets.c.current_rev).join(wf_runs, wf_tickets.c.run_id == wf_runs.c.run_id)
+            .where(wf_tickets.c.state == "running"))
+        for rid, tid, epoch, rev in tickets:
+            key = direct_invocation_id(rid, tid, int(epoch), int(rev))
+            upsert_row(conn, sdk_kv_meta, values={"namespace": "legacy_direct_ticket", "k": key,
+                       "v": "unknown", "updated_at": now}, conflict_cols=("namespace", "k"), update_cols=())
 
     def launch_dbos(self, *, run_migrations: bool = True) -> None:
         global _ACTIVE_DBOS_URL, _ACTIVE_DBOS_REFCOUNT, _ACTIVE_DBOS_APP_NAME
@@ -334,15 +362,15 @@ class DatabaseManager:
                         intent_key=intent_key,
                         details={"state": next_state, "attempt": row["attempt"], "fence": row["fence"]},
                     )
-                elif cur_state == "not_launched":
+                elif cur_state in ("not_launched", "retry_authorized"):
                     if row_inv != fence.invocation_id or (not fence.is_newer_than(cur_fence) and fence != cur_fence):
                         raise RecoveryRequiredError(f"stale fence for intent {intent_key!r}", intent_key=intent_key)
-                    next_s = IntentMachine.transition("not_launched", "begin_perform")
+                    next_s = IntentMachine.transition(cur_state, "begin_perform")
                     res = conn.execute(
                         sa.update(sdk_intents)
                         .where(
                             sdk_intents.c.intent_key == intent_key,
-                            sdk_intents.c.state == "not_launched",
+                            sdk_intents.c.state == cur_state,
                             sdk_intents.c.invocation_id == row_inv,
                             sdk_intents.c.attempt == int(row["attempt"]),
                             sdk_intents.c.fence == int(row["fence"]),
@@ -351,7 +379,7 @@ class DatabaseManager:
                             attempt=fence.attempt,
                             fence=fence.fence,
                             state=next_s,
-                            payload_json=payload,
+                            payload_json=row["payload_json"] if cur_state == "retry_authorized" else payload,
                             updated_at=now,
                         )
                     )

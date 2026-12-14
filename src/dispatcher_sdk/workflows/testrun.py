@@ -77,6 +77,8 @@ def roles_from_spec(spec: ApplicationSpec | Mapping[str, Any] | str | Path) -> d
             reworkable=bool(cfg.get("reworkable", True)),
             session_mode=session_mode,
             agent_config=cfg,
+            sync_settled_peers_on_rework=cfg.get("sync_settled_peers_on_rework", False),
+            rework_conflict_policy=cfg.get("rework_conflict_policy", "auto_by_cause"),
             cache_mounts=mounts,
         )
     return roles
@@ -198,7 +200,8 @@ class _TestrunEngine(WorkflowEngine):
                 max_stag = dctx.get("max_stagnant_rounds")
                 has_metric = bool(dctx.get("has_progress_metric"))
                 can_rework = (
-                    (max_rounds is None or cur_round < int(max_rounds))
+                    bool(dctx.get("can_rework", True))
+                    and (max_rounds is None or cur_round < int(max_rounds))
                     and (max_per_tgt is None or int(max_per_tgt) > 1)
                     and (max_stag is None or int(max_stag) > 1 or has_metric)
                 )
@@ -245,7 +248,8 @@ def _build_handoff_graph(engine: _TestrunEngine, run_id: str, callables: Mapping
 
     for t in tickets:
         tid = t["ticket_id"]
-        c_obj = callables.get(t["role"])
+        c_base = callables.get(t["role"])
+        c_obj = c_base.for_instance(t.get("instance_key")) if isinstance(c_base, Role) else c_base
         sess_mode = c_obj.session_mode if c_obj is not None else ("keyed" if t["kind"] == "role" else "new")
         snap = engine.store.get_snapshot(run_id, tid, t["settled_rev"]) if t["settled_rev"] > 0 else None
         arts = tuple(sorted((snap or {}).get("artifacts", {}).keys()))
@@ -342,7 +346,8 @@ def _collect_diagnostics(
                 )
 
     for t in tickets:
-        c_obj = callables.get(t["role"])
+        c_base = callables.get(t["role"])
+        c_obj = c_base.for_instance(t.get("instance_key")) if isinstance(c_base, Role) else c_base
         if t["kind"] == "decision":
             dctx = (t.get("payload") or {}).get("_sdk_decision_context") or {}
             allowed = dctx.get("allowed_rework_targets") or []
@@ -358,7 +363,8 @@ def _collect_diagnostics(
                 )
             for tgt in allowed:
                 tgt_row = next((x for x in tickets if x["ticket_id"] == tgt.get("ticket_id")), None)
-                tgt_c = callables.get(tgt_row["role"]) if tgt_row else None
+                tgt_base = callables.get(tgt_row["role"]) if tgt_row else None
+                tgt_c = tgt_base.for_instance(tgt_row.get("instance_key")) if (tgt_row and isinstance(tgt_base, Role)) else tgt_base
                 if tgt_c is not None and tgt_c.reworkable and tgt_c.session_mode == "new":
                     diags.append(
                         TestrunDiagnostic(

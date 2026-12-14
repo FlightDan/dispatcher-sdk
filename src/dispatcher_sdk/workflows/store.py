@@ -123,16 +123,11 @@ class WorkflowStore(WorkflowStoreOps):
     @staticmethod
     def _decode_run(row: Any) -> dict[str, Any]:
         return {
-            "run_id": str(row["run_id"]),
-            "workflow_name": str(row["workflow_name"]),
-            "status": str(row["status"]),
-            "request": row["request_json"],
-            "result": row["result_json"],
-            "error": row["error_json"],
-            "parked_report": row["parked_report_json"],
-            "revision": int(row["revision"]),
-            "created_at": float(row["created_at"]),
-            "updated_at": float(row["updated_at"]),
+            "run_id": str(row["run_id"]), "workflow_name": str(row["workflow_name"]),
+            "status": str(row["status"]), "request": row["request_json"],
+            "result": row["result_json"], "error": row["error_json"],
+            "parked_report": row["parked_report_json"], "revision": int(row["revision"]),
+            "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"]),
         }
 
     def create_or_get_run(self, run_id: str, workflow_name: str, request_obj: Any) -> dict[str, Any]:
@@ -191,6 +186,7 @@ class WorkflowStore(WorkflowStoreOps):
         parked_report: dict[str, Any] | None = None,
         allowed_from: Sequence[str] | None = ("running", "waiting"),
         replay_error: bool = False,
+        state_updates: Mapping[str, Any] | None = None,
     ) -> bool:
         now = time.time()
         with self.run_transaction(run_id) as conn:
@@ -208,6 +204,13 @@ class WorkflowStore(WorkflowStoreOps):
                 )
             )
             changed = int(res.rowcount or 0) > 0
+            if changed and state_updates:
+                for ek, val in state_updates.items():
+                    upsert_row(
+                        conn, wf_effects,
+                        values={"run_id": run_id, "effect_key": ek, "value_json": _json_dumps(val), "created_at": now},
+                        conflict_cols=["run_id", "effect_key"], update_cols=["value_json"],
+                    )
             if changed and status in ("succeeded", "cancelled"):
                 conn.execute(
                     sa.update(wf_waits)
@@ -229,229 +232,107 @@ class WorkflowStore(WorkflowStoreOps):
     def increment_assignments(self, run_id: str) -> int:
         key = "__assignments_count__"
         with self.run_transaction(run_id) as conn:
-            row = (
-                conn.execute(
-                    sa.select(wf_effects.c.value_json).where(
-                        wf_effects.c.run_id == run_id,
-                        wf_effects.c.effect_key == key,
-                    )
-                )
-                .mappings()
-                .first()
-            )
+            row = conn.execute(
+                sa.select(wf_effects.c.value_json).where(wf_effects.c.run_id == run_id, wf_effects.c.effect_key == key)
+            ).mappings().first()
             next_val = (int(json.loads(row["value_json"])) if row is not None else 0) + 1
             upsert_row(
-                conn,
-                wf_effects,
-                values={
-                    "run_id": run_id,
-                    "effect_key": key,
-                    "value_json": _json_dumps(next_val),
-                    "created_at": time.time(),
-                },
-                conflict_cols=["run_id", "effect_key"],
-                update_cols=["value_json"],
+                conn, wf_effects,
+                values={"run_id": run_id, "effect_key": key, "value_json": _json_dumps(next_val), "created_at": time.time()},
+                conflict_cols=["run_id", "effect_key"], update_cols=["value_json"],
             )
             return next_val
 
     @staticmethod
     def _decode_ticket(row: Any) -> dict[str, Any]:
         return {
-            "run_id": str(row["run_id"]),
-            "ticket_id": str(row["ticket_id"]),
-            "scope_path": str(row["scope_path"]),
-            "role": str(row["role"]),
-            "instance_key": row["instance_key"],
-            "kind": str(row["kind"]),
-            "reworkable": bool(row["reworkable"]),
-            "owner_loop_key": row["owner_loop_key"],
-            "current_rev": int(row["current_rev"]),
-            "settled_rev": int(row["settled_rev"]),
-            "state": str(row["state"]),
-            "input_digest": str(row["input_digest"]),
-            "input_lineage": [tuple(x) for x in row["input_lineage_json"]],
-            "payload": row["payload_json"],
-            "rework_feedback": row["rework_feedback_json"],
-            "last_session_id": row["last_session_id"],
-            "last_invocation_id": row["last_invocation_id"],
-            "last_head_sha": row["last_head_sha"],
-            "error": row["error_json"],
-            "updated_at": float(row["updated_at"]),
+            "run_id": str(row["run_id"]), "ticket_id": str(row["ticket_id"]), "scope_path": str(row["scope_path"]),
+            "role": str(row["role"]), "instance_key": row["instance_key"], "kind": str(row["kind"]),
+            "reworkable": bool(row["reworkable"]), "owner_loop_key": row["owner_loop_key"],
+            "current_rev": int(row["current_rev"]), "settled_rev": int(row["settled_rev"]),
+            "state": str(row["state"]), "input_digest": str(row["input_digest"]),
+            "input_lineage": [tuple(x) for x in row["input_lineage_json"]], "payload": row["payload_json"],
+            "rework_feedback": row["rework_feedback_json"], "last_session_id": row["last_session_id"],
+            "last_invocation_id": row["last_invocation_id"], "last_head_sha": row["last_head_sha"],
+            "error": row["error_json"], "updated_at": float(row["updated_at"]),
         }
 
     def get_ticket(self, run_id: str, ticket_id: str) -> dict[str, Any] | None:
         with self.transaction(read_only=True) as conn:
-            row = (
-                conn.execute(
-                    sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                )
-                .mappings()
-                .first()
-            )
+            row = conn.execute(
+                sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
+            ).mappings().first()
             return None if row is None else self._decode_ticket(row)
 
     def list_tickets(self, run_id: str) -> list[dict[str, Any]]:
         with self.transaction(read_only=True) as conn:
-            rows = (
-                conn.execute(
-                    sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id).order_by(wf_tickets.c.ticket_id)
-                )
-                .mappings()
-                .all()
-            )
+            rows = conn.execute(
+                sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id).order_by(wf_tickets.c.ticket_id)
+            ).mappings().all()
             return [self._decode_ticket(r) for r in rows]
 
     def register_or_invalidate_ticket(
-        self,
-        *,
-        run_id: str,
-        ticket_id: str,
-        scope_path: str,
-        role: str,
-        instance_key: str | None,
-        kind: str,
-        reworkable: bool,
-        owner_loop_key: str | None,
-        input_digest: str,
-        input_lineage: list[list[Any]],
-        payload: dict[str, Any],
+        self, *, run_id: str, ticket_id: str, scope_path: str, role: str, instance_key: str | None,
+        kind: str, reworkable: bool, owner_loop_key: str | None, input_digest: str,
+        input_lineage: list[list[Any]], payload: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
         now = time.time()
         lineage_list = [[str(tid), int(r)] for tid, r in input_lineage]
         with self.run_transaction(run_id) as conn:
-            row = (
-                conn.execute(
-                    sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                )
-                .mappings()
-                .first()
-            )
+            t_where = (wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
+            row = conn.execute(sa.select(wf_tickets).where(*t_where)).mappings().first()
             if row is None:
-                conn.execute(
-                    sa.insert(wf_tickets).values(
-                        run_id=run_id,
-                        ticket_id=ticket_id,
-                        scope_path=scope_path,
-                        role=role,
-                        instance_key=instance_key,
-                        kind=kind,
-                        reworkable=1 if reworkable else 0,
-                        owner_loop_key=owner_loop_key,
-                        current_rev=1,
-                        settled_rev=0,
-                        state="pending",
-                        input_digest=input_digest,
-                        input_lineage_json=lineage_list,
-                        payload_json=payload,
-                        rework_feedback_json=None,
-                        last_session_id=None,
-                        last_invocation_id=None,
-                        last_head_sha=None,
-                        error_json=None,
-                        updated_at=now,
-                    )
-                )
+                conn.execute(sa.insert(wf_tickets).values(
+                    run_id=run_id, ticket_id=ticket_id, scope_path=scope_path, role=role,
+                    instance_key=instance_key, kind=kind, reworkable=1 if reworkable else 0,
+                    owner_loop_key=owner_loop_key, current_rev=1, settled_rev=0, state="pending",
+                    input_digest=input_digest, input_lineage_json=lineage_list, payload_json=payload,
+                    rework_feedback_json=None, last_session_id=None, last_invocation_id=None,
+                    last_head_sha=None, error_json=None, updated_at=now,
+                ))
                 self._trace(
-                    conn,
-                    run_id,
-                    "ticket_created",
-                    ticket_id=ticket_id,
-                    rev=1,
+                    conn, run_id, "ticket_created", ticket_id=ticket_id, rev=1,
                     payload={"role": role, "instance_key": instance_key, "kind": kind, "reworkable": reworkable, "input_lineage": input_lineage},
                 )
-                created = (
-                    conn.execute(
-                        sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                    )
-                    .mappings()
-                    .one()
-                )
-                return self._decode_ticket(created), "created"
+                return self._decode_ticket(conn.execute(sa.select(wf_tickets).where(*t_where)).mappings().one()), "created"
 
             existing = self._decode_ticket(row)
             if existing["state"] == "invalidated":
-                conn.execute(
-                    sa.update(wf_tickets)
-                    .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                    .values(
-                        state="pending",
-                        input_digest=input_digest,
-                        input_lineage_json=lineage_list,
-                        payload_json=payload,
-                        owner_loop_key=owner_loop_key,
-                        error_json=None,
-                        updated_at=now,
-                    )
-                )
-                updated = (
-                    conn.execute(
-                        sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                    )
-                    .mappings()
-                    .one()
-                )
-                return self._decode_ticket(updated), "pending"
+                conn.execute(sa.update(wf_tickets).where(*t_where).values(
+                    state="pending", input_digest=input_digest, input_lineage_json=lineage_list,
+                    payload_json=payload, owner_loop_key=owner_loop_key, error_json=None, updated_at=now,
+                ))
+                return self._decode_ticket(conn.execute(sa.select(wf_tickets).where(*t_where)).mappings().one()), "pending"
 
             if existing["input_digest"] == input_digest:
                 if existing["state"] == "settled" and existing["settled_rev"] == existing["current_rev"]:
                     return existing, "cache_hit"
+                if existing["payload"] != payload:
+                    conn.execute(sa.update(wf_tickets).where(*t_where).values(payload_json=payload, updated_at=now))
+                    existing = dict(existing, payload=payload, updated_at=now)
                 return existing, "pending"
 
-            if existing["state"] in ("settled", "failed", "parked") or existing["settled_rev"] >= existing["current_rev"]:
+            if existing["state"] in ("settled", "failed", "parked", "faulted") or existing["settled_rev"] >= existing["current_rev"]:
                 new_rev = max(existing["current_rev"], existing["settled_rev"]) + 1
-                conn.execute(
-                    sa.update(wf_tickets)
-                    .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                    .values(
-                        current_rev=new_rev,
-                        state="pending",
-                        input_digest=input_digest,
-                        input_lineage_json=lineage_list,
-                        payload_json=payload,
-                        error_json=None,
-                        owner_loop_key=owner_loop_key,
-                        updated_at=now,
-                    )
-                )
+                conn.execute(sa.update(wf_tickets).where(*t_where).values(
+                    current_rev=new_rev, state="pending", input_digest=input_digest, input_lineage_json=lineage_list,
+                    payload_json=payload, error_json=None, owner_loop_key=owner_loop_key, updated_at=now,
+                ))
                 self._trace(
-                    conn,
-                    run_id,
-                    "ticket_invalidated",
-                    ticket_id=ticket_id,
-                    rev=new_rev,
-                    payload={"role": role, "instance_key": instance_key, "from_rev": existing["current_rev"], "to_rev": new_rev, "reason": "upstream_lineage_changed", "input_lineage": input_lineage},
+                    conn, run_id, "ticket_invalidated", ticket_id=ticket_id, rev=new_rev,
+                    payload={"role": role, "instance_key": instance_key, "from_rev": existing["current_rev"],
+                             "to_rev": new_rev, "reason": "upstream_lineage_changed", "input_lineage": input_lineage},
                 )
-                updated = (
-                    conn.execute(
-                        sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                    )
-                    .mappings()
-                    .one()
-                )
-                return self._decode_ticket(updated), "invalidated"
+                return self._decode_ticket(conn.execute(sa.select(wf_tickets).where(*t_where)).mappings().one()), "invalidated"
 
             if existing["state"] in ("running", "waiting"):
                 return existing, existing["state"]
 
-            conn.execute(
-                sa.update(wf_tickets)
-                .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                .values(
-                    input_digest=input_digest,
-                    input_lineage_json=lineage_list,
-                    payload_json=payload,
-                    owner_loop_key=owner_loop_key,
-                    updated_at=now,
-                )
-            )
-            updated = (
-                conn.execute(
-                    sa.select(wf_tickets).where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == ticket_id)
-                )
-                .mappings()
-                .one()
-            )
-            return self._decode_ticket(updated), "pending"
+            conn.execute(sa.update(wf_tickets).where(*t_where).values(
+                input_digest=input_digest, input_lineage_json=lineage_list,
+                payload_json=payload, owner_loop_key=owner_loop_key, updated_at=now,
+            ))
+            return self._decode_ticket(conn.execute(sa.select(wf_tickets).where(*t_where)).mappings().one()), "pending"
 
     def claim_ticket_for_execution(self, run_id: str, ticket_id: str, expected_rev: int) -> bool:
         with self.run_transaction(run_id) as conn:
@@ -617,20 +498,12 @@ class WorkflowStore(WorkflowStoreOps):
     @staticmethod
     def _decode_snapshot(row: Any) -> dict[str, Any]:
         return {
-            "run_id": str(row["run_id"]),
-            "ticket_id": str(row["ticket_id"]),
-            "rev": int(row["rev"]),
-            "role": str(row["role"]),
-            "instance_key": row["instance_key"],
-            "input_digest": str(row["input_digest"]),
+            "run_id": str(row["run_id"]), "ticket_id": str(row["ticket_id"]), "rev": int(row["rev"]),
+            "role": str(row["role"]), "instance_key": row["instance_key"], "input_digest": str(row["input_digest"]),
             "input_lineage": [(str(x[0]), int(x[1])) for x in row["input_lineage_json"]],
-            "data": row["data_json"],
-            "artifacts": row["artifacts_json"],
-            "git_commit": row["git_commit_json"],
-            "session_id": row["session_id"],
-            "invocation_id": row["invocation_id"],
-            "waived": bool(row["waived"]),
-            "created_at": float(row["created_at"]),
+            "data": row["data_json"], "artifacts": row["artifacts_json"], "git_commit": row["git_commit_json"],
+            "session_id": row["session_id"], "invocation_id": row["invocation_id"],
+            "waived": bool(row["waived"]), "created_at": float(row["created_at"]),
         }
 
     def get_snapshot(self, run_id: str, ticket_id: str, rev: int | None = None) -> dict[str, Any] | None:

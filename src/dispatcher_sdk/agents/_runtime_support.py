@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..recovery import Reconciler
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -15,7 +17,9 @@ import sqlalchemy as sa
 
 from ..core.budget import BudgetLedger
 from ..core.db import sdk_intents, sdk_invocations
-from ..core.errors import AdapterError
+from ..core.errors import AdapterError, RecoveryRequiredError
+from . import _native_receipts
+from .ports import RuntimeResult
 from ..core.machines import MonotonicFence
 from ..core.process_guard import ExecResult, run_supervised_subprocess
 from .host_services import HostToolGateway, MeteredModelProxy, unpack_invocation_output
@@ -56,6 +60,7 @@ class HostPortImpl:
         self._proxy = proxy
         self._proxies: list[MeteredModelProxy] = [proxy] if proxy is not None else []
         self._fence = MonotonicFence(invocation_id, 1, 1)
+        self.native_replayed = False
         self._goal_round: int = 0
         self._bound_session_id: str | None = None
         self._reap_lock = threading.Lock()
@@ -87,8 +92,38 @@ class HostPortImpl:
             return True
         return False
 
-    def charge_turn(self, *, tokens: int = 0) -> None:
-        self._app.budget.charge(self._budget_scope_id, model_turns=1, tokens=tokens)
+    def charge_turn(
+        self,
+        *,
+        tokens: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        reasoning_tokens: int = 0,
+    ) -> None:
+        has_actual_tokens = any(
+            v > 0
+            for v in (
+                tokens,
+                input_tokens,
+                output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                reasoning_tokens,
+            )
+        )
+        self._app.budget.charge(
+            self._budget_scope_id,
+            model_turns=1,
+            tokens=tokens,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            reasoning_tokens=reasoning_tokens,
+            record_actual_on_exceed=has_actual_tokens,
+        )
 
     def open_llm_proxy(self, upstream_base_url: str, *, api_key: str | None = None) -> str:
         proxy = MeteredModelProxy(
@@ -165,15 +200,25 @@ class HostPortImpl:
             "step_key": scoped_step,
         }
 
+    def replay_native(self, intent_key: str) -> RuntimeResult | None:
+        result = _native_receipts.replay_native(self._app.db, intent_key, self._run_id, self._app.reconciler, self.published_artifacts)
+        self.native_replayed = result is not None
+        return result
+
     def authorize_native(self, intent_key: str) -> None:
         step_key = intent_key.split(":", 1)[-1] if ":" in intent_key else "native_exec"
-        self._app.db.begin_intent(intent_key=intent_key, fence=self._fence, step_key=step_key)
+        prior = self._app.db.get_intent(intent_key)
+        if prior and prior.state in ("not_launched", "retry_authorized") and prior.invocation_id == self._invocation_id:
+            self._fence = MonotonicFence(self._invocation_id, prior.attempt, max(self._fence.fence, prior.fence))
+        record = self._app.db.begin_intent(intent_key=intent_key, fence=self._fence, step_key=step_key)
+        if record.state == "completed":
+            raise RecoveryRequiredError("native operation has already completed", intent_key=intent_key)
 
     def abort_native_prelaunch(self, intent_key: str, *, prelaunch_proven: bool = True) -> None:
         self._app.db.abort_intent_prelaunch(intent_key, fence=self._fence, prelaunch_proven=prelaunch_proven)
 
     def complete_native(self, intent_key: str, result: Any = None) -> None:
-        self._app.db.commit_intent(intent_key, fence=self._fence, result=result)
+        self._app.db.commit_intent(intent_key, fence=self._fence, result=_native_receipts.encode(self._app.state_dir, result, artifacts=self.published_artifacts))
 
     def emit_telemetry(self, phase: str, details: dict[str, Any] | None = None) -> None:
         self.telemetry.append({"phase": phase, "ts": time.time(), "details": dict(details or {})})
@@ -182,10 +227,23 @@ class HostPortImpl:
 class AgentExecutionError(AdapterError):
     """Raised when an invocation fails, cancels, or hits recovery_required."""
 
-    def __init__(self, message: str, *, completion_state: str = "failed", invocation_id: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        completion_state: str = "failed",
+        invocation_id: str | None = None,
+        error_type: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
         self.completion_state = completion_state
         self.invocation_id = invocation_id
-        super().__init__(message, code=completion_state)
+        self.error_type = error_type
+        super().__init__(
+            message,
+            code=completion_state,
+            details=dict(details) if isinstance(details, Mapping) else None,
+        )
 
 
 @dataclass
@@ -285,6 +343,7 @@ class AgentRoleHandle:
         *,
         request_id: str | None = None,
         session_key: str | None = None,
+        session_mode: str | None = None,
         resume_from: str | None = None,
         timeout: float | None = None,
     ) -> Invocation:
@@ -293,6 +352,7 @@ class AgentRoleHandle:
             input_data,
             request_id=request_id,
             session_key=session_key,
+            session_mode=session_mode,
             resume_from=resume_from,
             timeout=timeout,
         )
@@ -384,6 +444,8 @@ def open_agents(
     *,
     state_dir: str | Path = "./.dispatcher-state",
     database_url: str | None = None,
+    reconciler: Reconciler | None = None,
+    application_key: str = "",
     workspace_roots: Sequence[str | Path] | None = None,
     shared_roots: Sequence[str | Path] | None = None,
     defaults: Mapping[str, Any] | None = None,
@@ -403,6 +465,8 @@ def open_agents(
         spec,
         state_dir=state_dir,
         database_url=database_url,
+        application_key=application_key,
+        reconciler=reconciler,
         workspace_roots=workspace_roots,
         shared_roots=shared_roots,
         model_client=model_client,

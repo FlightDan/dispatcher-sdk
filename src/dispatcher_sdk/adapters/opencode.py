@@ -12,6 +12,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from ..agents import _native_receipts
 from ..agents.ports import HostExecutionPort, RuntimeCapabilities, RuntimeRequest, RuntimeResult
 from ..agents.preflight import DiagnosticItem
 from ..core.errors import AdapterError, AdapterUnavailableError, RecoveryRequiredError
@@ -89,6 +90,15 @@ class OpenCodeAdapter:
 
     def execute(self, request: RuntimeRequest, host_port: HostExecutionPort) -> RuntimeResult:
         cfg = request.config
+        goal_round = int(request.metadata.get("goal_round", 0))
+        step_key = "opencode_exec" if goal_round == 0 else f"opencode_exec:r{goal_round}"
+        intent = host_port.prepare_native(step_key)
+        intent_key = str(intent["intent_key"])
+        replay = getattr(host_port, "replay_native", None)
+        previous = replay(intent_key) if replay is not None else None
+        if isinstance(previous, RuntimeResult):
+            return previous
+
         if (cfg.get("tools") or {}).get("shell") and not self.allow_shell:
             raise AdapterError("tools.shell=true denied by OpenCodeAdapter(allow_shell=False)", code="shell_denied")
         selected_model = self._select_model(cfg)
@@ -96,10 +106,6 @@ class OpenCodeAdapter:
             upstream = self.provider_config.get("base_url") or self.provider_config.get("upstream_base_url")
             if isinstance(upstream, str) and upstream.strip():
                 host_port.open_llm_proxy(upstream.strip(), api_key=self.provider_config.get("api_key"))
-        goal_round = int(request.metadata.get("goal_round", 0))
-        step_key = "opencode_exec" if goal_round == 0 else f"opencode_exec:r{goal_round}"
-        intent = host_port.prepare_native(step_key)
-        intent_key = str(intent["intent_key"])
 
         if self._explicit_base_url:
             return self._call_server(self._explicit_base_url, selected_model, request, host_port, intent_key)
@@ -186,7 +192,7 @@ class OpenCodeAdapter:
             payload_doc["goal_feedback"] = str(goal_feedback)
         if self.mcp_servers:
             payload_doc["mcp_servers"] = dict(self.mcp_servers)
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "Idempotency-Key": intent_key}
         if host_port.proxy_endpoint:
             payload_doc["proxy_endpoint"] = host_port.proxy_endpoint
             headers["X-Dispatcher-Proxy-Endpoint"] = host_port.proxy_endpoint
@@ -211,12 +217,13 @@ class OpenCodeAdapter:
             raise RecoveryRequiredError("cancelled after opencode request submission", intent_key=intent_key)
         if not host_port.proxy_endpoint:
             host_port.charge_turn()
-        host_port.complete_native(intent_key, result={"ok": True, "session_id": doc.get("session_id")})
-        return RuntimeResult(
+        result = RuntimeResult(
             output=doc.get("output", doc),
             session_id=doc.get("session_id", request.session_id),
             metadata={"selected_model": selected_model},
         )
+        host_port.complete_native(intent_key, result=_native_receipts.success(result))
+        return result
 
 
 __all__ = ["OpenCodeAdapter"]

@@ -1,4 +1,4 @@
-# Agent Control Plane (`0.9.0.dev1`)
+# Agent Control Plane (`0.9.0.dev2`)
 
 The cleanroom Agent Control Plane replaces legacy custom WAL/outbox threads with **DBOS Transact Python**, deterministic pure-function host state machines (`IntentMachine`, `ReapMachine`, `TicketLineageMachine`), OS process-tree reaping (`PR_SET_CHILD_SUBREAPER` + HMAC-signed receipts on POSIX, Job Objects on Windows), and `openat2`/`O_NOFOLLOW` file confinement.
 

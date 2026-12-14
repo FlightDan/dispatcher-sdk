@@ -11,22 +11,16 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from ..agents._termination import terminate_store_tasks
-from ..agents.bash_harness import rollback_invocation_session
+from ..agents._execution_owner import invocation_execution_owner
 from ..agents.ports import RuntimeRequest
-from ..core.db import sdk_invocations
+from ..core.errors import BudgetError, RecoveryRequiredError, digest
+from ._audit_trigger import choose_escalation_trigger
 from ._definitions import definitions_for
-from ..core.errors import digest
-from ._dsl import Role, StepHandle, SubworkflowDefinition, WorkflowDefinition, _run_awaitable_sync
-from ._escalation_audit import (
-    _can_invoke_supervisor_obj,
-    _compact_supervisor_payload,
-    _enrich_incident,
-    _is_budget_fault,
-    maybe_run_escalation_audit,
-)
+from ._incident_payload import _compact_supervisor_payload, compact_details
+from ._dsl_core import Role, StepHandle, SubworkflowDefinition, WorkflowDefinition
+from ._triad_codec import _run_awaitable_sync
 from ._runtime_bridge import DirectWorkflowHostPort
-from .contracts import CircuitBreakerTrippedError, ContractError, Decision, SchemaValidationError, WorkflowExecutionError
+from .contracts import CircuitBreakerTrippedError, ContractError, Decision, SupervisionPolicy, WorkflowExecutionError
 from .convergence import apply_unified_decision, collect_reachable_rework_targets, resolve_rework_targets
 
 if TYPE_CHECKING:
@@ -39,6 +33,7 @@ def invoke_supervisor(
     incident: Mapping[str, Any],
     *,
     allowed_targets: Sequence[Mapping[str, Any]],
+    enriched_keys: Sequence[str] = (),
     deadline: float | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> Decision:
@@ -48,6 +43,8 @@ def invoke_supervisor(
         "ticket_id": incident.get("ticket_id"),
         "allowed_rework_targets": list(allowed_targets),
     }
+    if decision_ctx["kind"] == "periodic":
+        decision_ctx["allowed_wait_keys"] = list(incident.get("allowed_wait_keys") or ())
     run_id_str = str(incident.get("run_id") or "")
     is_role_sup = isinstance(supervisor_obj, Role)
     if isinstance(supervisor_obj, (Role, StepHandle)):
@@ -58,7 +55,7 @@ def invoke_supervisor(
             raw = fn(payload)
         elif engine.agent_app is not None:
             rem = None if deadline is None else max(0.05, deadline - time.time())
-            compact_payload = _compact_supervisor_payload(payload)
+            compact_payload = _compact_supervisor_payload(payload, enriched_keys=enriched_keys)
             role_sess_mode = getattr(supervisor_obj, "session_mode", None)
             app_agents = getattr(engine.agent_app, "_agents", None)
             cfg_sess_mode = (
@@ -93,6 +90,17 @@ def invoke_supervisor(
                     if dl_wait is not None and time.monotonic() >= dl_wait:
                         inv.terminate(reason="supervisor_timeout", wait=True, timeout=5.0)
                         raise
+                except Exception as inv_exc:
+                    inv_row = engine.agent_app.get_invocation(inv.invocation_id) or {}
+                    inv_err = inv_row.get("error") or {}
+                    if isinstance(inv_err, Mapping) and inv_err and type(inv_exc).__name__ == "AgentExecutionError":
+                        raise WorkflowExecutionError(
+                            str(inv_exc),
+                            ticket_id=str(incident.get("ticket_id") or "") or None,
+                            error_type=str(inv_err.get("error_type") or inv_err.get("type") or type(inv_exc).__name__),
+                            details=dict(inv_err),
+                        ) from inv_exc
+                    raise
         elif engine._ephemeral_adapter is not None:
             if is_role_sup and run_id_str:
                 engine._charge_run_role_budget(run_id_str)
@@ -105,29 +113,34 @@ def invoke_supervisor(
             ws.mkdir(parents=True, exist_ok=True, mode=0o700)
             eff_dl = deadline if deadline is not None else time.time() + 300.0
             hp = DirectWorkflowHostPort(
-                invocation_id=f"sup-{uuid4().hex[:8]}",
+                invocation_id=f"sup-{digest([incident, supervisor_obj.name, engine.store.get_reopen_epoch(run_id_str)])[:24]}",
+                db=engine.db,
+                attempt=max(1, engine.store.current_driver_epoch(run_id_str)),
+                reconciler=engine.reconciler,
                 agent=supervisor_obj.name,
                 run_id=str(incident["run_id"]),
                 workspace=ws,
                 deadline=eff_dl,
+                decision_context=decision_ctx,
                 cancel_check=cancel_check,
             )
             try:
-                raw = engine._ephemeral_adapter.execute(
-                    RuntimeRequest(
-                        hp._invocation_id,
-                        supervisor_obj.name,
-                        {},
-                        "",
-                        payload,
-                        ws,
-                        engine.state_dir,
-                        None,
-                        hp._deadline,
-                        metadata={"decision_context": decision_ctx},
-                    ),
-                    hp,
-                ).output
+                with invocation_execution_owner(engine.db, hp._invocation_id):
+                    raw = engine._ephemeral_adapter.execute(
+                        RuntimeRequest(
+                            hp._invocation_id,
+                            supervisor_obj.name,
+                            {},
+                            "",
+                            _compact_supervisor_payload(payload, enriched_keys=enriched_keys),
+                            ws,
+                            engine.state_dir,
+                            None,
+                            hp._deadline,
+                            metadata={"decision_context": decision_ctx},
+                        ),
+                        hp,
+                    ).output
             finally:
                 hp.close()
         else:
@@ -160,6 +173,7 @@ def maybe_periodic_supervision(
     allowed_meta = [{"ticket_id": tid, "role": r["role"], "instance_key": r["instance_key"]} for tid, r in allowed_map.items()]
     incident = {
         "kind": "periodic",
+        "allowed_wait_keys": list(sup.allowed_periodic_wait_keys),
         "assignments": assignments,
         "run_id": run_id,
         "tickets": [
@@ -178,14 +192,8 @@ def maybe_periodic_supervision(
         )
         if dec.action == "wait":
             wk = str(dec.wait_key or "").strip()
-            is_internal_target = wk in tickets_by_id or any(
-                wk == str(t["role"])
-                or (t.get("instance_key") is not None and wk == f"{t['role']}[{t['instance_key']}]")
-                or str(t["ticket_id"]).endswith(f"/{wk}")
-                for t in tickets
-            )
-            if is_internal_target:
-                dec = Decision.ok(reason=f"coerced internal periodic wait ({wk}) to ok")
+            if wk not in sup.allowed_periodic_wait_keys:
+                raise ContractError(f"periodic wait key {wk!r} is not declared in allowed_wait_keys; submit ok to continue")
         engine.store.record_trace(run_id, "periodic_supervision", payload={"assignments": assignments, "decision": dec.to_dict()})
         if dec.action in ("rework", "wait", "escalate", "abort"):
             apply_unified_decision(
@@ -204,6 +212,9 @@ def maybe_periodic_supervision(
             "periodic_supervision_error",
             payload={"assignments": assignments, "error": f"{type(exc).__name__}: {exc}"},
         )
+        if _is_budget_fault(exc) and engine.store.get_run(run_id)["status"] != "cancelled":
+            budget_err = {**_build_fault_error_dict(exc), "error_type": "BudgetError"}
+            engine.store.update_run_status(run_id, "failed", error=budget_err)
 
 
 def _build_fault_error_dict(exc: BaseException) -> dict[str, Any]:
@@ -220,17 +231,192 @@ def _build_fault_error_dict(exc: BaseException) -> dict[str, Any]:
             safe = json.loads(json.dumps(dict(exc_details), ensure_ascii=False, default=str))
         except Exception:
             safe = {"raw": str(exc_details)}
-        if len(json.dumps(safe, ensure_ascii=False).encode("utf-8")) > 8192:
-            compact = {
-                k: safe[k]
-                for k in ("error_code", "receipt_path", "command_id", "detail", "stage_id", "task_id")
-                if k in safe
-            }
-            compact["details_truncated"] = True
-            err_dict["details"] = compact
-        else:
-            err_dict["details"] = safe
+        err_dict["details"] = compact_details(safe)
     return err_dict
+
+
+def _is_budget_fault(exc: BaseException) -> bool:
+    if isinstance(exc, BudgetError):
+        return True
+    if getattr(exc, "error_type", None) == "BudgetError":
+        return True
+    details = getattr(exc, "details", None)
+    code = getattr(exc, "code", None)
+    if (not isinstance(code, str) or not code.startswith("budget_")) and isinstance(details, Mapping):
+        code = details.get("code")
+    if isinstance(code, str) and code.startswith("budget_"):
+        return True
+    if isinstance(details, Mapping) and (details.get("type") == "BudgetError" or details.get("error_type") == "BudgetError"):
+        return True
+    return False
+
+
+def _can_invoke_supervisor_obj(engine: WorkflowEngine, supervisor_obj: Any) -> bool:
+    if supervisor_obj is None or getattr(engine, "_is_testrun", False):
+        return False
+    if isinstance(supervisor_obj, (Role, StepHandle)):
+        if supervisor_obj.name in engine.handlers:
+            return True
+        if engine.agent_app is not None:
+            agents_map = getattr(engine.agent_app, "_agents", None)
+            return True if agents_map is None else (supervisor_obj.name in agents_map)
+        return engine._ephemeral_adapter is not None
+    return callable(supervisor_obj)
+
+
+def _enrich_incident(
+    engine: WorkflowEngine,
+    sup: SupervisionPolicy | None,
+    run_id: str,
+    incident: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    enriched_keys: list[str] = []
+    out = dict(incident)
+    try:
+        decisions = engine.store.list_decisions(run_id)
+    except Exception:
+        decisions = []
+    if decisions:
+        out["last_decisions"] = [
+            {
+                "decision_key": d["decision_key"],
+                "round_num": d["round_num"],
+                "reviewer_ticket_id": d["reviewer_ticket_id"],
+                "action": d["action"],
+                "target_ticket_id": d["target_ticket_id"],
+                **({"target_ticket_ids": list(d["data"]["target_ticket_ids"])}
+                   if isinstance(d.get("data"), Mapping) and d["data"].get("target_ticket_ids") else {}),
+                "applied": d["applied"],
+                "reason": (str(d["reason"])[:240] if d.get("reason") else None),
+            }
+            for d in decisions[-6:]
+        ]
+    enricher = sup.incident_enricher if sup is not None else None
+    if enricher is not None:
+        try:
+            extra = enricher(engine, run_id, dict(out))
+            if isinstance(extra, Mapping):
+                for key, val in extra.items():
+                    if key not in out:
+                        out[key] = val
+                        enriched_keys.append(key)
+        except Exception as enrich_exc:
+            try:
+                engine.store.record_trace(
+                    run_id,
+                    "incident_enricher_error",
+                    payload={"error": f"{type(enrich_exc).__name__}: {enrich_exc}"},
+                )
+            except Exception:
+                pass
+    return out, enriched_keys
+
+
+def maybe_run_escalation_audit(
+    engine: WorkflowEngine,
+    sup: SupervisionPolicy | None,
+    *,
+    run_id: str,
+    ticket_id: str,
+    rev: int,
+    trigger: str,
+    decision_key: str,
+    reopen_epoch: int,
+    enriched_incident: Mapping[str, Any],
+    enriched_keys: Sequence[str] = (),
+    proposed_dec: Decision,
+    allowed_meta: Sequence[Mapping[str, Any]],
+    tickets_by_id: Mapping[str, Mapping[str, Any]],
+    cancel_check: Callable[[], bool] | None = None,
+) -> Decision:
+    if sup is None or not _can_invoke_supervisor_obj(engine, sup.escalation_supervisor):
+        return proposed_dec
+    if not allowed_meta:
+        return proposed_dec
+    if (cancel_check is not None and cancel_check()) or engine.store.get_run(run_id)["status"] == "cancelled":
+        return proposed_dec
+
+    audit_incident = {
+        **enriched_incident,
+        "kind": "escalation_audit",
+        "audit_trigger": trigger,
+        "proposed_decision": proposed_dec.to_dict(),
+    }
+    try:
+        audit_dec = invoke_supervisor(
+            engine,
+            sup.escalation_supervisor,
+            audit_incident,
+            enriched_keys=enriched_keys,
+            allowed_targets=allowed_meta,
+            deadline=sup.deadline,
+            cancel_check=cancel_check,
+        )
+    except Exception as audit_exc:
+        if (cancel_check is not None and cancel_check()) or engine.store.get_run(run_id)["status"] == "cancelled":
+            raise
+        if _is_budget_fault(audit_exc):
+            raise
+        engine.store.record_trace(
+            run_id,
+            "escalation_audit_error",
+            ticket_id=ticket_id,
+            rev=rev,
+            payload={
+                "trigger": trigger,
+                "decision_key": decision_key,
+                "reopen_epoch": reopen_epoch,
+                "error": f"{type(audit_exc).__name__}: {audit_exc}",
+            },
+        )
+        return proposed_dec
+
+    trace_payload: dict[str, Any] = {
+        "trigger": trigger,
+        "decision_key": decision_key,
+        "reopen_epoch": reopen_epoch,
+        "proposed": proposed_dec.to_dict(),
+        "audited": audit_dec.to_dict(),
+    }
+    if audit_dec.action == "rework":
+        try:
+            resolve_rework_targets(
+                audit_dec,
+                tickets_by_id=tickets_by_id,
+                allowed_target_ids=[str(m["ticket_id"]) for m in allowed_meta],
+            )
+        except Exception as target_exc:
+            trace_payload["rejected_invalid_target"] = f"{type(target_exc).__name__}: {target_exc}"
+            engine.store.record_trace(
+                run_id,
+                "escalation_audit_completed",
+                ticket_id=ticket_id,
+                rev=rev,
+                payload=trace_payload,
+            )
+            return proposed_dec
+
+    engine.store.record_trace(
+        run_id,
+        "escalation_audit_completed",
+        ticket_id=ticket_id,
+        rev=rev,
+        payload=trace_payload,
+    )
+    if audit_dec.action == "escalate":
+        prop_rep = dict(proposed_dec.report) if isinstance(proposed_dec.report, Mapping) else {}
+        aud_rep = dict(audit_dec.report) if isinstance(audit_dec.report, Mapping) else {}
+        merged_report = {
+            **prop_rep,
+            **aud_rep,
+            "senior_escalation_audit": {
+                "trigger": trigger,
+                "proposed_reason": proposed_dec.reason,
+                "auditor_reason": audit_dec.reason,
+            },
+        }
+        return Decision.escalate(report=merged_report, reason=audit_dec.reason or proposed_dec.reason)
+    return audit_dec
 
 
 def handle_branch_fault(
@@ -244,10 +430,18 @@ def handle_branch_fault(
     if (cancel_check is not None and cancel_check()) or engine.store.get_run(run_id)["status"] == "cancelled":
         return
     ticket_id = str(ticket_row["ticket_id"])
+    if isinstance(exc, RecoveryRequiredError):
+        report = {"type": "RecoveryRequiredError", "key": exc.intent_key, "message": str(exc), "ticket_id": ticket_id}
+        if exc.details.get("invocation_id"):
+            report["invocation_id"] = exc.details["invocation_id"]
+        with engine.store.run_transaction(run_id):
+            engine.store.set_ticket_state(run_id, ticket_id, "parked", error=report)
+            engine.store.update_run_status(run_id, "parked_action_required", parked_report=report)
+        return
     sup = wf_def.supervision
     err_dict = _build_fault_error_dict(exc)
     engine.store.record_trace(run_id, "ticket_failed", ticket_id=ticket_id, rev=int(ticket_row["current_rev"]), payload=err_dict)
-    if sup is None or _is_budget_fault(exc) or getattr(engine, "_is_testrun", False):
+    if _is_budget_fault(exc) or getattr(engine, "_is_testrun", False):
         engine.store.set_ticket_state(run_id, ticket_id, "failed", error=err_dict)
         engine.store.update_run_status(run_id, "failed", error={**err_dict, "ticket_id": ticket_id})
         return
@@ -255,19 +449,33 @@ def handle_branch_fault(
     fresh_row = engine.store.get_ticket(run_id, ticket_id) or ticket_row
     if str(fresh_row["state"]) == "cancelled" or engine.store.get_run(run_id)["status"] == "cancelled":
         return
-    engine.store.set_ticket_state(run_id, ticket_id, "supervising", error=err_dict)
-    engine.store.record_trace(run_id, "supervision_started", ticket_id=ticket_id, rev=int(fresh_row["current_rev"]), payload=err_dict)
-    tickets_by_id = {t["ticket_id"]: t for t in engine.store.list_tickets(run_id)}
-    allowed_map = collect_reachable_rework_targets(tickets_by_id, [ticket_id])
-    allowed_meta = [{"ticket_id": tid, "role": r["role"], "instance_key": r["instance_key"]} for tid, r in allowed_map.items()]
-    attempts = engine.store.get_ticket_attempts(run_id, ticket_id)
-    reopen_epoch = engine.store.get_reopen_epoch(run_id)
+
     exc_details = getattr(exc, "details", None)
     dirty_paths = list(
         getattr(exc, "dirty_paths", ())
         or (exc_details.get("dirty_paths") if isinstance(exc_details, Mapping) else ())
         or ()
     )
+    attempts = engine.store.get_ticket_attempts(run_id, ticket_id)
+    fresh_payload = fresh_row.get("payload")
+    if isinstance(fresh_payload, Mapping) and fresh_payload.get("_sdk_inline_fault"):
+        inline_err = {**err_dict, "attempt": attempts, **({"dirty_paths": dirty_paths} if dirty_paths else {})}
+        engine.store.set_ticket_state(
+            run_id, ticket_id, "faulted", error=inline_err, expected_rev=int(fresh_row["current_rev"])
+        )
+        return
+
+    if sup is None:
+        engine.store.set_ticket_state(run_id, ticket_id, "failed", error=err_dict)
+        engine.store.update_run_status(run_id, "failed", error={**err_dict, "ticket_id": ticket_id})
+        return
+
+    engine.store.set_ticket_state(run_id, ticket_id, "supervising", error=err_dict)
+    engine.store.record_trace(run_id, "supervision_started", ticket_id=ticket_id, rev=int(fresh_row["current_rev"]), payload=err_dict)
+    tickets_by_id = {t["ticket_id"]: t for t in engine.store.list_tickets(run_id)}
+    allowed_map = collect_reachable_rework_targets(tickets_by_id, [ticket_id])
+    allowed_meta = [{"ticket_id": tid, "role": r["role"], "instance_key": r["instance_key"]} for tid, r in allowed_map.items()]
+    reopen_epoch = engine.store.get_reopen_epoch(run_id)
     incident = {
         "kind": "branch_fault",
         "run_id": run_id,
@@ -281,12 +489,13 @@ def handle_branch_fault(
         "dirty_paths": dirty_paths,
     }
     eff_cancel = cancel_check or (lambda: engine.store.get_run(run_id)["status"] == "cancelled")
-    enriched_incident = _enrich_incident(engine, sup, run_id, incident)
+    enriched_incident, enriched_keys = _enrich_incident(engine, sup, run_id, incident)
     try:
         dec = invoke_supervisor(
             engine,
             sup.supervisor,
             enriched_incident,
+            enriched_keys=enriched_keys,
             allowed_targets=allowed_meta,
             deadline=sup.deadline,
             cancel_check=eff_cancel,
@@ -315,52 +524,17 @@ def handle_branch_fault(
         can_audit = (
             _can_invoke_supervisor_obj(engine, sup.escalation_supervisor)
             and bool(allowed_meta)
-            and (loop_row is None or not has_bounded_loop or int(loop_row["current_round"]) < int(loop_row["max_rounds"]))
+            and (
+                not has_bounded_loop
+                or loop_row is None
+                or int(loop_row["current_round"]) < int(loop_row["max_rounds"])
+            )
         )
         if can_audit:
-            audit_trigger: str | None = None
-            if dec.action == "escalate":
-                audit_trigger = "pre_park_escalation"
-            elif dec.action == "rework":
-                try:
-                    resolved_targets = resolve_rework_targets(
-                        dec,
-                        tickets_by_id=tickets_by_id,
-                        allowed_target_ids=allowed_map.keys(),
-                    )
-                    resolved_tids = [tid for tid, _ in resolved_targets]
-                except Exception:
-                    resolved_tids = []
-                all_decs = engine.store.list_decisions(run_id)
-                epoch_sup_decs = [
-                    d
-                    for d in all_decs
-                    if d.get("applied")
-                    and d.get("reviewer_ticket_id") == f"supervisor:{ticket_id}"
-                    and ((f":e{reopen_epoch}:" in d["decision_key"]) if reopen_epoch > 0 else (":e" not in d["decision_key"]))
-                ]
-                audited_keys = {
-                    (ev.get("payload") or {}).get("decision_key")
-                    for ev in engine.store.trace_events(run_id)
-                    if ev.get("event_type") == "escalation_audit_completed" and ev.get("ticket_id") == ticket_id
-                }
-                unaudited_reworks: list[dict[str, Any]] = []
-                for prev_dec in reversed(epoch_sup_decs):
-                    if prev_dec["decision_key"] in audited_keys or prev_dec.get("action") != "rework":
-                        break
-                    unaudited_reworks.append(prev_dec)
-                if resolved_tids and unaudited_reworks:
-                    prev_dec = unaudited_reworks[0]
-                    raw_prev_data = prev_dec.get("data")
-                    prev_data: Mapping[str, Any] = raw_prev_data if isinstance(raw_prev_data, Mapping) else {}
-                    prev_tids = [str(x) for x in (prev_data.get("target_ticket_ids") or ())]
-                    if not prev_tids and prev_dec.get("target_ticket_id"):
-                        prev_tids = [str(prev_dec["target_ticket_id"])]
-                    if prev_tids and set(prev_tids) == set(resolved_tids):
-                        audit_trigger = "stagnant_duplicate_target"
-                if audit_trigger is None and len(unaudited_reworks) >= 2:
-                    audit_trigger = "two_round_fault_stagnation"
-
+            audit_trigger = choose_escalation_trigger(
+                engine, sup, run_id=run_id, ticket_id=ticket_id, epoch=reopen_epoch, source_kind="branch_fault",
+                decision=dec, tickets_by_id=tickets_by_id, allowed_ids=tuple(allowed_map),
+            )
             if audit_trigger is not None:
                 dec = maybe_run_escalation_audit(
                     engine,
@@ -371,7 +545,7 @@ def handle_branch_fault(
                     trigger=audit_trigger,
                     decision_key=dec_key,
                     reopen_epoch=reopen_epoch,
-                    enriched_incident=enriched_incident,
+                    enriched_incident=enriched_incident, enriched_keys=enriched_keys,
                     proposed_dec=dec,
                     allowed_meta=allowed_meta,
                     tickets_by_id=tickets_by_id,
@@ -404,9 +578,16 @@ def handle_branch_fault(
     except Exception as dec_exc:
         if (cancel_check is not None and cancel_check()) or engine.store.get_run(run_id)["status"] == "cancelled":
             return
-        dec_err = {"type": type(dec_exc).__name__, "message": str(dec_exc), "ticket_id": ticket_id}
+        dec_err: dict[str, Any] = {"type": type(dec_exc).__name__, "message": str(dec_exc), "ticket_id": ticket_id}
         if _is_budget_fault(dec_exc):
-            dec_err = {**err_dict, "ticket_id": ticket_id, "supervisor_skipped": str(dec_exc)}
+            budget_err = _build_fault_error_dict(dec_exc)
+            dec_err = {
+                **budget_err,
+                "error_type": "BudgetError",
+                "ticket_id": ticket_id,
+                "original_error": err_dict,
+                "supervisor_skipped": str(dec_exc),
+            }
             engine.store.set_ticket_state(run_id, ticket_id, "failed", error=dec_err)
             engine.store.update_run_status(run_id, "failed", error=dec_err)
             return
@@ -415,80 +596,7 @@ def handle_branch_fault(
         raise
 
 
-def reconcile_interrupted_tickets(engine: WorkflowEngine, run_id: str) -> None:
-    should_reconcile_invs = False
-    with engine.store.run_transaction(run_id):
-        run_state = engine.store.get_run(run_id)
-        if run_state["status"] == "waiting" and not engine.store.list_open_waits(run_id):
-            engine.store.update_run_status(run_id, "running")
-            run_state = engine.store.get_run(run_id)
-        if run_state["status"] not in ("running", "waiting"):
-            return
-        should_reconcile_invs = True
-        for row in engine.store.list_tickets(run_id):
-            if row["state"] in ("running", "supervising"):
-                engine.store.set_ticket_state(run_id, row["ticket_id"], "pending")
-                engine.store.record_trace(
-                    run_id,
-                    "ticket_crash_recovered",
-                    ticket_id=row["ticket_id"],
-                    rev=int(row["current_rev"]),
-                    payload={"previous_state": row["state"]},
-                )
-    if not should_reconcile_invs:
-        return
-    with engine.db.connect() as conn:
-        active_invs = conn.execute(
-            sa.select(sdk_invocations.c.invocation_id, sdk_invocations.c.session_id, sdk_invocations.c.state).where(
-                sdk_invocations.c.run_id == run_id,
-                sdk_invocations.c.state.in_(("queued", "running")),
-            )
-        ).mappings().all()
-    if not active_invs:
-        return
-    if engine.agent_app is not None:
-        with engine.agent_app._lock:
-            in_process = set(engine.agent_app._executing_invocations)
-        has_live_local = any(str(r["invocation_id"]) in in_process for r in active_invs)
-        res = engine.agent_app.terminate(
-            run_id=run_id,
-            reason="interrupted by workflow driver restart",
-            wait=True,
-            timeout=5.0 if has_live_local else 0.1,
-        )
-        for inv_id in res.get("still_active") or ():
-            with engine.agent_app._lock:
-                still_live = inv_id in engine.agent_app._executing_invocations
-            if not still_live:
-                engine.agent_app._set_invocation_terminal(
-                    inv_id,
-                    state="cancelled",
-                    error={"type": "Cancelled", "message": "interrupted by workflow driver restart"},
-                )
-    else:
-        err_doc = {"type": "Cancelled", "message": "interrupted by workflow driver restart"}
-        for r in active_invs:
-            inv_id = str(r["invocation_id"])
-            terminate_store_tasks(
-                engine.db,
-                invocation_id=inv_id,
-                reason="interrupted by workflow driver restart",
-            )
-            with engine.db.begin() as conn:
-                conn.execute(
-                    sa.update(sdk_invocations)
-                    .where(
-                        sdk_invocations.c.invocation_id == inv_id,
-                        sdk_invocations.c.state.in_(("queued", "running")),
-                    )
-                    .values(state="cancelled", cancel_requested=1, error_json=err_doc, updated_at=time.time())
-                )
-    for r in active_invs:
-        rollback_invocation_session(
-            engine.db,
-            session_id=r["session_id"],
-            invocation_id=str(r["invocation_id"]),
-        )
+from ._reconcile import reconcile_interrupted_tickets
 
 
 __all__ = [

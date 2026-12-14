@@ -1686,4 +1686,531 @@ def test_stdlib_sse_client_retries_429_unwraps_dbos_error_and_wal_mode(tmp_path:
         srv.server_close()
 
 
+def test_phase1_d1_top_level_session_mode_new_and_supervisor_passthrough(tmp_path: Path) -> None:
+    from dispatcher_sdk.workflows import Role, SupervisionPolicy, WorkflowEngine, step, workflow
+    from dispatcher_sdk.workflows._supervision import invoke_supervisor
+
+    seen_messages_by_call: list[list[dict[str, Any]]] = []
+
+    class _SupClient:
+        def complete_turn(self, messages: Any, tools: Any, **kw: Any) -> ModelTurnResponse:
+            seen_messages_by_call.append([dict(m) for m in messages])
+            if messages[-1].get("role") == "user":
+                return ModelTurnResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="tc-sup-ok",
+                            name="submit_decision",
+                            arguments={"action": "retry", "reason": "retry once"},
+                        )
+                    ],
+                )
+            return ModelTurnResponse(text="", tool_calls=[])
+
+    spec = ApplicationSpec.from_mapping(
+        {
+            "defaults": {
+                "runtime": {"name": "bash", "model": "openai/gpt-5"},
+                "session": {"mode": "keyed"},
+            },
+            "agents": {
+                "escalation_audit": {
+                    "tools": {"shell": False},
+                    "reworkable": False,
+                    "session_mode": "new",
+                }
+            },
+        }
+    )
+    sup_role = Role("escalation_audit", reworkable=False, session_mode="new")
+
+    @step(name="noop_step")
+    def noop_step() -> dict[str, Any]:
+        return {"ok": True}
+
+    @workflow(
+        name="sup_sess_wf",
+        supervision=SupervisionPolicy(supervisor=sup_role, escalation_supervisor=sup_role),
+    )
+    async def sup_sess_wf() -> Any:
+        return noop_step()
+
+    with AgentApp(spec, state_dir=tmp_path / "st_d1", model_client=_SupClient()) as app:
+        # Direct AgentApp.invoke without explicit session_mode honors top-level cfg["session_mode"] == "new"
+        i1 = app.invoke("escalation_audit", {"incident": 1}, metadata={"decision_context": {"kind": "supervision"}})
+        i1.wait(timeout=10.0)
+        i2 = app.invoke("escalation_audit", {"incident": 2}, metadata={"decision_context": {"kind": "supervision"}})
+        i2.wait(timeout=10.0)
+        r1 = app.get_invocation(i1.invocation_id)
+        r2 = app.get_invocation(i2.invocation_id)
+        assert r1 is not None and r2 is not None
+        assert r1["session_id"] != r2["session_id"]
+        assert ":new:" in str(r1["session_id"]) and ":new:" in str(r2["session_id"])
+
+        # invoke_supervisor also preserves session_mode="new" across consecutive calls
+        seen_messages_by_call.clear()
+        eng = WorkflowEngine(tmp_path / "sdk_d1", agent_app=app, enable_dbos=False)
+        try:
+            eng.store.create_or_get_run("r-sup-d1", "sup_sess_wf", {})
+            d_a = invoke_supervisor(
+                eng,
+                sup_role,
+                {"kind": "escalation_audit", "run_id": "r-sup-d1", "ticket_id": "t1", "marker": "FIRST_INCIDENT"},
+                allowed_targets=[],
+            )
+            d_b = invoke_supervisor(
+                eng,
+                sup_role,
+                {"kind": "escalation_audit", "run_id": "r-sup-d1", "ticket_id": "t1", "marker": "SECOND_INCIDENT"},
+                allowed_targets=[],
+            )
+            assert d_a.action == "retry" and d_b.action == "retry"
+            invs = [x for x in app.list_invocations(agent="escalation_audit") if x.get("run_id") == "r-sup-d1"]
+            assert len(invs) == 2
+            assert invs[0]["session_id"] != invs[1]["session_id"]
+            # Second supervisor invocation's initial complete_turn must NOT contain FIRST_INCIDENT history
+            second_call_first_turn = seen_messages_by_call[2]
+            serialized_second = json.dumps(second_call_first_turn, ensure_ascii=False)
+            assert "SECOND_INCIDENT" in serialized_second
+            assert "FIRST_INCIDENT" not in serialized_second
+        finally:
+            eng.close()
+
+
+def test_phase1_d2_submit_decision_preserves_targets_and_multi_unit_rework(tmp_path: Path) -> None:
+    from dispatcher_sdk.agents.host_services import HostToolGateway
+    from dispatcher_sdk.workflows.contracts import Decision
+    from dispatcher_sdk.workflows.convergence import apply_unified_decision
+    from dispatcher_sdk.workflows.store import WorkflowStore
+
+    gw = HostToolGateway(
+        invocation_id="inv-1",
+        agent="code_review",
+        run_id="run-1",
+        file_tools=None,
+        scoped_knowledge=None,
+        declared_artifacts={},
+        on_publish_artifact=lambda _n, _v: {},
+    )
+    out = gw.call_tool(
+        "submit_decision",
+        {
+            "action": "rework",
+            "target": "coder[a]",
+            "targets": ["coder[a]", "coder[b]"],
+            "instructions": "fix both units",
+        },
+    )
+    assert out["isError"] is False
+    assert out["decision"]["targets"] == ["coder[a]", "coder[b]"]
+    assert out["decision"]["target"] == "coder[a]"
+
+    # Omitted target backfills from targets[0]
+    out_backfill = gw.call_tool(
+        "submit_decision",
+        {"action": "rework", "targets": ["coder[x]", "coder[y]"], "instructions": "fix xy"},
+    )
+    assert out_backfill["isError"] is False
+    assert out_backfill["decision"]["target"] == "coder[x]"
+    assert out_backfill["decision"]["targets"] == ["coder[x]", "coder[y]"]
+
+    # Invalid targets rejected cleanly
+    bad = gw.call_tool("submit_decision", {"action": "rework", "targets": ["coder[a]", ""]})
+    assert bad["isError"] is True
+
+    # End-to-end with apply_unified_decision marks both units pending with rework_feedback
+    from dispatcher_sdk.workflows import WorkflowEngine
+
+    eng = WorkflowEngine(tmp_path / "sdk_d2", enable_dbos=False)
+    try:
+        store = eng.store
+        store.create_or_get_run("r1", "wf", {})
+        for key in ("a", "b"):
+            tid = f"dev/coder[{key}]"
+            store.register_or_invalidate_ticket(
+                run_id="r1",
+                ticket_id=tid,
+                scope_path="dev",
+                role="coder",
+                instance_key=key,
+                kind="role",
+                reworkable=True,
+                owner_loop_key=None,
+                input_digest=f"in-{key}",
+                input_lineage=[],
+                payload={},
+            )
+            store.settle_ticket(
+                run_id="r1",
+                ticket_id=tid,
+                rev=1,
+                role="coder",
+                instance_key=key,
+                input_digest=f"in-{key}",
+                input_lineage=[],
+                data={"ok": True},
+                artifacts={},
+                git_commit=None,
+                invocation_id=f"inv-{key}",
+                session_id=f"sess-{key}",
+            )
+        dec = Decision.coerce(out["decision"])
+        assert dec.targets == ("coder[a]", "coder[b]")
+        apply_unified_decision(
+            store,
+            run_id="r1",
+            decision_key="rev:1",
+            source_kind="review",
+            reviewer_ticket_id="dev/code_review",
+            decision=dec,
+            allowed_target_ids=["dev/coder[a]", "dev/coder[b]"],
+        )
+        t_a = store.get_ticket("r1", "dev/coder[a]")
+        t_b = store.get_ticket("r1", "dev/coder[b]")
+        assert t_a is not None and t_b is not None
+        assert t_a["state"] == "pending" and t_b["state"] == "pending"
+        assert t_a["rework_feedback"] and "fix both units" in json.dumps(t_a["rework_feedback"])
+        assert t_b["rework_feedback"] and "fix both units" in json.dumps(t_b["rework_feedback"])
+    finally:
+        eng.close()
+
+
+def test_phase1_d6_d7_anthropic_protocol_refusal_thinking_compaction_and_truncation(tmp_path: Path) -> None:
+    from dispatcher_sdk.agents._context import compact_messages_for_budget
+    from dispatcher_sdk.agents._sse_protocol import to_anthropic_messages
+    from dispatcher_sdk.core.errors import AdapterError
+
+    seen_bodies: list[dict[str, Any]] = []
+    scenario = {"mode": "thinking_sse", "calls": 0}
+
+    class _AnthropicD6Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            scenario["calls"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            seen_bodies.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if scenario["mode"] == "refusal":
+                events = [
+                    {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
+                    {"type": "message_delta", "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 0}},
+                    {"type": "message_stop"},
+                ]
+            else:
+                events = [
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "usage": {
+                                "input_tokens": 20,
+                                "cache_creation_input_tokens": 150,
+                                "cache_read_input_tokens": 300,
+                            }
+                        },
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Step 1. "}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-abc"}},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "enc-xyz"}},
+                    {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Final answer"}},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 42}},
+                    {"type": "message_stop"},
+                ]
+            payload = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+            self.wfile.write(payload.encode("utf-8"))
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicD6Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        client = StdlibSSEClient(
+            base_url=f"http://127.0.0.1:{srv.server_port}",
+            api_key="ant-key",
+            max_retries=4,
+            retry_base_delay=0.01,
+        )
+        resp = client.complete_turn(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "solve"}],
+            [
+                {"name": "t1", "description": "first", "parameters": {"type": "object"}},
+                {"name": "t2", "description": "second", "parameters": {"type": "object"}},
+            ],
+            model="anthropic/claude-opus-4-6",
+            reasoning="xhigh",
+        )
+        sent = seen_bodies[-1]
+        assert sent["system"] == [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]
+        assert "cache_control" not in sent["tools"][0]
+        assert sent["tools"][1]["cache_control"] == {"type": "ephemeral"}
+        assert sent["thinking"] == {"type": "adaptive"}
+        assert sent["output_config"] == {"effort": "max"}
+        assert resp.cache_creation_input_tokens == 150
+        assert resp.cache_read_input_tokens == 300
+        assert resp.reasoning_content == "Step 1. "
+        assert resp.thinking_blocks == [
+            {"type": "thinking", "thinking": "Step 1. ", "signature": "sig-abc"},
+            {"type": "redacted_thinking", "data": "enc-xyz"},
+        ]
+
+        # Round-trip thinking_blocks & tool_result is_error in to_anthropic_messages
+        _, conv = to_anthropic_messages(
+            [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": "calling tool",
+                    "thinking_blocks": resp.thinking_blocks,
+                    "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "t1", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "tc1", "content": "failed!", "is_error": True},
+            ]
+        )
+        assert conv[1]["content"][0] == {"type": "thinking", "thinking": "Step 1. ", "signature": "sig-abc"}
+        assert conv[1]["content"][1] == {"type": "redacted_thinking", "data": "enc-xyz"}
+        assert conv[1]["content"][2] == {"type": "text", "text": "calling tool"}
+        assert conv[1]["content"][3]["type"] == "tool_use"
+        assert conv[2]["content"][0]["is_error"] is True
+
+        # Refusal fails immediately without retry storm
+        scenario["mode"] = "refusal"
+        scenario["calls"] = 0
+        with pytest.raises(AdapterError) as exc_info:
+            client.complete_turn([{"role": "user", "content": "refuse"}], [], model="anthropic/claude-opus-4-6")
+        assert exc_info.value.code == "llm_refusal"
+        assert scenario["calls"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # D7: compact_messages_for_budget protects retained recent turns carrying thinking_blocks
+    signed_tb = [{"type": "thinking", "thinking": "secret signed reasoning", "signature": "sig-keep"}]
+    msgs_to_compact: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "init"},
+        {"role": "assistant", "content": "old " * 800, "reasoning_content": "old rc " * 800},
+        {"role": "user", "content": "old followup " * 800},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "secret signed reasoning",
+            "thinking_blocks": signed_tb,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "user", "content": "next"},
+    ]
+    compacted, did = compact_messages_for_budget(msgs_to_compact, max_input_tokens=1500, reserved_tokens=200)
+    assert did is True
+    signed_msgs = [m for m in compacted if m.get("thinking_blocks")]
+    assert len(signed_msgs) == 1
+    assert signed_msgs[0]["thinking_blocks"] == signed_tb
+    assert signed_msgs[0]["content"] == ""
+
+    # D6.4 + D7.1: BashHarness preserves messages[0] across session reuse, never leaks reasoning_content into
+    # assistant content, records tool is_error, continues boundedly on truncation, and raises AdapterError when stuck
+    class _StuckEmptyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete_turn(self, messages: Any, tools: Any, **kw: Any) -> ModelTurnResponse:
+            self.calls += 1
+            return ModelTurnResponse(text="", reasoning_content="hidden chain of thought", stop_reason="max_tokens")
+
+    stuck_client = _StuckEmptyClient()
+    spec_stuck = ApplicationSpec({"coder": {"runtime": {"name": "bash", "model": "openai/m"}}})
+    with AgentApp(spec_stuck, state_dir=tmp_path / "st_stuck", model_client=stuck_client) as app:
+        inv = app.invoke("coder", "do task")
+        with pytest.raises(AgentExecutionError):
+            inv.wait(timeout=10.0)
+        assert stuck_client.calls == 3  # 1 initial + 2 bounded continuation nudges -> AdapterError
+        row = app.get_invocation(inv.invocation_id)
+        assert row is not None and row["state"] == "failed"
+        assert (row.get("error") or {}).get("code") == "max_tokens_truncated"
+
+
+def test_phase3_build_tool_specs_hides_empty_access_coordination_tools(tmp_path: Path) -> None:
+    from dispatcher_sdk.agents._bash_session import _build_tool_specs
+    from dispatcher_sdk.agents.ports import RuntimeRequest
+
+    empty_access = {"invoke": [], "send": [], "read_artifacts": [], "cancel": [], "resume": []}
+    req_empty = RuntimeRequest(
+        invocation_id="inv-empty",
+        agent="coder",
+        config={"tools": {"shell": False}, "files": {"mode": "tools", "read": ["."]}, "access": empty_access},
+        prompt="sys",
+        input={"unit": "u1"},
+        workspace=tmp_path,
+        state_dir=tmp_path / "st",
+        session_id=None,
+        deadline=None,
+        metadata={},
+    )
+    names_empty = {spec["name"] for spec in _build_tool_specs(req_empty)}
+    assert not (names_empty & {"agent_call", "agent_send", "agent_wait", "agent_cancel"})
+
+    req_explicit_false = RuntimeRequest(
+        invocation_id="inv-false",
+        agent="coder",
+        config={"tools": {"shell": False}, "files": {"mode": "tools", "read": ["."]}, "access": empty_access},
+        prompt="sys",
+        input={"unit": "u1"},
+        workspace=tmp_path,
+        state_dir=tmp_path / "st",
+        session_id=None,
+        deadline=None,
+        metadata={"allow_coordination": False},
+    )
+    names_false = {spec["name"] for spec in _build_tool_specs(req_explicit_false)}
+    assert not (names_false & {"agent_call", "agent_send", "agent_wait", "agent_cancel"})
+
+    req_with_send = RuntimeRequest(
+        invocation_id="inv-send",
+        agent="coder",
+        config={"tools": {"shell": False}, "access": {**empty_access, "send": ["helper"]}},
+        prompt="sys",
+        input={"unit": "u1"},
+        workspace=tmp_path,
+        state_dir=tmp_path / "st",
+        session_id=None,
+        deadline=None,
+        metadata={},
+    )
+    names_send = {spec["name"] for spec in _build_tool_specs(req_with_send)}
+    assert {"agent_call", "agent_send", "agent_wait", "agent_cancel"} <= names_send
+
+    req_with_meta = RuntimeRequest(
+        invocation_id="inv-meta",
+        agent="coder",
+        config={"tools": {"shell": False}, "access": empty_access},
+        prompt="sys",
+        input={"unit": "u1"},
+        workspace=tmp_path,
+        state_dir=tmp_path / "st",
+        session_id=None,
+        deadline=None,
+        metadata={"allow_coordination": True},
+    )
+    names_meta = {spec["name"] for spec in _build_tool_specs(req_with_meta)}
+    assert {"agent_call", "agent_send", "agent_wait", "agent_cancel"} <= names_meta
+
+
+def test_phase3_supervisor_fault_reworks_do_not_inflate_review_stagnant_rounds(tmp_path: Path) -> None:
+    from dispatcher_sdk.workflows import Decision, StepContext, SupervisionPolicy, WorkflowContext, WorkflowEngine, step, workflow
+
+    work_rev_seen: list[int] = []
+    build_attempts = {"n": 0}
+    review_attempts = {"n": 0}
+    stagnant_before_review: list[int] = []
+
+    @step(name="work_p3", reworkable=True)
+    def work_p3(ctx: StepContext) -> dict[str, Any]:
+        work_rev_seen.append(ctx.rev)
+        return {"rev": ctx.rev}
+
+    @step(name="build_p3")
+    def build_p3(ctx: StepContext, work_snap: Any) -> dict[str, Any]:
+        del ctx, work_snap
+        build_attempts["n"] += 1
+        if build_attempts["n"] <= 3:
+            raise RuntimeError(f"compile_failed attempt #{build_attempts['n']}")
+        return {"passed": True}
+
+    def sup_p3(incident: dict[str, Any]) -> Decision:
+        allowed = incident["allowed_rework_targets"]
+        return Decision.rework(allowed[0]["ticket_id"], instructions="fix compile error")
+
+    @step(name="rev_p3")
+    def rev_p3(ctx: StepContext, build_snap: Any) -> Decision:
+        del build_snap
+        loop_row = eng.store.get_or_create_loop("r-p3-stag", "root/converge:loop_p3")
+        stagnant_before_review.append(int(loop_row.get("stagnant_rounds") or 0))
+        review_attempts["n"] += 1
+        if review_attempts["n"] == 1:
+            allowed = list((ctx.decision_context or {}).get("allowed_rework_targets") or ())
+            return Decision.rework(allowed[0]["ticket_id"], instructions="one small polish after compile passed")
+        return Decision.ok("verified")
+
+    @workflow(name="p3_stag_wf", supervision=SupervisionPolicy(supervisor=sup_p3, max_retries=4))
+    async def p3_stag_wf(ctx: WorkflowContext) -> dict[str, Any]:
+        w = work_p3()
+        for turn in ctx.converge("loop_p3", max_rounds=8, max_stagnant_rounds=2):
+            ws = await w
+            bs = await build_p3(ws)
+            if await turn.decide(rev_p3, build_snap=bs):
+                return {"work_revs": list(work_rev_seen), "build": bs.data}
+        raise RuntimeError("unreachable")
+
+    eng = WorkflowEngine(tmp_path / "wf_p3", enable_dbos=False)
+    try:
+        res = eng.run(p3_stag_wf, run_id="r-p3-stag", raise_on_park=False)
+        assert res.status == "succeeded", f"status={res.status} error={res.error} parked={res.parked_report}"
+        assert stagnant_before_review == [0, 1]
+        assert build_attempts["n"] == 5
+        assert review_attempts["n"] == 2
+        assert work_rev_seen == [1, 2, 3, 4, 5]
+    finally:
+        eng.close()
+
+
+def test_get_or_create_loop_persists_raised_max_rounds_for_supervisor_rework(tmp_path: Path) -> None:
+    from dispatcher_sdk.workflows import Decision, StepContext, SupervisionPolicy, WorkflowContext, WorkflowEngine, step, workflow
+
+    cap_box = {"max_rounds": 2}
+    gate_calls = {"n": 0}
+
+    @step(name="work_cap", reworkable=True)
+    def work_cap(ctx: StepContext) -> dict[str, Any]:
+        return {"rev": ctx.rev}
+
+    @step(name="gate_cap")
+    def gate_cap(ctx: StepContext, w_snap: Any) -> dict[str, Any]:
+        del ctx, w_snap
+        gate_calls["n"] += 1
+        if gate_calls["n"] <= 2:
+            raise RuntimeError(f"gate fail #{gate_calls['n']}")
+        return {"ok": True}
+
+    @step(name="rev_cap")
+    def rev_cap(ctx: StepContext, g_snap: Any) -> Decision:
+        del ctx, g_snap
+        return Decision.ok("done")
+
+    def sup_cap(incident: dict[str, Any]) -> Decision:
+        if gate_calls["n"] == 1:
+            return Decision.rework(incident["allowed_rework_targets"][0]["ticket_id"], instructions="fix 1")
+        if cap_box["max_rounds"] == 2:
+            return Decision.escalate("pause at round 2 before raising cap")
+        return Decision.rework(incident["allowed_rework_targets"][0]["ticket_id"], instructions="fix 2 under raised cap")
+
+    @workflow(name="cap_raise_wf", supervision=SupervisionPolicy(supervisor=sup_cap, max_retries=4))
+    async def cap_raise_wf(ctx: WorkflowContext) -> dict[str, Any]:
+        w = work_cap()
+        for turn in ctx.converge("loop_cap", max_rounds=cap_box["max_rounds"], max_stagnant_rounds=2):
+            ws = await w
+            gs = await gate_cap(ws)
+            if await turn.decide(rev_cap, g_snap=gs):
+                return {"rev": ws.data["rev"]}
+        raise RuntimeError("unreachable")
+
+    eng = WorkflowEngine(tmp_path / "wf_cap", enable_dbos=False)
+    try:
+        r1 = eng.run(cap_raise_wf, run_id="r-cap-1", raise_on_park=False)
+        assert r1.status == "parked_action_required"
+        assert eng.store.get_or_create_loop("r-cap-1", "root/converge:loop_cap")["max_rounds"] == 2
+
+        cap_box["max_rounds"] = 5
+        eng.reopen_run("r-cap-1", reason="raise converge max_rounds to 5")
+        r2 = eng.run(cap_raise_wf, run_id="r-cap-1", raise_on_park=False)
+        assert r2.status == "succeeded", f"status={r2.status} error={r2.error} parked={r2.parked_report}"
+        assert eng.store.get_or_create_loop("r-cap-1", "root/converge:loop_cap")["max_rounds"] == 5
+    finally:
+        eng.close()
+
+
 

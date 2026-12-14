@@ -78,7 +78,7 @@ _DEFAULTS: dict[str, Any] = {
     "runtime": {"name": "bash", "model": None, "reasoning": None, "fallbacks": []},
     "lifetime": "task", "instance": {"mode": "per_task", "key": None},
     "trigger": {"mode": "inputs_ready", "events": [], "interval_seconds": None, "cron": None, "session_key": None},
-    "session": {"mode": "problem", "key": None}, "session_mode": None,
+    "session": {"mode": "problem", "key": None, "max_rounds": 6, "max_bytes": 650_000, "max_messages": 240}, "session_mode": None,
     "mailbox": {"capacity": 100, "policy": "queue"},
     "concurrency": {"application": 4, "agent": None, "session": 1},
     "resources": {"memory": {"capacity_bytes": None, "reservation_bytes": None}},
@@ -90,6 +90,7 @@ _DEFAULTS: dict[str, Any] = {
     "input": {"schema": None}, "output": {"required": [], "declared": {}, "schema": None},
     "consumed_artifacts": {}, "produces_git_commit": False, "requires_git_commit": False,
     "writable_paths": None, "forbidden_paths": [], "ignored_paths": [], "reworkable": True, "cache_mounts": [],
+    "sync_settled_peers_on_rework": False, "rework_conflict_policy": "auto_by_cause",
     "budget": {"seconds": 3600, "agent_calls": 64, "model_turns": 128, "tokens": None, "call_depth": 8},
     "recovery": {"technical_retries": 0, "cancel_grace_seconds": 2, "rework": None},
     "supervision": {"enabled": False, "interval_seconds": None, "metrics": [], "diagnostic_agent": None, "actions": []},
@@ -109,11 +110,13 @@ _NULLABLE_STR = {
     "supervision.diagnostic_agent", "trigger.cron", "trigger.session_key",
 }
 _NULLABLE_INT = {
+    "session.max_rounds", "session.max_bytes", "session.max_messages",
     "concurrency.agent", "resources.memory.capacity_bytes", "resources.memory.reservation_bytes",
     "budget.tokens", "budget.agent_calls", "budget.model_turns", "supervision.interval_seconds",
     "trigger.interval_seconds",
 }
 _ENUMS = {
+    "rework_conflict_policy": {"auto_by_cause", "prefer_self", "prefer_upstream", "fail"},
     "lifetime": {"task", "service"},
     "instance.mode": {"per_task", "fixed", "keyed"},
     "trigger.mode": {"inputs_ready", "call", "message", "schedule", "state"},

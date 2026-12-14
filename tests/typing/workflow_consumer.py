@@ -10,14 +10,19 @@ from dispatcher_sdk import (
     CircuitBreakerPolicy,
     ConvergeTurn,
     Decision,
+    DurableCounter,
+    DurableVar,
     ExecResult,
     GitCommitRef,
+    ReviewVerdict,
     Role,
     Snapshot,
+    SnapshotBatch,
     StepContext,
     SupervisionPolicy,
     TestrunResult,
     Ticket,
+    TicketFaultError,
     WorkflowContext,
     WorkflowEngine,
     WorkflowRun,
@@ -61,12 +66,29 @@ async def main_workflow(ctx: WorkflowContext, req: dict[str, Any]) -> dict[str, 
     arch_t: Ticket[dict[str, Any]] = architect(req)
     arch_s: Snapshot[dict[str, Any]] = await arch_t
     sub_t: Ticket[dict[str, Any]] = inner_sub(arch_s)
-    for turn in ctx.converge("main", max_rounds=3):
-        sub_s: Snapshot[dict[str, Any]] = await sub_t
-        built_t: Ticket[dict[str, Any]] = run_build(sub_s)
-        built_s: Snapshot[dict[str, Any]] = await built_t
-        if await turn.decide(reviewer, built_s):
+    faults: DurableCounter = ctx.counter("faults", reset_on_reopen=True)
+    notes: DurableVar[list[str]] = ctx.var("notes", [])
+    for turn in ctx.converge("main", inline_faults=True):
+        batch: SnapshotBatch[dict[str, Any]] = await ctx.all([sub_t])
+        if not batch.ok:
+            faults += 1
+            if faults > 3:
+                await turn.park("batch failed", fault=batch.fault)
+            await turn.dispatch_fault(batch.fault)
+        built_s: Snapshot[dict[str, Any]] = await run_build(batch[0])
+        if not built_s.ok:
+            faults += 1
+            flt: TicketFaultError | None = built_s.fault
+            _n = list(notes.get())
+            _n.append(str(flt))
+            notes.set(_n)
+            await turn.dispatch_fault(flt)
+        verdict: ReviewVerdict = await turn.review(reviewer, built_s)
+        if verdict.fault is not None:
+            await turn.dispatch_fault(verdict.fault)
+        if verdict.ok and await turn.apply(verdict):
             break
+        await turn.apply(verdict)
     gc: GitCommitRef | None = arch_s.git_commit
     return {"sha": gc.head_sha if gc else None}
 

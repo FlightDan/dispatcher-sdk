@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0.dev2
+
+- **Inline Fault DSL Sugar & Declarative Workflow Policies**:
+  - Add flat `await` + `if snap.fault:` (`if not snap.ok:`) inline branch-fault capture via `ctx.converge(..., inline_faults=True)` and `with ctx.inline_faults():`, surfacing `TicketFaultError` on `Snapshot.fault` / `SnapshotBatch.fault` / `ReviewVerdict.fault`.
+  - Add replay-safe transactional `DurableCounter` (`ctx.counter(...)`, `+=` / numeric comparisons) and `DurableVar` (`ctx.var(...)`), plus composable `turn.review(...)`, `turn.supervise(...)`, `turn.apply(...)`, `turn.dispatch_fault(...)`, and `turn.park(...)` control primitives.
+  - Decouple workflow policies into declarative role/engine parameters (`rework_conflict_policy`, `sync_settled_peers_on_rework`, `ArtifactDecl(handoff_on_rework=..., handoff_max_chars=...)`, bounded `session.{max_rounds,max_bytes,max_messages}` rollover, `reopen_run(..., max_rounds_delta=..., release_waits=...)`), and record per-turn token breakdowns (`input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `reasoning_tokens`).
+- **Side-Effect Reconciliation & Recovery Protocol**:
+  - Export `RecoveryOperation`, `RecoveryOutcome`, `RetryAuthorization`, `Reconciler`, `AgentRecoveryPolicy`, and `current_operation_key` from `dispatcher_sdk`, and wire unified reconciliation callbacks across `AgentApp`, `open_agents`, and `WorkflowEngine` (`resolve_native`, `resolve_effect`, `reconcile_startup`).
+  - Persist full `RuntimeResult` durable native receipts (with private immutable overflow files above 8 KiB) across `HeadlessCLIAdapter`, `OpenCodeAdapter` (`Idempotency-Key`), and direct workflow adapters (`DISPATCHER_OPERATION_KEY`), and commit pre-invocation `ctx.effect()` ownership claims (`F01`, `F03`, `F04`).
+- **Concurrency, Ownership & Dual-Backend Hardening**:
+  - Freeze run cancellation targets across reopen epochs before signaling (`F02`), preserve active invocation ownership during workflow driver takeover (`F05`, `InvocationCleanupPending`), serialize budget metering/commits with row locks (`F06`), and fence `session_turns` generations across multi-process workers (`F07`).
+  - Add persistent CAS `BlobCatalog` publication pins with online/offline GC locking (`F08`), atomic `replace_pending` outbox events (`F09`), transactional message claim/ack tokens (`F10`), private-ref Git fetch pinning (`F11`), exclusive repository-ID and `.AgentAppinfo` marker publication (`F12`, `F15`), `application_key`-scoped DBOS dispatch domains (`F13`), and PostgreSQL advisory-locked empty-mailbox admission (`F14`).
+- **Dependency Consolidation & Triad / ModPort Fixes**:
+  - Consolidate runtime dependencies (`click`, `croniter`, `pathspec`, `cloudpickle`, `tblib`), SQLAlchemy bounded JSON/text `TypeDecorator` columns, `graphlib` cycle checks, isolated step exception serialization, unified convergence decisions, escalation audit trails, selective rework targets, and bare-Git overlay materialization.
+  - Add unified verification runner (`scripts/run_test_suite.py`) and dual-backend SQLite/PostgreSQL concurrency, fault-injection, and stateful invariant (`I1`–`I5`) test suites.
+
 ## 0.9.0.dev1
 
 - **Security & Confinement Hardening**:

@@ -125,7 +125,9 @@ def _deliver_pending(app: AgentApp, source_invocation_id: str | None = None) -> 
     if app._triggers_paused or app._closed:
         return False
     outbox = state_trigger_outbox
-    stmt = sa.select(outbox).where(outbox.c.state == "pending")
+    stmt = sa.select(outbox).join(sdk_invocations, sdk_invocations.c.invocation_id == outbox.c.source_invocation_id).where(
+        outbox.c.state == "pending", sdk_invocations.c.application_key == app.application_key,
+    )
     if source_invocation_id is not None:
         stmt = stmt.where(outbox.c.source_invocation_id == source_invocation_id)
     with app.db.connect() as conn:

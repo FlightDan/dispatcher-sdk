@@ -60,7 +60,6 @@ class BudgetLedger:
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
-        self._lock = threading.RLock()
 
     @contextmanager
     def _tx(self, conn: sa.Connection | None) -> Iterator[sa.Connection]:
@@ -89,7 +88,7 @@ class BudgetLedger:
         allow_zero_limits: bool = False,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else now
-        with self._tx(conn) as tx, self._lock:
+        with self._tx(conn) as tx:
             ex_stmt = sa.select(sdk_budgets).where(sdk_budgets.c.scope_id == scope_id)
             if tx.dialect.name == "postgresql":
                 ex_stmt = ex_stmt.with_for_update()
@@ -167,6 +166,14 @@ class BudgetLedger:
             winner = tx.execute(ex_stmt).mappings().one()
             return self._decode_row(winner)
 
+    _TOKEN_BREAKDOWN_KEYS = (
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "reasoning_tokens",
+    )
+
     def charge(
         self,
         scope_id: str,
@@ -174,17 +181,32 @@ class BudgetLedger:
         agent_calls: int = 0,
         model_turns: int = 0,
         tokens: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        record_actual_on_exceed: bool = False,
         now: float | None = None,
         conn: sa.Connection | None = None,
     ) -> dict[str, Any]:
         """Atomically charge usage up the entire ancestor chain, raising BudgetError if any limit is exceeded."""
         ts = time.time() if now is None else now
         deltas = {"agent_calls": int(agent_calls), "model_turns": int(model_turns), "tokens": int(tokens)}
-        for k, v in deltas.items():
+        breakdown_deltas = {
+            "input_tokens": int(input_tokens),
+            "output_tokens": int(output_tokens),
+            "cache_creation_input_tokens": int(cache_creation_input_tokens),
+            "cache_read_input_tokens": int(cache_read_input_tokens),
+            "reasoning_tokens": int(reasoning_tokens),
+        }
+        for k, v in (*deltas.items(), *breakdown_deltas.items()):
             if v < 0:
                 raise ValueError(f"negative budget delta for {k}: {v}")
+        has_breakdown = any(breakdown_deltas.values())
 
-        with self._tx(conn) as tx, self._lock:
+        exceeded_error: BudgetError | None = None
+        with self._tx(conn) as tx:
             chain: list[dict[str, Any]] = []
             cur_id: str | None = scope_id
             while cur_id is not None:
@@ -202,29 +224,42 @@ class BudgetLedger:
                 used = item["used"]
                 deadline = lim.get("deadline")
                 if deadline is not None and ts >= float(deadline):
-                    raise BudgetError("execution budget deadline exceeded", code="budget_deadline_expired")
+                    exceeded_error = BudgetError("execution budget deadline exceeded", code="budget_deadline_expired")
+                    break
                 for key, delta in deltas.items():
                     if delta <= 0:
                         continue
                     cap = lim.get(key)
                     if cap is not None and int(used.get(key, 0)) + delta > int(cap):
-                        raise BudgetError(
+                        exceeded_error = BudgetError(
                             f"{key} budget exceeded in scope {item['scope_id']!r}: "
                             f"{int(used.get(key, 0)) + delta} > {cap}",
                             code=f"budget_{key}_exhausted",
                         )
+                        break
+                if exceeded_error is not None:
+                    break
+
+            if exceeded_error is not None and not record_actual_on_exceed:
+                raise exceeded_error
 
             for item in chain:
                 used = dict(item["used"])
                 for key, delta in deltas.items():
                     used[key] = int(used.get(key, 0)) + delta
+                if has_breakdown or any(k in used for k in self._TOKEN_BREAKDOWN_KEYS):
+                    for key, delta in breakdown_deltas.items():
+                        used[key] = int(used.get(key, 0)) + delta
                 tx.execute(
                     sa.update(sdk_budgets)
                     .where(sdk_budgets.c.scope_id == item["scope_id"])
                     .values(used_json=used, updated_at=ts)
                 )
                 item["used"] = used
-            return chain[0]
+            res_scope = chain[0]
+        if exceeded_error is not None:
+            raise exceeded_error
+        return res_scope
 
     def refund(
         self,
@@ -233,18 +268,30 @@ class BudgetLedger:
         agent_calls: int = 0,
         model_turns: int = 0,
         tokens: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        reasoning_tokens: int = 0,
         now: float | None = None,
         conn: sa.Connection | None = None,
     ) -> None:
         """Atomically refund previously charged usage deltas up the ancestor chain."""
         ts = time.time() if now is None else now
         deltas = {"agent_calls": int(agent_calls), "model_turns": int(model_turns), "tokens": int(tokens)}
-        for k, v in deltas.items():
+        breakdown_deltas = {
+            "input_tokens": int(input_tokens),
+            "output_tokens": int(output_tokens),
+            "cache_creation_input_tokens": int(cache_creation_input_tokens),
+            "cache_read_input_tokens": int(cache_read_input_tokens),
+            "reasoning_tokens": int(reasoning_tokens),
+        }
+        for k, v in (*deltas.items(), *breakdown_deltas.items()):
             if v < 0:
                 raise ValueError(f"negative budget refund delta for {k}: {v}")
-        if not any(deltas.values()):
+        if not any(deltas.values()) and not any(breakdown_deltas.values()):
             return
-        with self._tx(conn) as tx, self._lock:
+        with self._tx(conn) as tx:
             chain: list[dict[str, Any]] = []
             cur_id: str | None = scope_id
             while cur_id is not None:
@@ -260,6 +307,9 @@ class BudgetLedger:
                 used = dict(item["used"])
                 for key, delta in deltas.items():
                     used[key] = max(0, int(used.get(key, 0)) - delta)
+                for key, delta in breakdown_deltas.items():
+                    if delta > 0 and key in used:
+                        used[key] = max(0, int(used.get(key, 0)) - delta)
                 tx.execute(
                     sa.update(sdk_budgets)
                     .where(sdk_budgets.c.scope_id == item["scope_id"])

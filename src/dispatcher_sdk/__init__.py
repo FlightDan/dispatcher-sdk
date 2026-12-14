@@ -1,4 +1,4 @@
-"""dispatcher-sdk 0.9.0.dev1 cleanroom public API surface."""
+"""dispatcher-sdk 0.9.0.dev2 cleanroom public API surface."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from .agents.preflight import DiagnosticItem, PreflightError, preflight_agents
     from .agents.spec import AgentConfigurationError, AgentSpec, ApplicationSpec
     from .config import DatabaseTarget, normalize_database_url, resolve_database_target
+    from .recovery import AgentRecoveryPolicy, Reconciler, RecoveryOperation, RecoveryOutcome, RetryAuthorization, current_operation_key
     from .core.budget import BudgetSpec
     from .core.db import DatabaseManager
     from .core.errors import (
@@ -66,6 +67,13 @@ if TYPE_CHECKING:
         workflow,
     )
     from .workflows._triad_codec import Ticket
+    from .workflows._turn_control import ReviewVerdict
+    from .workflows._user_state import (
+        DurableCounter,
+        DurableVar,
+        SnapshotBatch,
+        TicketFaultError,
+    )
     from .workflows._runtime_bridge import EphemeralWorkspaceAdapter
     from .workflows.contracts import (
         ArtifactDecl,
@@ -137,6 +145,12 @@ _LAZY_EXPORTS: dict[str, str] = {
     "normalize_database_url": ".config",
     "resolve_database_target": ".config",
     "BudgetSpec": ".core.budget",
+    "AgentRecoveryPolicy": ".recovery",
+    "RetryAuthorization": ".recovery",
+    "current_operation_key": ".recovery",
+    "Reconciler": ".recovery",
+    "RecoveryOperation": ".recovery",
+    "RecoveryOutcome": ".recovery",
     "DatabaseManager": ".core.db",
     "AdapterError": ".core.errors",
     "AdapterUnavailableError": ".core.errors",
@@ -163,6 +177,11 @@ _LAZY_EXPORTS: dict[str, str] = {
     "StepHandle": ".workflows._dsl_core",
     "SubworkflowDefinition": ".workflows._dsl_core",
     "Ticket": ".workflows._triad_codec",
+    "DurableCounter": ".workflows._user_state",
+    "DurableVar": ".workflows._user_state",
+    "ReviewVerdict": ".workflows._turn_control",
+    "SnapshotBatch": ".workflows._user_state",
+    "TicketFaultError": ".workflows._user_state",
     "WorkflowContext": ".workflows._dsl",
     "WorkflowDefinition": ".workflows._dsl_core",
     "step": ".workflows._dsl_core",
@@ -255,6 +274,8 @@ __all__ = [
     "Decision",
     "DirtyWorkspaceError",
     "DispatcherError",
+    "DurableCounter",
+    "DurableVar",
     "EphemeralWorkspaceAdapter",
     "ExecResult",
     "GitCommitRef",
@@ -274,6 +295,7 @@ __all__ = [
     "DiagnosticItem",
     "PreflightError",
     "RecoveryRequiredError",
+    "ReviewVerdict",
     "Role",
     "RuntimeCapabilities",
     "RuntimeRequest",
@@ -281,6 +303,7 @@ __all__ = [
     "SandboxSpec",
     "SchemaValidationError",
     "Snapshot",
+    "SnapshotBatch",
     "StdlibSSEClient",
     "StepContext",
     "StepHandle",
@@ -291,6 +314,7 @@ __all__ = [
     "TestrunDiagnostic",
     "TestrunResult",
     "Ticket",
+    "TicketFaultError",
     "ToolCallRequest",
     "TriadBoundaryError",
     "UndeclaredArtifactError",

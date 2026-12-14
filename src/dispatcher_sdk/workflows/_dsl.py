@@ -2,44 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
-from typing import Any
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any, NoReturn, TypeVar, overload
 
 from ..core.errors import digest
 from ._definitions import definitions_for
 from ._dsl_core import (
-    BoundRole,
-    BoundStep,
-    Role,
-    StepContext,
-    StepHandle,
-    SubworkflowDefinition,
-    WorkflowDefinition,
-    step,
-    subworkflow,
-    workflow,
+    BoundRole, BoundStep, Role, StepContext, StepHandle,
+    SubworkflowDefinition, WorkflowDefinition, step, subworkflow, workflow,
 )
 from ._triad_codec import (
-    _ACTIVE_CTX,
-    Ticket,
-    _collect_artifacts,
-    _collect_git_commits,
-    _encode_subworkflow_output,
-    _extract_tickets_and_encode,
-    _materialize_runtime_inputs,
-    _run_awaitable_sync,
-    _SuspendWorkflow,
-    _unwrap_for_input_schema,
+    _ACTIVE_CTX, Ticket, _collect_artifacts, _collect_git_commits,
+    _encode_subworkflow_output, _extract_tickets_and_encode, _materialize_runtime_inputs,
+    _run_awaitable_sync, _SuspendWorkflow, _unwrap_for_input_schema,
+)
+from ._turn_control import (
+    ReviewVerdict,
+    apply_decision,
+    dispatch_fault,
+    park_workflow,
+    review_turn,
+    supervise_fault,
+)
+from ._user_state import (
+    DurableCounter, DurableVar, SnapshotBatch, TicketFaultError,
+    resolve_single_ticket, resolve_ticket_batch,
 )
 from .contracts import (
-    CircuitBreakerPolicy,
-    CircuitBreakerTrippedError,
-    ContractError,
-    Decision,
-    Snapshot,
-    validate_schema,
+    CircuitBreakerPolicy, CircuitBreakerTrippedError, ContractError, Decision,
+    Snapshot, validate_schema,
 )
-from .convergence import apply_unified_decision, collect_reachable_rework_targets
+
+T = TypeVar("T")
 
 
 class ConvergeTurn:
@@ -67,6 +62,57 @@ class ConvergeTurn:
         self._had_non_ok = False
         self._last_inputs_digest: str | None = None
 
+    async def review(
+        self,
+        reviewer: Role | BoundRole | StepHandle | BoundStep,
+        *args: Any,
+        allow_rework: bool = True,
+        allow_audit: bool | None = None,
+        progress_metric: float | int | None = None,
+        **kwargs: Any,
+    ) -> ReviewVerdict:
+        """Spawn/resolve reviewer ticket and return its ReviewVerdict without auto-applying."""
+        return review_turn(
+            self,
+            reviewer,
+            *args,
+            allow_rework=allow_rework,
+            allow_audit=allow_audit,
+            progress_metric=progress_metric,
+            **kwargs,
+        )
+
+    async def supervise(self, fault: TicketFaultError | None, *, supervisor: Any = None) -> Decision:
+        """Invoke branch-fault supervision on an inline ``TicketFaultError`` and return its Decision."""
+        return supervise_fault(self._ctx, fault, supervisor=supervisor, loop_key=self.loop_key)
+
+    async def apply(self, decision: ReviewVerdict | Decision, *, fault: TicketFaultError | None = None) -> bool:
+        """Atomically commit pending state mutations and apply a ReviewVerdict or supervisor Decision."""
+        return apply_decision(self._ctx, decision, fault=fault, turn=self)
+
+    async def dispatch_fault(self, fault: TicketFaultError | None, *, supervisor: Any = None) -> NoReturn:
+        """Supervise an inline fault and atomically apply the resulting recovery Decision."""
+        dispatch_fault(self._ctx, fault, supervisor=supervisor, turn=self)
+
+    async def park(
+        self,
+        reason: str,
+        *,
+        report: Mapping[str, Any] | None = None,
+        decision: ReviewVerdict | Decision | None = None,
+        fault: TicketFaultError | None = None,
+    ) -> NoReturn:
+        """Atomically commit state mutations, park the workflow as action-required, and suspend."""
+        park_workflow(
+            self._ctx,
+            reason,
+            report=report,
+            loop_key=self.loop_key,
+            round_num=self.round,
+            decision=decision,
+            fault=fault,
+        )
+
     async def decide(
         self,
         reviewer: Role | BoundRole | StepHandle | BoundStep,
@@ -75,176 +121,8 @@ class ConvergeTurn:
         **kwargs: Any,
     ) -> bool:
         """Execute/await reviewer decision with auto-derived reachable rework targets."""
-        if isinstance(reviewer, BoundRole):
-            role_obj: Role | StepHandle = reviewer.role
-            inst_key: str | None = reviewer.instance_key
-        elif isinstance(reviewer, BoundStep):
-            role_obj = reviewer.step_handle
-            inst_key = reviewer.instance_key
-        elif isinstance(reviewer, (Role, StepHandle)):
-            role_obj = reviewer
-            inst_key = None
-        else:
-            raise ContractError(f"turn.decide reviewer must be Role/BoundRole/StepHandle/BoundStep, got {reviewer!r}")
-
-        reviewer_label = f"{role_obj.name}[{inst_key}]" if inst_key is not None else role_obj.name
-        dec_ticket_id = self._ctx._next_ticket_id(role_obj.name, inst_key)
-        expected_base = f"{self.loop_key}/{reviewer_label}"
-        suffix = dec_ticket_id[len(expected_base) :] if dec_ticket_id.startswith(expected_base) else ""
-        lineage: list[tuple[str, int]] = []
-        encoded_args = [_extract_tickets_and_encode(a, lineage=lineage) for a in args]
-        encoded_kwargs = {k: _extract_tickets_and_encode(v, lineage=lineage) for k, v in kwargs.items()}
-        inputs_digest = digest(
-            {
-                "role": role_obj.name,
-                "instance_key": inst_key,
-                "args": encoded_args,
-                "kwargs": encoded_kwargs,
-                "lineage": [[tid, r] for tid, r in lineage],
-            }
-        )
-        self._last_inputs_digest = inputs_digest
-
-        store = self._ctx.engine.store
-        tickets_by_id = {r["ticket_id"]: r for r in store.list_tickets(self._ctx.run_id)}
-        allowed_map = collect_reachable_rework_targets(tickets_by_id, [tid for tid, _ in lineage])
-        allowed_targets = [
-            {
-                "ticket_id": tid,
-                "role": r["role"],
-                "instance_key": r["instance_key"],
-                "selector": f"{r['role']}[{r['instance_key']}]" if r["instance_key"] else r["role"],
-            }
-            for tid, r in allowed_map.items()
-        ]
-
-        base_key = f"{self.loop_key}:r{self.round}:{reviewer_label}{suffix}"
-        decision_key = base_key
-        existing_dec = store.get_decision(self._ctx.run_id, decision_key)
-
-        if existing_dec is not None and existing_dec["applied"] and existing_dec["action"] == "wait":
-            wait_idx = 0
-            while existing_dec is not None and existing_dec["applied"] and existing_dec["action"] == "wait":
-                w_key = existing_dec.get("wait_key")
-                wait_row = store.get_wait(self._ctx.run_id, w_key) if w_key else None
-                if wait_row is None or wait_row["state"] == "open":
-                    self._had_non_ok = True
-                    self._ctx._suspended_in_pass = True
-                    raise _SuspendWorkflow([existing_dec["reviewer_ticket_id"]])
-                wait_idx += 1
-                decision_key = f"{base_key}:w{wait_idx}"
-                existing_dec = store.get_decision(self._ctx.run_id, decision_key)
-
-        if existing_dec is not None and existing_dec["applied"]:
-            if not self.frozen and existing_dec["action"] in ("ok", "waive"):
-                existing_trow = store.get_ticket(self._ctx.run_id, existing_dec["reviewer_ticket_id"])
-                saved_dctx = (existing_trow or {}).get("payload", {}).get("_sdk_decision_context") or {}
-                accepts_waiver_lineage = False
-                if existing_dec["action"] == "waive":
-                    found, expected_lineage = store.get_effect(self._ctx.run_id, f"__waiver_lineage__:{decision_key}")
-                    accepts_waiver_lineage = found and expected_lineage == [[tid, rev] for tid, rev in lineage]
-                if (saved_dctx.get("inputs_digest") is not None
-                    and saved_dctx["inputs_digest"] != inputs_digest and not accepts_waiver_lineage):
-                    self.round = store.reopen_loop(self._ctx.run_id, self.loop_key, force_bump=True)
-                    self.converged = False
-                    decision_key = f"{self.loop_key}:r{self.round}:{reviewer_label}{suffix}"
-                    existing_dec = store.get_decision(self._ctx.run_id, decision_key)
-            if existing_dec is not None and existing_dec["applied"]:
-                if existing_dec["action"] in ("ok", "waive"):
-                    self._had_ok = True
-                    return True
-                self._had_non_ok = True
-                return False
-
-        ticket = self._ctx._spawn_decision_ticket(
-            ticket_id=dec_ticket_id,
-            role_obj=role_obj,
-            instance_key=inst_key,
-            loop_key=self.loop_key,
-            round_num=self.round,
-            max_rounds=self.max_rounds,
-            breaker=self.circuit_breaker,
-            decision_key=decision_key,
-            inputs_digest=inputs_digest,
-            allowed_targets=allowed_targets,
-            lineage=lineage,
-            encoded_args=encoded_args,
-            encoded_kwargs=encoded_kwargs,
-        )
-        snap = self._ctx._resolve_ticket(ticket)
-        dec = Decision.coerce(snap.data)
-        metric = progress_metric if progress_metric is not None else dec.progress_metric
-        if metric is None and self.circuit_breaker is not None and self.circuit_breaker.progress_metric is not None:
-            input_snaps = [
-                self._ctx.engine._hydrate_snapshot(s)
-                for tid, r in lineage
-                if (s := store.get_snapshot(self._ctx.run_id, tid, r)) is not None
-            ]
-            metric = self.circuit_breaker.progress_metric(dec, input_snaps)
-        if metric is not None and dec.progress_metric is None:
-            dec = Decision(
-                action=dec.action,
-                target=dec.target,
-                instructions=dec.instructions,
-                wait_key=dec.wait_key,
-                fallback_data=dec.fallback_data,
-                report=dec.report,
-                reason=dec.reason,
-                progress_metric=metric,
-                data=dec.data,
-            )
-
-        if dec.action == "escalate":
-            from ._escalation_audit import maybe_audit_review_escalation
-
-            dec = maybe_audit_review_escalation(
-                self._ctx.engine,
-                run_id=self._ctx.run_id,
-                ticket_id=ticket.ticket_id,
-                role_name=role_obj.name,
-                instance_key=inst_key,
-                rev=int(ticket.rev),
-                loop_key=self.loop_key,
-                round_num=self.round,
-                max_rounds=self.max_rounds,
-                decision_key=decision_key,
-                dec=dec,
-                allowed_meta=allowed_targets,
-                tickets_by_id=tickets_by_id,
-            )
-
-        try:
-            outcome = apply_unified_decision(
-                store,
-                run_id=self._ctx.run_id,
-                decision_key=decision_key,
-                source_kind="review",
-                reviewer_ticket_id=ticket.ticket_id,
-                decision=dec,
-                allowed_target_ids=allowed_map.keys(),
-                loop_key=self.loop_key,
-                round_num=self.round,
-                breaker=self.circuit_breaker,
-                callables=definitions_for(self._ctx.run_id).callables,
-                mark_converged=False,
-            )
-        except CircuitBreakerTrippedError:
-            self._had_non_ok = True
-            self._ctx._suspended_in_pass = True
-            raise _SuspendWorkflow()
-
-        if outcome.get("replacement_rev") is not None:
-            self._ctx._suspended_in_pass = True
-            self._ctx._needs_immediate_replay = True
-            raise _SuspendWorkflow()
-        if outcome["action"] in ("ok", "waive"):
-            self._had_ok = True
-            return True
-        self._had_non_ok = True
-        self._ctx._suspended_in_pass = True
-        if outcome["action"] == "retry":
-            self._ctx._needs_immediate_replay = True
-        raise _SuspendWorkflow()
+        verdict = await self.review(reviewer, *args, progress_metric=progress_metric, **kwargs)
+        return await self.apply(verdict)
 
 
 class WorkflowContext:
@@ -268,6 +146,69 @@ class WorkflowContext:
         self._suspended_in_pass = False
         self._needs_immediate_replay = False
         self._resolved_lineage: list[tuple[str, int]] = []
+        self._state_overlay: dict[str, Any] = {}
+        self._inline_faults_depth = 0
+        self._reopen_epoch_cache: int | None = None
+
+    @property
+    def reopen_epoch(self) -> int:
+        if self._reopen_epoch_cache is None:
+            self._reopen_epoch_cache = int(self.engine.store.get_reopen_epoch(self.run_id))
+        return self._reopen_epoch_cache
+
+    @overload
+    def var(self, name: str, *, reset_on_reopen: bool = False) -> DurableVar[Any]: ...
+
+    @overload
+    def var(self, name: str, initial: T, *, reset_on_reopen: bool = False) -> DurableVar[T]: ...
+
+    def var(self, name: str, initial: Any = None, *, reset_on_reopen: bool = False) -> DurableVar[Any]:
+        """Declare a replay-safe durable workflow variable backed by transactional ``wf_effects``."""
+        return DurableVar(self, name, initial, reset_on_reopen=reset_on_reopen)
+
+    def counter(self, name: str, initial: int = 0, *, reset_on_reopen: bool = False) -> DurableCounter:
+        """Declare a replay-safe transactional integer counter backed by ``wf_effects``."""
+        return DurableCounter(self, name, initial, reset_on_reopen=reset_on_reopen)
+
+    @contextmanager
+    def inline_faults(self, enabled: bool = True) -> Iterator[None]:
+        """Capture step/role faults inline on awaited ``Snapshot.ok`` / ``Snapshot.fault`` inside scope."""
+        if enabled:
+            self._inline_faults_depth += 1
+        try:
+            yield
+        finally:
+            if enabled:
+                self._inline_faults_depth -= 1
+
+    async def supervise(self, fault: TicketFaultError | None, *, supervisor: Any = None) -> Decision:
+        return supervise_fault(self, fault, supervisor=supervisor, loop_key=self.owner_loop_key)
+
+    async def apply(self, decision: ReviewVerdict | Decision, *, fault: TicketFaultError | None = None) -> bool:
+        return apply_decision(self, decision, fault=fault)
+
+    async def dispatch_fault(self, fault: TicketFaultError | None, *, supervisor: Any = None) -> NoReturn:
+        dispatch_fault(self, fault, supervisor=supervisor)
+
+    async def park(
+        self,
+        reason: str,
+        *,
+        report: Mapping[str, Any] | None = None,
+        loop_key: str | None = None,
+        round_num: int | None = None,
+        decision: ReviewVerdict | Decision | None = None,
+        fault: TicketFaultError | None = None,
+    ) -> NoReturn:
+        park_workflow(
+            self,
+            reason,
+            report=report,
+            loop_key=loop_key,
+            round_num=round_num,
+            decision=decision,
+            fault=fault,
+        )
 
     @property
     def owner_loop_key(self) -> str | None:
@@ -296,18 +237,19 @@ class WorkflowContext:
         kwargs: dict[str, Any],
     ) -> Ticket[Any]:
         definitions_for(self.run_id).callables[callable_obj.name] = callable_obj
+        eff_callable = callable_obj.for_instance(instance_key) if isinstance(callable_obj, Role) else callable_obj
         ticket_id = self._next_ticket_id(callable_obj.name, instance_key)
         lineage: list[tuple[str, int]] = []
         encoded_args = [_extract_tickets_and_encode(a, lineage=lineage) for a in args]
         encoded_kwargs = {k: _extract_tickets_and_encode(v, lineage=lineage) for k, v in kwargs.items()}
 
-        if callable_obj.input_schema is not None and not lineage:
+        if eff_callable.input_schema is not None and not lineage:
             candidate = (
                 encoded_args[0]
                 if len(encoded_args) == 1 and not encoded_kwargs
                 else (encoded_kwargs if not encoded_args else {"args": encoded_args, "kwargs": encoded_kwargs})
             )
-            validate_schema(candidate, callable_obj.input_schema, path=f"{callable_obj.name}.input")
+            validate_schema(candidate, eff_callable.input_schema, path=f"{callable_obj.name}.input")
 
         if self.is_frozen_replay:
             existing = self.engine.store.get_ticket(self.run_id, ticket_id)
@@ -319,7 +261,7 @@ class WorkflowContext:
                     role=callable_obj.name,
                     instance_key=instance_key,
                     kind="role" if isinstance(callable_obj, Role) else "step",
-                    reworkable=callable_obj.reworkable,
+                    reworkable=eff_callable.reworkable,
                 )
 
         inp_digest = digest(
@@ -331,6 +273,9 @@ class WorkflowContext:
                 "lineage": [[tid, r] for tid, r in lineage],
             }
         )
+        role_payload: dict[str, Any] = {"args": encoded_args, "kwargs": encoded_kwargs}
+        if self._inline_faults_depth > 0:
+            role_payload["_sdk_inline_fault"] = True
         row, action = self.engine.store.register_or_invalidate_ticket(
             run_id=self.run_id,
             ticket_id=ticket_id,
@@ -338,11 +283,11 @@ class WorkflowContext:
             role=callable_obj.name,
             instance_key=instance_key,
             kind="role" if isinstance(callable_obj, Role) else "step",
-            reworkable=callable_obj.reworkable,
+            reworkable=eff_callable.reworkable,
             owner_loop_key=self.owner_loop_key,
             input_digest=inp_digest,
             input_lineage=[[tid, r] for tid, r in lineage],
-            payload={"args": encoded_args, "kwargs": encoded_kwargs},
+            payload=role_payload,
         )
         if action == "invalidated" and self.owner_loop_key is not None:
             loop_row = self.engine.store.get_or_create_loop(self.run_id, self.owner_loop_key)
@@ -374,6 +319,7 @@ class WorkflowContext:
         lineage: list[tuple[str, int]],
         encoded_args: list[Any],
         encoded_kwargs: dict[str, Any],
+        allow_rework: bool = True,
     ) -> Ticket[Any]:
         definitions_for(self.run_id).callables[role_obj.name] = role_obj
         base_name = f"{role_obj.name}[{instance_key}]" if instance_key is not None else role_obj.name
@@ -389,6 +335,25 @@ class WorkflowContext:
                 "lineage": [[tid, r] for tid, r in lineage],
             }
         )
+        dec_payload: dict[str, Any] = {
+            "args": encoded_args,
+            "kwargs": encoded_kwargs,
+            "_sdk_decision_context": {
+                "decision_key": decision_key,
+                "loop_key": loop_key,
+                "round": round_num,
+                "max_rounds": max_rounds,
+                "max_rounds_per_target": None if breaker is None else breaker.max_rounds_per_target,
+                "max_stagnant_rounds": None if breaker is None else breaker.max_stagnant_rounds,
+                "has_progress_metric": bool(breaker is not None and breaker.progress_metric is not None),
+                "can_rework": bool(allow_rework),
+                "inputs_digest": inputs_digest,
+                "allowed_rework_targets": allowed_targets,
+                "allowed_actions": ["ok", "rework", "retry", "wait", "waive", "escalate", "abort"],
+            },
+        }
+        if self._inline_faults_depth > 0:
+            dec_payload["_sdk_inline_fault"] = True
         row, _ = self.engine.store.register_or_invalidate_ticket(
             run_id=self.run_id,
             ticket_id=ticket_id,
@@ -400,22 +365,7 @@ class WorkflowContext:
             owner_loop_key=loop_key,
             input_digest=inp_digest,
             input_lineage=[[tid, r] for tid, r in lineage],
-            payload={
-                "args": encoded_args,
-                "kwargs": encoded_kwargs,
-                "_sdk_decision_context": {
-                    "decision_key": decision_key,
-                    "loop_key": loop_key,
-                    "round": round_num,
-                    "max_rounds": max_rounds,
-                    "max_rounds_per_target": None if breaker is None else breaker.max_rounds_per_target,
-                    "max_stagnant_rounds": None if breaker is None else breaker.max_stagnant_rounds,
-                    "has_progress_metric": bool(breaker is not None and breaker.progress_metric is not None),
-                    "inputs_digest": inputs_digest,
-                    "allowed_rework_targets": allowed_targets,
-                    "allowed_actions": ["ok", "rework", "retry", "wait", "waive", "escalate", "abort"],
-                },
-            },
+            payload=dec_payload,
         )
         return Ticket(
             ctx=self,
@@ -486,50 +436,14 @@ class WorkflowContext:
         )
 
     def _resolve_ticket(self, ticket: Ticket[Any]) -> Snapshot[Any]:
-        row = self.engine.store.get_ticket(self.run_id, ticket.ticket_id)
-        if row is None or row["settled_rev"] < ticket.rev or row["state"] != "settled":
-            self._suspended_in_pass = True
-            raise _SuspendWorkflow([ticket.ticket_id])
-        snap_row = self.engine.store.get_snapshot(self.run_id, ticket.ticket_id, ticket.rev)
-        if snap_row is None:
-            self._suspended_in_pass = True
-            raise _SuspendWorkflow([ticket.ticket_id])
-        pair = (ticket.ticket_id, int(ticket.rev))
-        if pair not in self._resolved_lineage:
-            self._resolved_lineage.append(pair)
-        if row["settled_rev"] == ticket.rev and row["current_rev"] == ticket.rev:
-            self.engine.store.record_trace(
-                self.run_id,
-                "ticket_cache_hit",
-                ticket_id=ticket.ticket_id,
-                rev=ticket.rev,
-                payload={"role": row["role"], "instance_key": row["instance_key"]},
-            )
-        return self.engine._hydrate_snapshot(snap_row)
+        return resolve_single_ticket(self, ticket)
 
-    async def all(self, tickets: Sequence[Ticket[Any]]) -> list[Snapshot[Any]]:
-        missing: list[str] = []
-        results: list[Snapshot[Any]] = []
-        for t in tickets:
-            try:
-                results.append(self._resolve_ticket(t))
-            except _SuspendWorkflow as susp:
-                missing.extend(susp.waiting_ticket_ids)
-        if missing:
-            self._suspended_in_pass = True
-            raise _SuspendWorkflow(missing)
-        return results
+    async def all(self, tickets: Sequence[Ticket[Any]]) -> SnapshotBatch[Any]:
+        return resolve_ticket_batch(self, tickets)
 
     def effect(self, key: str, fn: Callable[[], Any]) -> Any:
-        if not isinstance(key, str) or not key.strip():
-            raise ContractError("effect key must be a non-empty string")
-        scoped_key = f"{self.scope_path}:{key}"
-        found, cached = self.engine.store.get_effect(self.run_id, scoped_key)
-        if found:
-            return cached
-        val = fn()
-        validated = validate_schema(val, None, path=f"effect.{key}")
-        return self.engine.store.put_effect(self.run_id, scoped_key, validated)
+        from ._effects import perform_effect
+        return perform_effect(self, key, fn)
 
     def converge(
         self,
@@ -541,6 +455,7 @@ class WorkflowContext:
         metric_goal: str = "minimize",
         progress_metric: Callable[..., float | int] | None = None,
         freeze_on_converge: bool = False,
+        inline_faults: bool = False,
     ) -> Iterator[ConvergeTurn]:
         if not isinstance(name, str) or not name.strip():
             raise ContractError("converge loop name must be a non-empty string")
@@ -548,7 +463,11 @@ class WorkflowContext:
         if loop_key in self._seen_loops:
             raise ContractError(f"duplicate converge loop name {name!r} in scope {self.scope_path!r}")
         self._seen_loops.add(loop_key)
-        loop_row = self.engine.store.get_or_create_loop(self.run_id, loop_key, max_rounds=max_rounds)
+        # A reopened workflow may migrate a previously bounded loop to application counters.
+        loop_row = self.engine.store._load_loop(
+            self.run_id, loop_key, max_rounds=max_rounds,
+            declare_unbounded=inline_faults and max_rounds is None and self.reopen_epoch > 0,
+        )
         persisted_max = loop_row.get("max_rounds")
         if max_rounds is not None and persisted_max is not None:
             eff_max_rounds: int | None = max(int(max_rounds), int(persisted_max))
@@ -588,10 +507,14 @@ class WorkflowContext:
         )
         self._loop_stack.append(loop_key)
         self._frozen_stack.append(is_converged and freeze_on_converge)
+        if inline_faults:
+            self._inline_faults_depth += 1
         saved_counts = dict(self._call_counts)
         try:
             yield turn
         finally:
+            if inline_faults:
+                self._inline_faults_depth -= 1
             self._frozen_stack.pop()
             self._loop_stack.pop()
             for k, v in saved_counts.items():
@@ -603,26 +526,10 @@ class WorkflowContext:
 
 
 __all__ = [
-    "BoundRole",
-    "BoundStep",
-    "ConvergeTurn",
-    "Role",
-    "StepContext",
-    "StepHandle",
-    "SubworkflowDefinition",
-    "Ticket",
-    "WorkflowContext",
-    "WorkflowDefinition",
-    "_ACTIVE_CTX",
-    "_SuspendWorkflow",
-    "_collect_artifacts",
-    "_collect_git_commits",
-    "_encode_subworkflow_output",
-    "_extract_tickets_and_encode",
-    "_materialize_runtime_inputs",
-    "_run_awaitable_sync",
-    "_unwrap_for_input_schema",
-    "step",
-    "subworkflow",
-    "workflow",
+    "BoundRole", "BoundStep", "ConvergeTurn", "DurableCounter", "DurableVar", "ReviewVerdict",
+    "Role", "SnapshotBatch", "StepContext", "StepHandle", "SubworkflowDefinition", "Ticket",
+    "TicketFaultError", "WorkflowContext", "WorkflowDefinition", "_ACTIVE_CTX", "_SuspendWorkflow",
+    "_collect_artifacts", "_collect_git_commits", "_encode_subworkflow_output",
+    "_extract_tickets_and_encode", "_materialize_runtime_inputs", "_run_awaitable_sync",
+    "_unwrap_for_input_schema", "step", "subworkflow", "workflow",
 ]

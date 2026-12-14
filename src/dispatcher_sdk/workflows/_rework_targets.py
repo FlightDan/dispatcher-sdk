@@ -1,11 +1,16 @@
-"""Reachability discovery and target resolution for Decision.rework."""
+"""Target resolution and lineage invalidation helpers for workflow convergence."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+import sqlalchemy as sa
+
+from ..core.db import wf_tickets
+from ..core.machines import TicketLineageMachine
 from .contracts import Decision, InvalidReworkTargetError
+from .store import WorkflowStore
 
 
 def collect_reachable_rework_targets(
@@ -25,7 +30,7 @@ def collect_reachable_rework_targets(
         row = tickets_by_id.get(tid)
         if row is None:
             continue
-        if bool(row.get("reworkable")):
+        if bool(row.get("reworkable")) and row.get("state") != "invalidated":
             targets[tid] = row
 
         for dep in row.get("input_lineage") or ():
@@ -70,6 +75,8 @@ def resolve_rework_target(
             )
         if not bool(row.get("reworkable")):
             raise InvalidReworkTargetError(f"ticket {explicit_tid!r} is marked non-reworkable")
+        if row.get("state") == "invalidated":
+            raise InvalidReworkTargetError(f"ticket {explicit_tid!r} is invalidated in the current round")
         return explicit_tid, row
 
     role_attr = getattr(target, "role", None)
@@ -87,6 +94,8 @@ def resolve_rework_target(
             row = tickets_by_id[s]
             if not bool(row.get("reworkable")):
                 raise InvalidReworkTargetError(f"ticket {s!r} is marked non-reworkable")
+            if row.get("state") == "invalidated":
+                raise InvalidReworkTargetError(f"ticket {s!r} is invalidated in the current round")
             return s, row
         if "[" in s and s.endswith("]"):
             role_name, rest = s.split("[", 1)
@@ -101,7 +110,7 @@ def resolve_rework_target(
     matches: list[tuple[str, Mapping[str, Any]]] = []
     for tid in allowed:
         row = tickets_by_id.get(tid)
-        if row is None or not bool(row.get("reworkable")):
+        if row is None or not bool(row.get("reworkable")) or row.get("state") == "invalidated":
             continue
         if str(row.get("role")) != role_name:
             continue
@@ -141,3 +150,78 @@ def resolve_rework_targets(
             seen.add(tid)
             resolved.append((tid, row))
     return resolved
+
+
+def _invalidate_multi_rework_lineage(
+    conn: sa.Connection,
+    store: WorkflowStore,
+    *,
+    run_id: str,
+    tickets_by_id: Mapping[str, Mapping[str, Any]],
+    feedback_by_target: Mapping[str, dict[str, Any] | None],
+    loop_key: str | None,
+    now: float,
+) -> tuple[dict[str, int], list[str]]:
+    per_target = {
+        tid: TicketLineageMachine.compute_rework_invalidation(tickets_by_id, tid)
+        for tid in feedback_by_target
+    }
+    invalidation: dict[str, int] = {}
+    for inv_map in per_target.values():
+        for tid, next_rev in inv_map.items():
+            invalidation[tid] = max(invalidation.get(tid, 0), next_rev)
+    root_targets = {
+        tid
+        for tid in feedback_by_target
+        if not any(tid in inv_map for other_tid, inv_map in per_target.items() if other_tid != tid)
+    }
+    reopened_loops: list[str] = []
+    for tid, next_rev in invalidation.items():
+        row = tickets_by_id[tid]
+        fb_val = feedback_by_target.get(tid)
+        next_state = "pending" if tid in root_targets else "invalidated"
+        conn.execute(
+            sa.update(wf_tickets)
+            .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == tid)
+            .values(
+                current_rev=next_rev,
+                state=next_state,
+                rework_feedback_json=fb_val,
+                error_json=None,
+                updated_at=now,
+            )
+        )
+        owner_lk = row.get("owner_loop_key")
+        if owner_lk and owner_lk != loop_key and owner_lk not in reopened_loops:
+            reopened_round = store.reopen_loop(run_id, str(owner_lk))
+            reopened_loops.append(str(owner_lk))
+            store._trace(
+                conn,
+                run_id,
+                "loop_reopened",
+                ticket_id=tid,
+                payload={"loop_key": owner_lk, "new_round": reopened_round, "trigger_ticket": next(iter(feedback_by_target))},
+            )
+    return invalidation, reopened_loops
+
+
+def _invalidate_rework_lineage(
+    conn: sa.Connection,
+    store: WorkflowStore,
+    *,
+    run_id: str,
+    tickets_by_id: Mapping[str, Mapping[str, Any]],
+    target_tid: str,
+    feedback_obj: dict[str, Any] | None,
+    loop_key: str | None,
+    now: float,
+) -> tuple[dict[str, int], list[str]]:
+    return _invalidate_multi_rework_lineage(
+        conn,
+        store,
+        run_id=run_id,
+        tickets_by_id=tickets_by_id,
+        feedback_by_target={target_tid: feedback_obj},
+        loop_key=loop_key,
+        now=now,
+    )

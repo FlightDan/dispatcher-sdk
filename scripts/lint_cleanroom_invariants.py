@@ -1,4 +1,4 @@
-"""Static cleanroom architectural invariant checks for dispatcher-sdk 0.9.0.dev1."""
+"""Static cleanroom architectural invariant checks for dispatcher-sdk 0.9.0.dev2."""
 
 from __future__ import annotations
 

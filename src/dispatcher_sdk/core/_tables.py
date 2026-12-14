@@ -277,6 +277,7 @@ sdk_invocations = sa.Table(
     metadata,
     sa.Column("invocation_id", sa.Text(), primary_key=True),
     sa.Column("request_id", sa.Text(), nullable=True, unique=True),
+    sa.Column("application_key", sa.Text(), nullable=False, server_default=""),
     sa.Column("run_id", sa.Text(), nullable=False),
     sa.Column("agent", sa.Text(), nullable=False),
     sa.Column("state", sa.Text(), nullable=False),
@@ -297,10 +298,25 @@ sdk_invocations = sa.Table(
     sa.Column("updated_at", sa.Float(), nullable=False),
 )
 
+run_cancel_targets = sa.Table(
+    "run_cancel_targets", metadata,
+    sa.Column("run_id", sa.Text(), primary_key=True),
+    sa.Column("reopen_epoch", sa.BigInteger(), primary_key=True),
+    sa.Column("invocation_id", sa.Text(), primary_key=True),
+)
+
+session_turns = sa.Table(
+    "sdk_session_turns", metadata,
+    sa.Column("session_id", sa.Text(), primary_key=True),
+    sa.Column("owner", sa.Text()),
+    sa.Column("generation", sa.BigInteger(), nullable=False, server_default="0"),
+)
+
 sdk_mailbox = sa.Table(
     "sdk_mailbox",
     metadata,
     sa.Column("msg_id", sa.Text(), primary_key=True),
+    sa.Column("claim_token", sa.Text()),
     sa.Column("target_key", sa.Text(), nullable=False),
     sa.Column("run_id", sa.Text(), nullable=False),
     sa.Column("invocation_id", sa.Text(), nullable=False),
@@ -523,6 +539,14 @@ wf_waits = sa.Table(
     sa.Column("created_at", sa.Float(), nullable=False),
     sa.Column("released_at", sa.Float(), nullable=True),
     sa.PrimaryKeyConstraint("run_id", "wait_key"),
+)
+
+wf_effect_claims = sa.Table(
+    "wf_effect_claims", metadata,
+    sa.Column("run_id", sa.Text(), primary_key=True),
+    sa.Column("effect_key", sa.Text(), primary_key=True),
+    sa.Column("owner", sa.Text(), nullable=False),
+    sa.Column("error", sa.Text()),
 )
 
 wf_effects = sa.Table(

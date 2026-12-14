@@ -6,18 +6,20 @@ from collections.abc import Callable, Mapping, Sequence
 import json
 import os
 from pathlib import Path
-import tempfile
 import threading
 import time
 from typing import Any, cast
 from urllib.parse import quote
-from uuid import uuid4
 
 from ..agents.bash_harness import commit_invocation_session, reset_session_messages, rollback_invocation_session
 from ..agents.files import FileTools
 from ..agents.host_services import HostToolGateway, MeteredModelProxy, ScopedKnowledge
 from ..agents.ports import RuntimeCapabilities, RuntimeRequest, RuntimeResult
-from ..core.errors import AdapterError
+from ..core.errors import AdapterError, RecoveryRequiredError
+from ..core.machines import MonotonicFence
+from ..core.db import DatabaseManager
+from ..recovery import Reconciler
+from ..agents import _native_receipts
 from ..core.process_guard import ExecResult, run_supervised_subprocess
 from ..workspace.blobs import BlobStore
 from ..workspace.git_store import BuildCacheMount, GitStore
@@ -49,11 +51,15 @@ class DirectWorkflowHostPort:
         self,
         *,
         invocation_id: str,
+        db: DatabaseManager,
+        attempt: int,
+        reconciler: Reconciler | None,
         agent: str,
         run_id: str,
         workspace: Path,
         deadline: float,
         declared_artifacts: Mapping[str, Any] | None = None,
+        decision_context: Mapping[str, Any] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         self._invocation_id = invocation_id
@@ -81,6 +87,7 @@ class DirectWorkflowHostPort:
             on_agent_send=None,
             on_agent_wait=None,
             context_payload={
+                **(decision_context or {}),
                 "invocation_id": invocation_id,
                 "agent": agent,
                 "run_id": run_id,
@@ -88,10 +95,12 @@ class DirectWorkflowHostPort:
             },
             active_check=lambda: not self.cancelled(),
         )
-        self._intents: dict[str, str] = {}
+        self._db = db
+        self._fence = MonotonicFence(invocation_id, attempt, attempt)
+        self.native_replayed = False
+        self._reconciler = reconciler
         self.last_reap_state: str = "not_spawned"
-        self._receipt_dir_obj = tempfile.TemporaryDirectory(prefix="wf-receipt-")
-        self._receipt_dir = Path(self._receipt_dir_obj.name)
+        self._receipt_dir = db.target.state_dir / "receipts"
 
     def start_http(self) -> str:
         return self._gateway.start_http()
@@ -102,10 +111,6 @@ class DirectWorkflowHostPort:
         self._proxies.clear()
         self._proxy = None
         self._gateway.close()
-        try:
-            self._receipt_dir_obj.cleanup()
-        except Exception:
-            pass
 
     def _record_artifact(self, name: str, val: Any) -> dict[str, Any]:
         self.published_artifacts[name] = val
@@ -130,7 +135,16 @@ class DirectWorkflowHostPort:
     def cancelled(self) -> bool:
         return time.time() >= self._deadline or bool(self._cancel_check is not None and self._cancel_check())
 
-    def charge_turn(self, *, tokens: int = 0) -> None:
+    def charge_turn(
+        self,
+        *,
+        tokens: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        reasoning_tokens: int = 0,
+    ) -> None:
         self.turns_charged += 1
 
     def open_llm_proxy(self, upstream_base_url: str, *, api_key: str | None = None) -> str:
@@ -175,31 +189,50 @@ class DirectWorkflowHostPort:
         if not work.is_relative_to(self._workspace.resolve()):
             raise AdapterError("command cwd escapes workspace", code="boundary_violation")
         res = run_supervised_subprocess(
-            cmd, cwd=work, timeout_seconds=eff, env=env, shell=shell, cancel_check=self.cancelled
+            cmd, cwd=work, timeout_seconds=eff, env=env, shell=shell, cancel_check=self.cancelled,
+            receipt_dir=self._receipt_dir,
         )
         self.record_reap_state(res.reap_state)
         return res
 
     def prepare_native(self, step_key: str = "native_exec") -> dict[str, Any]:
-        key = f"{self._invocation_id}:{step_key}:{uuid4().hex[:8]}"
-        self._intents[key] = "prepared"
+        key = f"{self._invocation_id}:{step_key}"
+        _native_receipts.quarantine_legacy_direct(self._db, key, self._invocation_id, step_key, self._fence.attempt)
         return {
             "intent_key": key,
             "invocation_id": self._invocation_id,
-            "attempt": 1,
-            "fence": {"invocation_id": self._invocation_id, "attempt": 1, "fence": 1},
+            "attempt": self._fence.attempt,
+            "fence": {"invocation_id": self._invocation_id, "attempt": self._fence.attempt, "fence": self._fence.fence},
             "receipt_dir": str(self._receipt_dir),
             "step_key": step_key,
         }
 
+    def replay_native(self, intent_key: str) -> RuntimeResult | None:
+        record = self._db.get_intent(intent_key)
+        if record is not None and record.state == "performing" and record.attempt <= self._fence.attempt:
+            with self._db.begin() as conn:
+                current = self._db._select_intent_for_update(conn, intent_key)
+                if current and (current["attempt"], current["fence"], current["state"]) == (record.attempt, record.fence, "performing"):
+                    self._db.recover_intent(conn, current)
+        result = _native_receipts.replay_native(self._db, intent_key, self._run_id, self._reconciler, self.published_artifacts)
+        self.native_replayed = result is not None
+        return result
+
     def authorize_native(self, intent_key: str) -> None:
-        self._intents[intent_key] = "performing"
+        step = intent_key.removeprefix(self._invocation_id + ":")
+        prior = self._db.get_intent(intent_key)
+        if prior and prior.state in ("not_launched", "retry_authorized") and prior.invocation_id == self._invocation_id:
+            self._fence = MonotonicFence(self._invocation_id, self._fence.attempt, max(self._fence.fence, prior.fence))
+        record = self._db.begin_intent(intent_key=intent_key, fence=self._fence, step_key=step)
+        if record.state == "completed":
+            raise RecoveryRequiredError("native operation has already completed", intent_key=intent_key)
 
     def abort_native_prelaunch(self, intent_key: str, *, prelaunch_proven: bool = True) -> None:
-        self._intents[intent_key] = "not_launched" if prelaunch_proven else "recovery_required"
+        self._db.abort_intent_prelaunch(intent_key, fence=self._fence, prelaunch_proven=prelaunch_proven)
 
     def complete_native(self, intent_key: str, result: Any = None) -> None:
-        self._intents[intent_key] = "completed"
+        receipt = _native_receipts.encode(self._db.target.state_dir, result, artifacts=self.published_artifacts)
+        self._db.commit_intent(intent_key, fence=self._fence, result=receipt)
 
     def emit_telemetry(self, phase: str, details: dict[str, Any] | None = None) -> None:
         self.telemetry.append({"phase": phase, "details": dict(details or {}), "ts": time.time()})
@@ -251,7 +284,7 @@ class EphemeralWorkspaceAdapter:
             else raw_input
         )
 
-        blob_store = BlobStore(Path(ephem["blob_dir"]))
+        blob_store = BlobStore(Path(ephem["blob_dir"]), publication_owner=ephem.get("blob_publication"))
         git_store = GitStore(Path(ephem["git_dir"]))
         sdk_root = Path(ephem["blob_dir"]).parent
         decls = ArtifactDecl.normalize_map(ephem.get("declared_artifacts"))
@@ -295,6 +328,10 @@ class EphemeralWorkspaceAdapter:
             out_cfg = dict(clean_cfg.get("output") or {})
             out_cfg["declared"] = {**(out_cfg.get("declared") or {}), **dict(ephem["declared_artifacts"])}
             clean_cfg["output"] = out_cfg
+        if "writable_paths" in ephem:
+            clean_cfg["writable_paths"] = ephem["writable_paths"]
+        if "forbidden_paths" in ephem:
+            clean_cfg["forbidden_paths"] = ephem["forbidden_paths"]
 
         clean_meta = {
             k: v for k, v in request.metadata.items() if k != "_sdk_internal_ephemeral"
@@ -322,6 +359,14 @@ class EphemeralWorkspaceAdapter:
             ):
                 reset_session_messages(app_db, session_id=effective_session)
             result = self.adapter.execute(clean_request, host_port)
+            if getattr(host_port, "native_replayed", False) is True and (decls or ephem.get("produces_git_commit")):
+                prior = settlement_path(sdk_root, request.invocation_id)
+                if prior.is_file():
+                    durable = json.loads(prior.read_bytes())
+                    if durable.get("goal_round", 0) == int(request.metadata.get("goal_round", 0)):
+                        return result
+                raise RecoveryRequiredError("native action completed but its workspace settlement is unavailable",
+                                            intent_key=request.invocation_id)
             published_raw = getattr(host_port, "published_artifacts", None) or {}
             published_handles: dict[str, ArtifactHandle] = {}
             for art_name, art_val in published_raw.items():
@@ -365,6 +410,7 @@ class EphemeralWorkspaceAdapter:
             )
             all_arts = {**((prior_settlement or {}).get("artifacts") or {}), **{k: v.to_dict() for k, v in harvested.items()}, **{k: v.to_dict() for k, v in published_handles.items()}}
             settlement_payload = {
+                "goal_round": int(request.metadata.get("goal_round", 0)),
                 "artifacts": all_arts,
                 "git_commit": prior_gc if git_ref is None else git_ref.to_dict(),
                 "session_id": result.session_id or effective_session,

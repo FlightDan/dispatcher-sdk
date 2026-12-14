@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import random
+import re
 import socket
 import time
 from typing import Any, Protocol
@@ -19,7 +20,6 @@ from ._sse_protocol import (
     _RETRYABLE_HTTP_STATUS,
     _RetryableStreamError,
     _apply_remaining_timeout,
-    _as_map,
     _close_http,
     _parse_json_args,
     _parse_json_object_body,
@@ -68,6 +68,7 @@ class ModelTurnResponse:
     output_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
+    reasoning_tokens: int = 0
     thinking_blocks: list[dict[str, Any]] | None = None
     stop_reason: str = "end_turn"
     raw: dict[str, Any] | None = None
@@ -80,6 +81,7 @@ class ModelTurnResponse:
             "output_tokens": self.output_tokens,
             "cache_creation_input_tokens": self.cache_creation_input_tokens,
             "cache_read_input_tokens": self.cache_read_input_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
             "stop_reason": self.stop_reason,
         }
         if self.reasoning_content is not None:
@@ -101,6 +103,7 @@ class ModelTurnResponse:
             output_tokens=int(data.get("output_tokens") or 0),
             cache_creation_input_tokens=int(data.get("cache_creation_input_tokens") or 0),
             cache_read_input_tokens=int(data.get("cache_read_input_tokens") or 0),
+            reasoning_tokens=int(data.get("reasoning_tokens") or 0),
             thinking_blocks=tb,
             stop_reason=str(data.get("stop_reason") or "end_turn"),
         )
@@ -119,6 +122,122 @@ class ModelClient(Protocol):
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
     ) -> ModelTurnResponse: ...
+
+
+def _as_map(val: Any) -> Mapping[str, Any]:
+    return val if isinstance(val, Mapping) else {}
+
+
+def _nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _first_nonneg_int(*values: Any) -> int:
+    for val in values:
+        parsed = _nonneg_int(val)
+        if parsed > 0:
+            return parsed
+    return 0
+
+
+_OPENAI_USAGE_DETAIL_KEYS = frozenset({
+    "prompt_tokens_details",
+    "input_tokens_details",
+    "completion_tokens_details",
+    "output_tokens_details",
+})
+
+
+def _merge_usage_chunk(acc: dict[str, Any], chunk_usage: Mapping[str, Any]) -> None:
+    for key, val in chunk_usage.items():
+        if val is None:
+            continue
+        if key in _OPENAI_USAGE_DETAIL_KEYS and isinstance(val, Mapping):
+            merged = dict(acc.get(key) or {})
+            for dk, dv in val.items():
+                if dv is None:
+                    continue
+                if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+                    if _nonneg_int(dv) > 0 or dk not in merged:
+                        merged[dk] = dv
+                else:
+                    merged[dk] = dv
+            acc[key] = merged
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            if _nonneg_int(val) > 0 or key not in acc:
+                acc[key] = val
+        else:
+            acc[key] = val
+
+
+def _extract_openai_usage(usage: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+    """Extract (uncached_input, output, cache_creation, cache_read, reasoning) from OpenAI-style usage.
+
+    Normalizes inclusive `prompt_tokens` (OpenAI/Bailian), explicit `prompt_cache_hit_tokens`/
+    `prompt_cache_miss_tokens` (DeepSeek), and additive Anthropic-bridged OpenAI proxies so that
+    `uncached_input + cache_creation + cache_read` equals total input tokens without double-counting.
+    `output` retains total completion tokens (including `reasoning`).
+    """
+    if not isinstance(usage, Mapping) or not usage:
+        return 0, 0, 0, 0, 0
+    raw_prompt = _first_nonneg_int(usage.get("prompt_tokens"), usage.get("input_tokens"))
+    raw_completion = _first_nonneg_int(usage.get("completion_tokens"), usage.get("output_tokens"))
+    raw_total = _nonneg_int(usage.get("total_tokens"))
+    prompt_details = _as_map(usage.get("prompt_tokens_details") or usage.get("input_tokens_details"))
+    completion_details = _as_map(usage.get("completion_tokens_details") or usage.get("output_tokens_details"))
+
+    cache_read = _first_nonneg_int(
+        prompt_details.get("cached_tokens"),
+        prompt_details.get("cache_read_input_tokens"),
+        prompt_details.get("cache_read_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("cached_tokens"),
+    )
+    cache_create = _first_nonneg_int(
+        prompt_details.get("cache_creation_input_tokens"),
+        prompt_details.get("cache_write_tokens"),
+        prompt_details.get("cached_creation_tokens"),
+        prompt_details.get("cache_creation_tokens"),
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_write_tokens"),
+    )
+    reasoning_tok = _first_nonneg_int(
+        completion_details.get("reasoning_tokens"),
+        usage.get("reasoning_tokens"),
+    )
+
+    miss_raw = usage.get("prompt_cache_miss_tokens")
+    cache_sum = cache_read + cache_create
+    if (
+        miss_raw is not None
+        and not isinstance(miss_raw, bool)
+        and (raw_prompt == 0 or _nonneg_int(miss_raw) + cache_sum == raw_prompt)
+    ):
+        uncached_input = _nonneg_int(miss_raw)
+    elif cache_sum == 0:
+        uncached_input = raw_prompt
+    elif raw_total > 0:
+        if raw_prompt + raw_completion == raw_total:
+            uncached_input = max(0, raw_prompt - cache_sum)
+        elif raw_prompt + cache_sum + raw_completion == raw_total:
+            uncached_input = raw_prompt
+        elif raw_prompt + cache_create + raw_completion == raw_total:
+            uncached_input = max(0, raw_prompt - cache_read)
+        elif raw_prompt + cache_read + raw_completion == raw_total:
+            uncached_input = max(0, raw_prompt - cache_create)
+        else:
+            uncached_input = raw_prompt if raw_prompt < cache_sum else (raw_prompt - cache_sum)
+    else:
+        uncached_input = raw_prompt if raw_prompt < cache_sum else (raw_prompt - cache_sum)
+
+    return uncached_input, raw_completion, cache_create, cache_read, reasoning_tok
 
 
 def parse_model_spec(model: str) -> tuple[str, str]:
@@ -340,7 +459,7 @@ class StdlibSSEClient:
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
-        in_tok = out_tok = 0
+        merged_usage: dict[str, Any] = {}
         stop_reason = "end_turn"
         saw_any_chunk = False
         saw_done = False
@@ -386,6 +505,7 @@ class StdlibSSEClient:
                         )
                     )
                 usage = _as_map(doc.get("usage"))
+                in_tok, out_tok, cache_create_tok, cache_read_tok, reasoning_tok = _extract_openai_usage(usage)
                 rc = msg.get("reasoning_content")
                 content_val = msg.get("content")
                 if content_val is not None and not isinstance(content_val, str):
@@ -396,8 +516,11 @@ class StdlibSSEClient:
                     text=content_val,
                     tool_calls=tcalls,
                     reasoning_content=rc if isinstance(rc, str) and rc else None,
-                    input_tokens=int(usage.get("prompt_tokens") or 0),
-                    output_tokens=int(usage.get("completion_tokens") or 0),
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_creation_input_tokens=cache_create_tok,
+                    cache_read_input_tokens=cache_read_tok,
+                    reasoning_tokens=reasoning_tok,
                     stop_reason=str(choice.get("finish_reason") or "end_turn"),
                 )
 
@@ -408,9 +531,8 @@ class StdlibSSEClient:
                 chunk = _parse_sse_chunk(ev, data_str)
                 saw_any_chunk = True
                 chunk_usage = chunk.get("usage")
-                if isinstance(chunk_usage, Mapping):
-                    in_tok = int(chunk_usage.get("prompt_tokens") or in_tok)
-                    out_tok = int(chunk_usage.get("completion_tokens") or out_tok)
+                if isinstance(chunk_usage, Mapping) and chunk_usage:
+                    _merge_usage_chunk(merged_usage, chunk_usage)
                 raw_choices = chunk.get("choices")
                 if raw_choices is None:
                     continue
@@ -482,25 +604,20 @@ class StdlibSSEClient:
                 AdapterError("Upstream OpenAI SSE stream ended prematurely before completion", code="llm_incomplete_response")
             )
         tool_calls = [
-            ToolCallRequest(
-                id=slot["id"] or f"call_{idx}",
-                name=slot["name"],
-                arguments=_parse_tool_call_args_strict(slot["args"]),
-            )
-            for idx, slot in sorted(tc_acc.items())
-            if slot["name"]
+            ToolCallRequest(id=slot["id"] or f"call_{idx}", name=slot["name"], arguments=_parse_tool_call_args_strict(slot["args"]))
+            for idx, slot in sorted(tc_acc.items()) if slot["name"]
         ]
         if not tool_calls and not text_parts and not reasoning_parts:
             raise _RetryableStreamError(
                 AdapterError("Upstream OpenAI SSE stream produced empty turn without tool_calls", code="llm_incomplete_response")
             )
+        in_tok, out_tok, cache_create_tok, cache_read_tok, reasoning_tok = _extract_openai_usage(merged_usage)
         return ModelTurnResponse(
-            text="".join(text_parts) if text_parts else None,
-            tool_calls=tool_calls,
+            text="".join(text_parts) if text_parts else None, tool_calls=tool_calls,
             reasoning_content="".join(reasoning_parts) if reasoning_parts else None,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            stop_reason=stop_reason,
+            input_tokens=in_tok, output_tokens=out_tok,
+            cache_creation_input_tokens=cache_create_tok, cache_read_input_tokens=cache_read_tok,
+            reasoning_tokens=reasoning_tok, stop_reason=stop_reason,
         )
 
     @staticmethod
@@ -520,9 +637,7 @@ class StdlibSSEClient:
     ) -> ModelTurnResponse:
         from ._anthropic_stream import stream_anthropic
 
-        return stream_anthropic(
-            self, base, key, model_id, messages, tools, reasoning, timeout, max_output_tokens=max_output_tokens
-        )
+        return stream_anthropic(self, base, key, model_id, messages, tools, reasoning, timeout, max_output_tokens)
 
 
 __all__ = ["ModelClient", "ModelTurnResponse", "StdlibSSEClient", "ToolCallRequest", "parse_model_spec"]

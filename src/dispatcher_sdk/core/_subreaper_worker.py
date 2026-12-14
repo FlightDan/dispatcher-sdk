@@ -262,7 +262,7 @@ def _run_step_worker(payload_file: str, result_file: str) -> int:
         ws_mod = importlib.import_module("dispatcher_sdk.workflows._dsl_core")
         blobs_mod = importlib.import_module("dispatcher_sdk.workspace.blobs")
         git_mod = importlib.import_module("dispatcher_sdk.workspace.git_store")
-        blobs = blobs_mod.BlobStore(meta["blobs_dir"])
+        blobs = blobs_mod.BlobStore(meta["blobs_dir"], publication_owner=meta.get("blob_publication"))
         git = git_mod.GitStore(meta["git_dir"])
 
         def _rebind(obj: Any) -> Any:

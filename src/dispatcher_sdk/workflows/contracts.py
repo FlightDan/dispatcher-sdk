@@ -5,42 +5,27 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
-from typing import Any, Callable, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, Literal, TypeVar
 
-from ._decisions import (
-    VALID_DECISION_ACTIONS,
-    CircuitBreakerPolicy,
-    Decision,
-    InvalidReworkTargetError,
-    SupervisionPolicy,
-    _normalize_decision_targets,
-    _stringify_decision_target,
-)
 from ._schema import (
-    ContractError,
-    SchemaValidationError,
-    WorkflowError,
-    compile_schema,
-    synthesize_mock,
-    validate_schema,
+    ContractError, SchemaValidationError, WorkflowError,
+    compile_schema, synthesize_mock, validate_schema,
 )
+
+if TYPE_CHECKING:
+    from ._user_state import TicketFaultError
 
 T = TypeVar("T")
 
+VALID_DECISION_ACTIONS = frozenset({"ok", "rework", "retry", "wait", "waive", "escalate", "abort"})
 _MEDIA_TYPES = {
-    ".json": "application/json",
-    ".txt": "text/plain; charset=utf-8",
-    ".md": "text/markdown; charset=utf-8",
-    ".log": "text/plain; charset=utf-8",
-    ".xml": "application/xml",
-    ".yaml": "application/yaml",
-    ".yml": "application/yaml",
-    ".jar": "application/java-archive",
-    ".zip": "application/zip",
-    ".gz": "application/gzip",
-    ".png": "image/png",
-    ".html": "text/html; charset=utf-8",
+    ".json": "application/json", ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8", ".log": "text/plain; charset=utf-8",
+    ".xml": "application/xml", ".yaml": "application/yaml", ".yml": "application/yaml",
+    ".jar": "application/java-archive", ".zip": "application/zip", ".gz": "application/gzip",
+    ".png": "image/png", ".html": "text/html; charset=utf-8",
 }
 
 
@@ -58,6 +43,10 @@ class DirtyWorkspaceError(ContractError):
     def __init__(self, message: str, *, dirty_paths: Sequence[str] = ()) -> None:
         self.dirty_paths = tuple(dirty_paths)
         super().__init__(message)
+
+
+class InvalidReworkTargetError(ContractError):
+    """Raised when a decision requests rework on an unreachable, non-reworkable, or unknown target."""
 
 
 class GitMergeConflictError(WorkflowError, RuntimeError):
@@ -115,6 +104,14 @@ class ArtifactDecl:
     media_type: str | None = None
     kind: Literal["file", "text", "json", "bytes"] = "file"
     include_in_git: bool = False
+    handoff_on_rework: bool = False
+    handoff_max_chars: int = 3000
+
+    def __post_init__(self) -> None:
+        if type(self.handoff_on_rework) is not bool:
+            raise ContractError("handoff_on_rework must be a boolean")
+        if type(self.handoff_max_chars) is not int or self.handoff_max_chars < 1:
+            raise ContractError("handoff_max_chars must be a positive integer")
 
     @classmethod
     def normalize_map(cls, raw: Mapping[str, Any] | None) -> dict[str, ArtifactDecl]:
@@ -147,6 +144,8 @@ class ArtifactDecl:
                     media_type=str(media),
                     kind=kind,  # type: ignore[arg-type]
                     include_in_git=bool(spec.get("include_in_git", False)),
+                    handoff_on_rework=spec.get("handoff_on_rework", False),
+                    handoff_max_chars=spec.get("handoff_max_chars", 3000),
                 )
             else:
                 raise ContractError(f"invalid artifact declaration for {name!r}")
@@ -167,20 +166,12 @@ class ArtifactHandle:
 
     def bind_store(self, blob_store: Any) -> ArtifactHandle:
         return ArtifactHandle(
-            name=self.name,
-            sha256=self.sha256,
-            size_bytes=self.size_bytes,
-            media_type=self.media_type,
-            source_path=self.source_path,
-            kind=self.kind,
-            _blob_store=blob_store,
+            name=self.name, sha256=self.sha256, size_bytes=self.size_bytes, media_type=self.media_type,
+            source_path=self.source_path, kind=self.kind, _blob_store=blob_store,
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            self.__class__,
-            (self.name, self.sha256, self.size_bytes, self.media_type, self.source_path, self.kind, None),
-        )
+        return (self.__class__, (self.name, self.sha256, self.size_bytes, self.media_type, self.source_path, self.kind, None))
 
     def read_bytes(self) -> bytes:
         if self._blob_store is None:
@@ -202,24 +193,16 @@ class ArtifactHandle:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "name": self.name,
-            "sha256": self.sha256,
-            "size_bytes": self.size_bytes,
-            "media_type": self.media_type,
-            "source_path": self.source_path,
-            "kind": self.kind,
+            "name": self.name, "sha256": self.sha256, "size_bytes": self.size_bytes,
+            "media_type": self.media_type, "source_path": self.source_path, "kind": self.kind,
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any], *, blob_store: Any = None) -> ArtifactHandle:
         return cls(
-            name=str(payload["name"]),
-            sha256=str(payload["sha256"]),
-            size_bytes=int(payload["size_bytes"]),
+            name=str(payload["name"]), sha256=str(payload["sha256"]), size_bytes=int(payload["size_bytes"]),
             media_type=str(payload.get("media_type", "application/octet-stream")),
-            source_path=payload.get("source_path"),
-            kind=str(payload.get("kind", "file")),
-            _blob_store=blob_store,
+            source_path=payload.get("source_path"), kind=str(payload.get("kind", "file")), _blob_store=blob_store,
         )
 
 
@@ -281,19 +264,12 @@ class GitCommitRef:
 
     def bind_store(self, git_store: Any) -> GitCommitRef:
         return GitCommitRef(
-            repo_id=self.repo_id,
-            base_sha=self.base_sha,
-            head_sha=self.head_sha,
-            ref_name=self.ref_name,
-            changed_paths=self.changed_paths,
-            _git_store=git_store,
+            repo_id=self.repo_id, base_sha=self.base_sha, head_sha=self.head_sha,
+            ref_name=self.ref_name, changed_paths=self.changed_paths, _git_store=git_store,
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            self.__class__,
-            (self.repo_id, self.base_sha, self.head_sha, self.ref_name, self.changed_paths, None),
-        )
+        return (self.__class__, (self.repo_id, self.base_sha, self.head_sha, self.ref_name, self.changed_paths, None))
 
     def read_bytes(self, rel_path: str) -> bytes:
         if self._git_store is None:
@@ -315,22 +291,16 @@ class GitCommitRef:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "repo_id": self.repo_id,
-            "base_sha": self.base_sha,
-            "head_sha": self.head_sha,
-            "ref_name": self.ref_name,
-            "changed_paths": list(self.changed_paths),
+            "repo_id": self.repo_id, "base_sha": self.base_sha, "head_sha": self.head_sha,
+            "ref_name": self.ref_name, "changed_paths": list(self.changed_paths),
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any], *, git_store: Any = None) -> GitCommitRef:
         return cls(
-            repo_id=str(payload["repo_id"]),
-            base_sha=str(payload["base_sha"]),
-            head_sha=str(payload["head_sha"]),
-            ref_name=payload.get("ref_name"),
-            changed_paths=tuple(payload.get("changed_paths") or ()),
-            _git_store=git_store,
+            repo_id=str(payload["repo_id"]), base_sha=str(payload["base_sha"]),
+            head_sha=str(payload["head_sha"]), ref_name=payload.get("ref_name"),
+            changed_paths=tuple(payload.get("changed_paths") or ()), _git_store=git_store,
         )
 
 
@@ -338,17 +308,8 @@ class Snapshot(Generic[T]):
     """Immutable Triad Snapshot: Schema-validated ``data``, whitelist ``artifacts``, and ``git_commit``."""
 
     __slots__ = (
-        "ticket_id",
-        "rev",
-        "role",
-        "instance_key",
-        "_data",
-        "artifacts",
-        "git_commit",
-        "session_id",
-        "invocation_id",
-        "input_lineage",
-        "waived",
+        "ticket_id", "rev", "role", "instance_key", "_data", "_fault",
+        "artifacts", "git_commit", "session_id", "invocation_id", "input_lineage", "waived",
     )
 
     def __init__(
@@ -366,12 +327,14 @@ class Snapshot(Generic[T]):
         input_lineage: Sequence[tuple[str, int]] = (),
         waived: bool = False,
         declared_artifact_names: Sequence[str] | None = None,
+        fault: TicketFaultError | None = None,
     ) -> None:
         self.ticket_id = ticket_id
         self.rev = int(rev)
         self.role = role
         self.instance_key = instance_key
         self._data = deepcopy(data)
+        self._fault = fault
         self.artifacts = (
             artifacts if isinstance(artifacts, ArtifactMap) else ArtifactMap(artifacts, declared_names=declared_artifact_names)
         )
@@ -382,7 +345,17 @@ class Snapshot(Generic[T]):
         self.waived = bool(waived)
 
     @property
+    def ok(self) -> bool:
+        return self._fault is None
+
+    @property
+    def fault(self) -> TicketFaultError | None:
+        return self._fault
+
+    @property
     def data(self) -> T:
+        if self._fault is not None:
+            raise self._fault
         return deepcopy(self._data)
 
     @property
@@ -406,21 +379,20 @@ class Snapshot(Generic[T]):
         )
 
     def to_triad_ref(self) -> dict[str, Any]:
+        if self._fault is not None:
+            raise self._fault
         return {
-            "_sdk_triad_snapshot": True,
-            "ticket_id": self.ticket_id,
-            "rev": self.rev,
-            "role": self.role,
-            "instance_key": self.instance_key,
-            "data": self.data,
+            "_sdk_triad_snapshot": True, "ticket_id": self.ticket_id, "rev": self.rev,
+            "role": self.role, "instance_key": self.instance_key, "data": self.data,
             "artifacts": self.artifacts.to_dict(),
             "git_commit": None if self.git_commit is None else self.git_commit.to_dict(),
-            "session_id": self.session_id,
-            "waived": self.waived,
+            "session_id": self.session_id, "waived": self.waived,
         }
 
     def to_agent_ref(self, *, max_changed_paths: int = 24) -> dict[str, Any]:
         """Return a bounded snapshot handle safe for <16 KiB DB storage without full changed_paths lists."""
+        if self._fault is not None:
+            raise self._fault
         gc_dict: dict[str, Any] | None = None
         if self.git_commit is not None:
             paths = self.git_commit.changed_paths
@@ -434,14 +406,9 @@ class Snapshot(Generic[T]):
                 "changed_paths_truncated": len(paths) > max_changed_paths,
             }
         return {
-            "_sdk_triad_snapshot": True,
-            "ticket_id": self.ticket_id,
-            "rev": self.rev,
-            "role": self.role,
-            "instance_key": self.instance_key,
-            "data": self.data,
-            "git_commit": gc_dict,
-            "waived": self.waived,
+            "_sdk_triad_snapshot": True, "ticket_id": self.ticket_id, "rev": self.rev,
+            "role": self.role, "instance_key": self.instance_key, "data": self.data,
+            "git_commit": gc_dict, "waived": self.waived,
         }
 
     def __repr__(self) -> str:
@@ -454,32 +421,182 @@ class Snapshot(Generic[T]):
         return {slot: getattr(self, slot) for slot in self.__slots__}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        self._fault = None
         for slot, val in state.items():
             setattr(self, slot, val)
 
 
+def _stringify_decision_target(target_obj: Any) -> str:
+    tid = getattr(target_obj, "ticket_id", None)
+    if isinstance(tid, str) and tid:
+        return tid
+    if getattr(target_obj, "instance_key", None) is not None and hasattr(target_obj, "name"):
+        return f"{target_obj.name}[{target_obj.instance_key}]"
+    if hasattr(target_obj, "name"):
+        return str(target_obj.name)
+    return str(target_obj)
+
+
+def _normalize_decision_targets(target: Any, targets: Sequence[Any] | None = None) -> list[Any]:
+    raw_items: list[Any] = []
+    for item in (target if isinstance(target, (list, tuple)) else [target]):
+        if item is not None:
+            raw_items.append(item)
+    if targets is not None:
+        raw_items.extend(t for t in targets if t is not None)
+    out: list[Any] = []
+    seen_keys: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, str):
+            item = item.strip()
+            if not item:
+                continue
+        key = _stringify_decision_target(item)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            out.append(item)
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """Unified decision receipt shared by Reviewer `decide()` and branch-scoped Fault Supervisors."""
+
+    action: Literal["ok", "rework", "retry", "wait", "waive", "escalate", "abort"]
+    target: Any = None
+    instructions: str | None = None
+    wait_key: str | None = None
+    fallback_data: Any = None
+    report: dict[str, Any] | None = None
+    reason: str | None = None
+    progress_metric: float | int | None = None
+    data: dict[str, Any] | None = None
+    targets: tuple[Any, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.action not in VALID_DECISION_ACTIONS:
+            raise ContractError(f"unsupported decision action {self.action!r}")
+
+    @classmethod
+    def ok(
+        cls,
+        reason: str | None = None,
+        *,
+        data: dict[str, Any] | None = None,
+        progress_metric: float | int | None = None,
+    ) -> Decision:
+        return cls(action="ok", reason=reason, data=data, progress_metric=progress_metric)
+
+    @classmethod
+    def rework(
+        cls,
+        target: Any = None,
+        instructions: str = "",
+        *,
+        targets: Sequence[Any] | None = None,
+        progress_metric: float | int | None = None,
+        reason: str | None = None,
+    ) -> Decision:
+        norm = _normalize_decision_targets(target, targets)
+        if not norm:
+            raise InvalidReworkTargetError("rework decision requires a non-empty target")
+        return cls(
+            action="rework",
+            target=norm[0],
+            instructions=instructions,
+            progress_metric=progress_metric,
+            reason=reason,
+            targets=tuple(norm) if len(norm) > 1 else None,
+        )
+
+    @classmethod
+    def retry(cls, instructions: str = "", *, target: Any = None, reason: str | None = None) -> Decision:
+        return cls(action="retry", target=target, instructions=instructions, reason=reason)
+
+    @classmethod
+    def wait(cls, wait_key: str, *, reason: str | None = None) -> Decision:
+        if not isinstance(wait_key, str) or not wait_key.strip():
+            raise ContractError("wait decision requires a non-empty wait_key")
+        return cls(action="wait", wait_key=wait_key, reason=reason)
+
+    @classmethod
+    def waive(cls, fallback_data: Any = None, *, target: Any = None, reason: str | None = None) -> Decision:
+        return cls(action="waive", target=target, fallback_data=fallback_data, reason=reason)
+
+    @classmethod
+    def escalate(cls, report: dict[str, Any] | str | None = None, *, reason: str | None = None) -> Decision:
+        if isinstance(report, str):
+            return cls(action="escalate", report=None, reason=report if reason is None else reason)
+        return cls(action="escalate", report=dict(report) if isinstance(report, Mapping) else None, reason=reason)
+
+    @classmethod
+    def abort(cls, reason: str = "aborted", *, report: dict[str, Any] | None = None) -> Decision:
+        return cls(action="abort", reason=reason, report=report)
+
+    def to_dict(self) -> dict[str, Any]:
+        target_val: str | None = _stringify_decision_target(self.target) if self.target is not None else None
+        out: dict[str, Any] = {
+            "action": self.action,
+            "target": target_val,
+            "instructions": self.instructions,
+            "wait_key": self.wait_key,
+            "fallback_data": self.fallback_data,
+            "report": self.report,
+            "reason": self.reason,
+            "progress_metric": self.progress_metric,
+            "data": self.data,
+        }
+        if self.targets is not None:
+            out["targets"] = [_stringify_decision_target(t) for t in self.targets]
+        return out
+
+    @classmethod
+    def coerce(cls, raw: Any) -> Decision:
+        if isinstance(raw, Decision):
+            return raw
+        if isinstance(raw, Snapshot):
+            raw = raw.data
+        if isinstance(raw, bool):
+            if raw is True:
+                return cls.ok()
+            raise ContractError("boolean False cannot specify a rework target; return Decision.rework(target, ...)")
+        if isinstance(raw, Mapping):
+            action = raw.get("action")
+            if not isinstance(action, str) or action not in VALID_DECISION_ACTIONS:
+                raise ContractError(f"invalid or missing decision action in {raw!r}")
+            raw_targets = raw.get("targets")
+            if isinstance(raw_targets, (list, tuple)) or isinstance(raw.get("target"), (list, tuple)):
+                norm = _normalize_decision_targets(
+                    raw.get("target"),
+                    raw_targets if isinstance(raw_targets, (list, tuple)) else None,
+                )
+                primary_target = norm[0] if norm else raw.get("target")
+                extra_targets = tuple(norm) if len(norm) > 1 else None
+            else:
+                primary_target = raw.get("target")
+                extra_targets = None
+            return cls(
+                action=action,  # type: ignore[arg-type]
+                target=primary_target,
+                instructions=raw.get("instructions"),
+                wait_key=raw.get("wait_key"),
+                fallback_data=raw.get("fallback_data"),
+                report=raw.get("report"),
+                reason=raw.get("reason"),
+                progress_metric=raw.get("progress_metric"),
+                data=raw.get("data"),
+                targets=extra_targets,
+            )
+        raise ContractError(f"cannot coerce {type(raw).__name__} into Decision")
+
+
+from ._policies import CircuitBreakerPolicy, SupervisionPolicy
+
+
 __all__ = [
-    "ArtifactDecl",
-    "ArtifactHandle",
-    "ArtifactMap",
-    "CircuitBreakerPolicy",
-    "CircuitBreakerTrippedError",
-    "ContractError",
-    "Decision",
-    "DirtyWorkspaceError",
-    "GitCommitRef",
-    "GitMergeConflictError",
-    "InvalidReworkTargetError",
-    "SchemaValidationError",
-    "Snapshot",
-    "SupervisionPolicy",
-    "TriadBoundaryError",
-    "UndeclaredArtifactError",
-    "VALID_DECISION_ACTIONS",
-    "WorkflowError",
-    "WorkflowExecutionError",
-    "_guess_media_type",
-    "compile_schema",
-    "synthesize_mock",
-    "validate_schema",
+    "ArtifactDecl", "ArtifactHandle", "ArtifactMap", "CircuitBreakerPolicy", "CircuitBreakerTrippedError",
+    "ContractError", "Decision", "DirtyWorkspaceError", "GitCommitRef", "GitMergeConflictError",
+    "InvalidReworkTargetError", "SchemaValidationError", "Snapshot", "SupervisionPolicy",
+    "TriadBoundaryError", "UndeclaredArtifactError", "VALID_DECISION_ACTIONS", "WorkflowError",
+    "WorkflowExecutionError", "_guess_media_type", "compile_schema", "synthesize_mock", "validate_schema",
 ]

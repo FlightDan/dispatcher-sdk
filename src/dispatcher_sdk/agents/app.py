@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..recovery import Reconciler, RecoveryOutcome
+
 from collections.abc import Callable, Mapping, Sequence
 import contextvars
 import json
@@ -39,14 +41,12 @@ from .ports import AgentRuntimeAdapter
 from .preflight import preflight_agents
 from .spec import ApplicationSpec
 
-_ACTIVE_APPS_LOCK = threading.RLock()
-_ACTIVE_APPS_BY_URL: dict[str, AgentApp] = {}
+from . import _native_receipts, _routes
 
 
 @DBOS.workflow()
-def _agent_invocation_wf(db_url: str, invocation_id: str) -> Any:
-    with _ACTIVE_APPS_LOCK:
-        app = _ACTIVE_APPS_BY_URL.get(db_url)
+def _agent_invocation_wf(db_url: str, invocation_id: str, application_key: str = "") -> Any:
+    app = _routes.active(db_url, application_key)
     if app is None:
         raise RuntimeError(f"AgentApp for {db_url!r} is not active in this process")
     return execute_invocation(app, invocation_id)
@@ -61,6 +61,8 @@ class AgentApp:
         *,
         state_dir: str | Path,
         database_url: str | None = None,
+        reconciler: Reconciler | None = None,
+        application_key: str = "",
         base_dir: str | Path | None = None,
         adapter: AgentRuntimeAdapter | None = None,
         adapters: Mapping[str, AgentRuntimeAdapter] | None = None,
@@ -78,6 +80,10 @@ class AgentApp:
             spec = ApplicationSpec.from_yaml(spec)
         self.spec = spec if isinstance(spec, ApplicationSpec) else ApplicationSpec.from_mapping(spec)
         self.base_dir = Path(base_dir or Path.cwd()).resolve()
+        self.reconciler = reconciler
+        if not isinstance(application_key, str):
+            raise TypeError("application_key must be a string")
+        self.application_key = application_key
         self._spec_dict = self.spec.to_dict()
         self._agents: dict[str, dict[str, Any]] = self._spec_dict["agents"]
         self._defaults: dict[str, Any] = self._spec_dict["defaults"]
@@ -154,17 +160,14 @@ class AgentApp:
         self._cancel_events: dict[str, threading.Event] = {}
         self._wf_handles: dict[str, Any] = {}
         self._executing_invocations: set[str] = set()
-        self._instance_locks: dict[str, threading.Lock] = {}
-        self._session_owners: dict[str, str] = {}
         self._triggers_paused = False
         self._trigger_stop = threading.Event()
         self._trigger_thread: threading.Thread | None = None
         self._state_trigger_retry = StateTriggerRetry(self)
 
-        with _ACTIVE_APPS_LOCK:
-            _ACTIVE_APPS_BY_URL[self.db.target.url] = self
         try:
-            startup_rec = self.reconcile_startup()
+            _routes.register(self)
+            startup_rec = reconcile_app_startup(self)
             self.db.launch_dbos(run_migrations=True)
             for rec_inv_id in startup_rec["recovered_invocations"]:
                 try:
@@ -172,9 +175,7 @@ class AgentApp:
                 except Exception:
                     pass
         except BaseException:
-            with _ACTIVE_APPS_LOCK:
-                if _ACTIVE_APPS_BY_URL.get(self.db.target.url) is self:
-                    del _ACTIVE_APPS_BY_URL[self.db.target.url]
+            _routes.unregister(self)
             self.db.close()
             raise
 
@@ -184,6 +185,9 @@ class AgentApp:
             for role_name, cfg in self._agents.items()
             if (cfg.get("concurrency") or {}).get("agent") is not None
         }
+        from ._lifecycle import redeliver_run_cancels
+        redeliver_run_cancels(self)
+        _native_receipts.reconcile_app_receipts(self)
         reconcile_queued_invocations(self)
         dispatch_state_triggers(self)
 
@@ -295,7 +299,8 @@ class AgentApp:
                     if existing is not None:
                         existing_meta = existing["metadata_json"] or {}
                         if (
-                            existing["agent"] != role
+                            existing["application_key"] != self.application_key
+                            or existing["agent"] != role
                             or existing["input_json"] != norm_input_json
                             or existing["parent_invocation_id"] != parent_invocation_id
                             or existing_meta.get("_sdk_caller_agent") != caller_agent
@@ -386,6 +391,7 @@ class AgentApp:
 
                     conn.execute(
                         sa.insert(sdk_invocations).values(
+                            application_key=self.application_key,
                             invocation_id=invocation_id,
                             request_id=req_id,
                             run_id=run_id,
@@ -412,6 +418,8 @@ class AgentApp:
 
             for cid in to_cancel:
                 self._signal_cancel(cid)
+            for cid in to_cancel:
+                dispatch_state_triggers(self, cid)
             queue = self._agent_queues.get(role) or self._app_queue
             eff_refund_scope = (
                 (parent_budget_scope_id if parent_budget_scope_id is not None else parent_invocation_id)
@@ -436,16 +444,11 @@ class AgentApp:
     def _resolve_session_id(
         self, role: str, cfg: Mapping[str, Any], input_data: Any, *, run_id: str, session_key: str | None, inst_key: str | None, invocation_id: str, session_mode: str | None = None
     ) -> str:
-        return resolve_session_id(role, cfg, input_data, run_id=run_id, session_key=session_key, inst_key=inst_key, invocation_id=invocation_id, session_mode=session_mode)
+        key = resolve_session_id(role, cfg, input_data, run_id=run_id, session_key=session_key, inst_key=inst_key, invocation_id=invocation_id, session_mode=session_mode)
+        return canonical_json([self.application_key, key]) if self.application_key else key
 
     def _has_unrecovered_intent(self, state_dir: str, inv_id: str) -> bool:
         return has_unrecovered_intent(self, state_dir, inv_id)
-
-    def _session_lock(self, session_key: str) -> threading.Lock:
-        with self._lock:
-            if session_key not in self._instance_locks:
-                self._instance_locks[session_key] = threading.Lock()
-            return self._instance_locks[session_key]
 
     def _ancestor_ids(self, invocation_id: str) -> tuple[str, ...]:
         return ancestor_ids(self, invocation_id)
@@ -541,11 +544,12 @@ class AgentApp:
 
     def get_invocation(self, invocation_id: str) -> dict[str, Any] | None:
         with self.db.connect() as conn:
-            row = conn.execute(sa.select(sdk_invocations).where(sdk_invocations.c.invocation_id == invocation_id)).mappings().first()
+            row = conn.execute(sa.select(sdk_invocations).where(sdk_invocations.c.invocation_id == invocation_id,
+                               sdk_invocations.c.application_key == self.application_key)).mappings().first()
             return None if row is None else self._decode_invocation(row)
 
     def list_invocations(self, *, agent: str | None = None, run_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        stmt = sa.select(sdk_invocations).order_by(sdk_invocations.c.created_at.asc()).limit(limit)
+        stmt = sa.select(sdk_invocations).where(sdk_invocations.c.application_key == self.application_key).order_by(sdk_invocations.c.created_at.asc()).limit(limit)
         if agent is not None:
             stmt = stmt.where(sdk_invocations.c.agent == agent)
         if run_id is not None:
@@ -576,8 +580,14 @@ class AgentApp:
                 for r in rows
             ]
 
+    def resolve_native(self, intent_key: str, outcome: RecoveryOutcome) -> None:
+        _native_receipts.resolve_app_native(self, intent_key, outcome)
+
     def reconcile_startup(self) -> dict[str, list[str]]:
-        return reconcile_app_startup(self)
+        result = reconcile_app_startup(self)
+        _native_receipts.reconcile_app_receipts(self)
+        reconcile_queued_invocations(self)
+        return result
 
     def resolve_recovery(self, intent_key: str, *, resolution: str, result: Any = None, error: str | None = None) -> dict[str, Any]:
         return resolve_invocation_recovery(
@@ -624,9 +634,7 @@ class AgentApp:
             self._drain_wf_handle(inv_id, timeout=3.0)
         if self._trigger_thread is not None:
             self._trigger_thread.join(timeout=2.0)
-        with _ACTIVE_APPS_LOCK:
-            if _ACTIVE_APPS_BY_URL.get(self.db.target.url) is self:
-                del _ACTIVE_APPS_BY_URL[self.db.target.url]
+        _routes.unregister(self)
         self.db.close()
 
     def __enter__(self) -> AgentApp:

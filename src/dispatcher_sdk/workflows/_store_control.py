@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from collections.abc import Callable, Mapping, Sequence
+from uuid import uuid4
+
+from ..core._tables import run_cancel_targets
 import json
 import time
 from typing import Any
@@ -30,6 +34,22 @@ _UNSET: Any = object()
 
 def _json_dumps(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def artifact_digests(value: Any) -> set[str]:
+    digests: set[str] = set()
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            digest = value.get("sha256")
+            if isinstance(digest, str):
+                digests.add(digest)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(value)
+    return digests
 
 
 class WorkflowControlOps:
@@ -73,6 +93,8 @@ class WorkflowControlOps:
         request_obj: Any = _UNSET,
         reset_stage: str | None = None,
         allow_cancelled: bool = False,
+        max_rounds_delta: int | Mapping[str, int] = 0,
+        release_waits: bool | Sequence[str] | None = None,
     ) -> dict[str, Any]:
         return self._reopen(
             run_id,
@@ -80,7 +102,8 @@ class WorkflowControlOps:
             request_obj=request_obj,
             reset_stage=reset_stage,
             allow_cancelled=allow_cancelled,
-            release_open_waits=True,
+            release_waits=release_waits,
+            max_rounds_delta=max_rounds_delta,
         )
 
     def _reopen(
@@ -91,15 +114,26 @@ class WorkflowControlOps:
         request_obj: Any,
         reset_stage: str | None,
         allow_cancelled: bool,
-        release_open_waits: bool,
+        release_waits: bool | Sequence[str] | None = None,
+        release_open_waits: bool | None = None,
+        max_rounds_delta: int | Mapping[str, int] = 0,
     ) -> dict[str, Any]:
+        from ._reopen import reset_reopen_scope
         from ._run_lease import clear_run_lease_record, signal_superseded_drivers
+
+        if release_waits is None and release_open_waits is not None:
+            release_waits = release_open_waits
 
         now = time.time()
         with self.run_transaction(run_id, control=True) as conn:
             run_row = conn.execute(sa.select(wf_runs).where(wf_runs.c.run_id == run_id)).mappings().first()
             if run_row is None:
                 raise KeyError(f"unknown workflow run {run_id!r}")
+            parked = run_row["parked_report_json"] or {}
+            if run_row["status"] == "parked_action_required" and parked.get("type") in (
+                "RecoveryRequiredError", "InvocationCleanupPending",
+            ):
+                raise ContractError("resume the parked operation with run() to preserve its execution identity")
             if str(run_row["status"]) == "cancelled" and not allow_cancelled:
                 raise ContractError("cancelled workflow run cannot be reopened")
             if str(run_row["status"]) == "succeeded" and not reset_stage:
@@ -118,80 +152,7 @@ class WorkflowControlOps:
             if request_obj is not _UNSET:
                 run_values["request_json"] = request_obj
             conn.execute(sa.update(wf_runs).where(wf_runs.c.run_id == run_id).values(**run_values))
-            loop_rows = (
-                conn.execute(
-                    sa.select(
-                        wf_converge_loops.c.loop_key,
-                        wf_converge_loops.c.current_round,
-                        wf_converge_loops.c.max_rounds,
-                    ).where(
-                        wf_converge_loops.c.run_id == run_id,
-                        wf_converge_loops.c.state.in_(("tripped", "active")),
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            for loop_r in loop_rows:
-                new_max = loop_r["max_rounds"]
-                if release_open_waits and new_max is not None:
-                    headroom = max(1, min(15, int(new_max) - 1))
-                    new_max = max(int(new_max), int(loop_r["current_round"]) + headroom)
-                conn.execute(
-                    sa.update(wf_converge_loops)
-                    .where(
-                        wf_converge_loops.c.run_id == run_id,
-                        wf_converge_loops.c.loop_key == loop_r["loop_key"],
-                    )
-                    .values(
-                        state="active",
-                        max_rounds=new_max,
-                        stagnant_rounds=0,
-                        target_rework_counts_json={},
-                        tripped_reason=None,
-                        blocker_report_json=None,
-                    )
-                )
-            conn.execute(sa.delete(wf_decisions).where(wf_decisions.c.run_id == run_id, wf_decisions.c.applied == 0))
-            if release_open_waits:
-                conn.execute(
-                    sa.update(wf_waits)
-                    .where(wf_waits.c.run_id == run_id, wf_waits.c.state == "open")
-                    .values(state="released", released_at=now)
-                )
-            tickets = self.list_tickets(run_id)
-            by_id = {t["ticket_id"]: t for t in tickets}
-            invalidated_revs: dict[str, int] = {}
-            if reset_stage:
-                for tid, trow in by_id.items():
-                    if trow["role"] == reset_stage or tid == reset_stage:
-                        for dep_tid, next_rev in TicketLineageMachine.compute_rework_invalidation(by_id, tid).items():
-                            invalidated_revs[dep_tid] = max(invalidated_revs.get(dep_tid, 0), next_rev)
-            for tid, trow in by_id.items():
-                if tid in invalidated_revs:
-                    next_state = "pending" if (trow["role"] == reset_stage or tid == reset_stage) else "invalidated"
-                    conn.execute(
-                        sa.update(wf_tickets)
-                        .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == tid)
-                        .values(current_rev=invalidated_revs[tid], state=next_state, error_json=None, updated_at=now)
-                    )
-                elif trow["state"] in ("failed", "parked", "running", "supervising", "waiting", "cancelled"):
-                    cur_rev = int(trow["current_rev"])
-                    set_rev = int(trow["settled_rev"])
-                    if trow["state"] in ("failed", "parked", "cancelled"):
-                        next_rev = max(cur_rev, set_rev) + 1
-                    else:
-                        next_rev = max(cur_rev, set_rev + 1) if set_rev >= cur_rev else cur_rev
-                    conn.execute(
-                        sa.update(wf_tickets)
-                        .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == tid)
-                        .values(current_rev=next_rev, state="pending", error_json=None, updated_at=now)
-                    )
-            reopen_loops = {
-                str(by_id[tid]["owner_loop_key"]) for tid in invalidated_revs if by_id[tid].get("owner_loop_key")
-            }
-            for lk in sorted(reopen_loops):
-                self.reopen_loop(run_id, lk, control=True)
+            reset_reopen_scope(self, conn, run_id, reset_stage, max_rounds_delta, release_waits, now)
             clear_run_lease_record(conn, run_id)
             upsert_row(
                 conn,
@@ -227,12 +188,13 @@ class WorkflowControlOps:
             sa.update(wf_tickets)
             .where(
                 wf_tickets.c.run_id == run_id,
-                wf_tickets.c.state.in_(["pending", "running", "waiting", "supervising"]),
+                wf_tickets.c.state.in_(["pending", "running", "waiting", "supervising", "faulted"]),
             )
             .values(state=state, error_json=err_doc, updated_at=now)
         )
 
-    def cancel_run(self, run_id: str, *, reason: str = "cancelled") -> dict[str, Any]:
+    def cancel_run(self, run_id: str, *, reason: str = "cancelled",
+                   notify: Callable[[Sequence[str]], None] | None = None) -> dict[str, Any]:
         from ._run_lease import signal_superseded_drivers
 
         now = time.time()
@@ -243,6 +205,16 @@ class WorkflowControlOps:
             run_row = conn.execute(r_stmt).mappings().first()
             if run_row is None:
                 raise KeyError(f"unknown workflow run {run_id!r}")
+            epoch = int(run_row["reopen_epoch"])
+            def dispatch_targets() -> None:
+                if notify:
+                    with self.db.connect() as reader:
+                        ids: list[str] = list(reader.scalars(sa.select(run_cancel_targets.c.invocation_id).where(
+                            run_cancel_targets.c.run_id == run_id, run_cancel_targets.c.reopen_epoch == epoch,
+                        )))
+                    notify(ids)
+            if run_row["status"] == "cancelled":
+                self._local.after_commit.append(dispatch_targets)
             if str(run_row["status"]) in ("succeeded", "cancelled"):
                 return self.get_run(run_id)
             err_doc = {"type": "Cancelled", "message": reason}
@@ -253,9 +225,21 @@ class WorkflowControlOps:
             )
             if int(res.rowcount or 0) > 0:
                 self._finish_active_tickets(conn, run_id, "cancelled", err_doc, now)
+                active = sdk_invocations.c.state.in_(("queued", "running"))
+                tree = sa.select(sdk_invocations.c.invocation_id).where(
+                    sdk_invocations.c.run_id == run_id, active).cte("cancel_tree", recursive=True)
+                tree = tree.union(sa.select(sdk_invocations.c.invocation_id).join(
+                    tree, sdk_invocations.c.parent_invocation_id == tree.c.invocation_id))
+                ids: list[str] = list(conn.execute(sa.select(sdk_invocations.c.invocation_id).where(
+                    sdk_invocations.c.invocation_id.in_(sa.select(tree.c.invocation_id)), active,
+                ).order_by(sdk_invocations.c.invocation_id).with_for_update()).scalars())
+                if ids:
+                    conn.execute(sa.insert(run_cancel_targets), [
+                        {"run_id": run_id, "reopen_epoch": epoch, "invocation_id": iid} for iid in ids
+                    ])
                 conn.execute(
                     sa.update(sdk_invocations)
-                    .where(sdk_invocations.c.run_id == run_id, sdk_invocations.c.state.in_(["queued", "running"]))
+                    .where(sdk_invocations.c.invocation_id.in_(ids))
                     .values(cancel_requested=1, updated_at=now)
                 )
                 self._trace(conn, run_id, "run_cancelled", payload={"reason": reason})
@@ -263,6 +247,7 @@ class WorkflowControlOps:
                 if after_commit is not None:
                     next_epoch = int(run_row["reopen_epoch"]) + 1
                     after_commit.append(lambda: signal_superseded_drivers(self.db.target.url, run_id, next_epoch))
+                    after_commit.append(dispatch_targets)
             return self.get_run(run_id)
 
     def deliver_notifications(
@@ -273,55 +258,75 @@ class WorkflowControlOps:
         target_key: str = "stall_notification",
         limit: int = 32,
         blobs: Any = None,
+        with_message_id: bool = False,
     ) -> int:
         from .contracts import ArtifactHandle
 
+        from ..agents._execution_owner import invocation_execution_owner
+        from ..core.errors import WorkspaceBusyError
+
+        if getattr(self._local, "tx_conn", None) is not None:
+            raise ContractError("notification delivery requires its own transaction boundary")
+        eligible = (sdk_mailbox.c.state.in_(("pending", "delivering")),
+                    sdk_mailbox.c.target_key == target_key, sdk_mailbox.c.run_id == run_id)
+        with self.transaction(read_only=True) as conn:
+            ids: list[str] = list(conn.scalars(sa.select(sdk_mailbox.c.msg_id).where(*eligible)
+                                    .order_by(sdk_mailbox.c.created_at).limit(max(1, int(limit)))))
         delivered = 0
-        with self.transaction() as wconn:
-            rows = (
-                wconn.execute(
-                    sa.select(sdk_mailbox)
-                    .where(
-                        sdk_mailbox.c.state == "pending",
-                        sdk_mailbox.c.target_key == target_key,
-                        sdk_mailbox.c.run_id == run_id,
-                    )
-                    .order_by(sdk_mailbox.c.created_at.asc())
-                    .limit(max(1, int(limit)))
-                )
-                .mappings()
-                .all()
-            )
-            for r in rows:
-                raw_p = r["payload_json"]
-                payload = json.loads(raw_p) if isinstance(raw_p, str) else raw_p
-                if isinstance(payload, dict) and blobs is not None:
-                    blob_ref = payload.get("_sdk_blob") or payload.get("_modport_blob")
-                    if blob_ref is not None:
-                        payload = ArtifactHandle.from_dict(blob_ref, blob_store=blobs).read_json()
-                try:
-                    callback(dict(payload) if isinstance(payload, dict) else {"payload": payload})
-                except Exception:
-                    continue
-                wconn.execute(
-                    sa.update(sdk_mailbox)
-                    .where(
-                        sdk_mailbox.c.msg_id == r["msg_id"],
-                        sdk_mailbox.c.target_key == target_key,
-                        sdk_mailbox.c.run_id == run_id,
-                    )
-                    .values(state="delivered")
-                )
-                delivered += 1
+        for msg_id in ids:
+            token = uuid4().hex
+            try:
+                with invocation_execution_owner(self.db, "mailbox-delivery:" + msg_id):
+                    with self.transaction() as conn:
+                        row = conn.execute(sa.select(sdk_mailbox).where(*eligible, sdk_mailbox.c.msg_id == msg_id)
+                                           .with_for_update()).mappings().first()
+                        if row is None:
+                            continue
+                        conn.execute(sa.update(sdk_mailbox).where(sdk_mailbox.c.msg_id == msg_id)
+                                     .values(state="delivering", claim_token=token))
+                    match = (sdk_mailbox.c.msg_id == msg_id, sdk_mailbox.c.claim_token == token)
+                    try:
+                        raw = row["payload_json"]
+                        payload = json.loads(raw) if isinstance(raw, str) else raw
+                        if isinstance(payload, dict) and blobs is not None:
+                            ref = payload.get("_sdk_blob") or payload.get("_modport_blob")
+                            if ref is not None:
+                                payload = ArtifactHandle.from_dict(ref, blob_store=blobs).read_json()
+                        body = dict(payload) if isinstance(payload, dict) else {"payload": payload}
+                        if with_message_id:
+                            callback(msg_id, body)
+                        else:
+                            callback(body)
+                    except Exception:
+                        with self.transaction() as conn:
+                            conn.execute(sa.update(sdk_mailbox).where(*match).values(state="pending", claim_token=None))
+                        continue
+                    with self.transaction() as conn:
+                        ack = conn.execute(sa.update(sdk_mailbox).where(*match).values(state="delivered", claim_token=None))
+                        delivered += int(ack.rowcount == 1)
+            except WorkspaceBusyError:
+                continue
         return delivered
 
     def live_blob_digests(self) -> set[str]:
+        from ..core._tables import metadata
+
         digests: set[str] = set()
-        with self.transaction(read_only=True) as conn:
-            for row in conn.execute(sa.select(wf_snapshots.c.artifacts_json)).all():
-                artifacts = row[0]
-                if isinstance(artifacts, dict):
-                    for item in artifacts.values():
-                        if isinstance(item, dict) and isinstance(item.get("sha256"), str):
-                            digests.add(item["sha256"])
+        with self.db.connect() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN")
+            else:
+                conn.execution_options(isolation_level="REPEATABLE READ")
+            for table in metadata.sorted_tables:
+                cols = [col for col in table.c if col.name.endswith("_json")]
+                if not cols:
+                    continue
+                for row in conn.execute(sa.select(*cols)):
+                    for value in row:
+                        if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+                            try:
+                                value = json.loads(value)
+                            except ValueError:
+                                continue
+                        digests.update(artifact_digests(value))
         return digests

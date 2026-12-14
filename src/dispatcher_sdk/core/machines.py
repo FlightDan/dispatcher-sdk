@@ -9,6 +9,7 @@ from typing import Any, Literal
 IntentState = Literal[
     "not_launched",
     "performing",
+    "retry_authorized",
     "completed",
     "indeterminate",
     "recovery_required",
@@ -95,6 +96,13 @@ class IntentMachine:
                 return "cancelled_prelaunch"
             raise ValueError(f"invalid IntentMachine transition: ({state!r}, {event!r})")
 
+        if state == "retry_authorized":
+            if event == "begin_perform":
+                return "performing"
+            if event == "crash_or_recheck":
+                return state
+            raise ValueError(f"invalid IntentMachine transition: ({state!r}, {event!r})")
+
         if state == "performing":
             if event == "commit_receipt":
                 return "completed"
@@ -137,7 +145,7 @@ class IntentMachine:
 
     @staticmethod
     def can_safely_retry(state: IntentState) -> bool:
-        return state == "not_launched"
+        return state in ("not_launched", "retry_authorized")
 
     @staticmethod
     def requires_recovery(state: IntentState) -> bool:
@@ -245,6 +253,7 @@ class TicketLineageMachine:
         if target_ticket_id not in tickets:
             raise KeyError(target_ticket_id)
         target = tickets[target_ticket_id]
+        t_scope = str(target.get("scope_path") or "")
         updates: dict[str, int] = {
             target_ticket_id: max(int(target["current_rev"]), int(target["settled_rev"])) + 1
         }
@@ -259,11 +268,25 @@ class TicketLineageMachine:
                     updates[tid] = max(int(row["current_rev"]), int(row["settled_rev"])) + 1
                     changed = True
                     continue
-                if row.get("kind") == "subworkflow" and row.get("state") == "settled":
-                    t_scope = str(target.get("scope_path") or "")
+                if row.get("kind") == "subworkflow" and row.get("state") in {
+                    "settled",
+                    "failed",
+                    "parked",
+                    "cancelled",
+                }:
                     if t_scope == tid or t_scope.startswith(tid + "/"):
                         updates[tid] = max(int(row["current_rev"]), int(row["settled_rev"])) + 1
                         changed = True
+                        continue
+                row_scope = str(row.get("scope_path") or "")
+                if row_scope and any(
+                    tickets.get(u_tid, {}).get("kind") == "subworkflow"
+                    and not (t_scope == u_tid or t_scope.startswith(u_tid + "/"))
+                    and (row_scope == u_tid or row_scope.startswith(u_tid + "/"))
+                    for u_tid in tuple(updates)
+                ):
+                    updates[tid] = max(int(row["current_rev"]), int(row["settled_rev"])) + 1
+                    changed = True
         return updates
 
     @staticmethod

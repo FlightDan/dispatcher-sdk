@@ -55,10 +55,14 @@ def _extract_tickets_and_encode(value: Any, *, lineage: list[tuple[str, int]]) -
             lineage.append(pair)
         return {"__sdk_ticket__": value.ticket_id, "rev": int(value.rev)}
     if isinstance(value, Snapshot):
+        if value.fault is not None:
+            raise value.fault
         pair = (value.ticket_id, int(value.rev))
         if pair not in lineage:
             lineage.append(pair)
         return {"__sdk_snapshot__": value.ticket_id, "rev": int(value.rev)}
+    if getattr(value, "fault", None) is not None:
+        raise value.fault
     if isinstance(value, ArtifactHandle):
         return {"__sdk_artifact__": value.to_dict()}
     if isinstance(value, GitCommitRef):
@@ -85,6 +89,8 @@ def _encode_subworkflow_output(
     git_commits: list[GitCommitRef],
 ) -> Any:
     if isinstance(value, Snapshot):
+        if value.fault is not None:
+            raise value.fault
         pair = (value.ticket_id, int(value.rev))
         if pair not in lineage:
             lineage.append(pair)
@@ -93,6 +99,8 @@ def _encode_subworkflow_output(
         if value.git_commit is not None:
             git_commits.append(value.git_commit)
         return value.data
+    if getattr(value, "fault", None) is not None:
+        raise value.fault
     if isinstance(value, ArtifactHandle):
         artifacts.setdefault(value.name, value)
         return value.to_dict()

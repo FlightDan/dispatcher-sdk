@@ -12,6 +12,8 @@ from ..core.db import wf_converge_loops, wf_decisions, wf_tickets
 from ..core.machines import TicketLineageMachine
 from ._rework_targets import (
     _format_target_candidate,
+    _invalidate_multi_rework_lineage,
+    _invalidate_rework_lineage,
     collect_reachable_rework_targets,
     resolve_rework_target,
     resolve_rework_targets,
@@ -46,27 +48,57 @@ def _apply_loop_breaker(
     persisted_max = loop_row.get("max_rounds")
     max_candidates = [int(v) for v in (requested_max_rounds, persisted_max) if v is not None]
     max_rounds = max(max_candidates) if max_candidates else None
-    counts: dict[str, int] = dict(loop_row.get("target_rework_counts") or {})
     targets_list = list(resolved_targets) if resolved_targets else [(target_tid, target_row)]
+    counts: dict[str, int] = dict(loop_row.get("target_rework_counts") or {})
+
+    if breaker is None:
+        if max_rounds is not None and next_round > max_rounds:
+            reason = f"circuit breaker tripped on {loop_key!r}: next_round={next_round} > max_rounds={max_rounds}"
+            report: dict[str, Any] = {
+                "loop_key": loop_key,
+                "round": int(loop_row["current_round"]),
+                "next_round": next_round,
+                "target_ticket_id": target_tid,
+                "target_rework_counts": counts,
+                "stagnant_rounds": int(loop_row.get("stagnant_rounds") or 0),
+                "best_metric": loop_row.get("best_metric"),
+                "reason": reason,
+            }
+            if len(targets_list) > 1:
+                report["target_ticket_ids"] = [tid for tid, _ in targets_list]
+            conn.execute(
+                sa.update(wf_converge_loops)
+                .where(wf_converge_loops.c.run_id == run_id, wf_converge_loops.c.loop_key == loop_key)
+                .values(state="tripped", tripped_reason=reason, blocker_report_json=report)
+            )
+            store._trace(conn, run_id, "circuit_breaker_tripped", ticket_id=reviewer_ticket_id, payload=report)
+            return CircuitBreakerTrippedError(reason, report=report), reason, report
+        conn.execute(
+            sa.update(wf_converge_loops)
+            .where(wf_converge_loops.c.run_id == run_id, wf_converge_loops.c.loop_key == loop_key)
+            .values(state="active", current_round=next_round, converged_round=None, input_digest=None)
+        )
+        return None, None, None
+
+    prev_stagnant = int(loop_row.get("stagnant_rounds") or 0)
     for tid, _ in targets_list:
         counts[tid] = int(counts.get(tid, 0)) + 1
-    max_tid, max_row = max(targets_list, key=lambda pair: int(counts[pair[0]]))
-    new_count = int(counts[max_tid])
+    max_tid, max_row = max(targets_list, key=lambda pair: int(counts.get(pair[0], 0)))
     verdict = TicketLineageMachine.evaluate_circuit_breaker(
         loop_key=loop_key,
         next_round=next_round,
-        new_target_count=new_count,
-        stagnant_rounds=int(loop_row.get("stagnant_rounds") or 0),
+        new_target_count=int(counts.get(max_tid, 0)),
+        stagnant_rounds=prev_stagnant,
         best_metric=loop_row.get("best_metric"),
         current_metric=decision.progress_metric,
-        metric_goal="minimize" if breaker is None else breaker.metric_goal,
+        metric_goal=breaker.metric_goal,
         max_rounds=max_rounds,
-        max_rounds_per_target=None if breaker is None else breaker.max_rounds_per_target,
-        max_stagnant_rounds=None if breaker is None else breaker.max_stagnant_rounds,
+        max_rounds_per_target=breaker.max_rounds_per_target,
+        max_stagnant_rounds=breaker.max_stagnant_rounds,
         target_label=_format_target_candidate(max_row),
     )
     if verdict.tripped:
-        report: dict[str, Any] = {
+        report = {
             "loop_key": loop_key,
             "round": int(loop_row["current_round"]),
             "next_round": next_round,
@@ -106,81 +138,6 @@ def _apply_loop_breaker(
         )
     )
     return None, None, None
-
-
-def _invalidate_multi_rework_lineage(
-    conn: sa.Connection,
-    store: WorkflowStore,
-    *,
-    run_id: str,
-    tickets_by_id: Mapping[str, Mapping[str, Any]],
-    feedback_by_target: Mapping[str, dict[str, Any] | None],
-    loop_key: str | None,
-    now: float,
-) -> tuple[dict[str, int], list[str]]:
-    per_target = {
-        tid: TicketLineageMachine.compute_rework_invalidation(tickets_by_id, tid)
-        for tid in feedback_by_target
-    }
-    invalidation: dict[str, int] = {}
-    for inv_map in per_target.values():
-        for tid, next_rev in inv_map.items():
-            invalidation[tid] = max(invalidation.get(tid, 0), next_rev)
-    root_targets = {
-        tid
-        for tid in feedback_by_target
-        if not any(tid in inv_map for other_tid, inv_map in per_target.items() if other_tid != tid)
-    }
-    reopened_loops: list[str] = []
-    for tid, next_rev in invalidation.items():
-        row = tickets_by_id[tid]
-        fb_val = feedback_by_target.get(tid)
-        next_state = "pending" if tid in root_targets else "invalidated"
-        conn.execute(
-            sa.update(wf_tickets)
-            .where(wf_tickets.c.run_id == run_id, wf_tickets.c.ticket_id == tid)
-            .values(
-                current_rev=next_rev,
-                state=next_state,
-                rework_feedback_json=fb_val,
-                error_json=None,
-                updated_at=now,
-            )
-        )
-        owner_lk = row.get("owner_loop_key")
-        if owner_lk and owner_lk != loop_key and owner_lk not in reopened_loops:
-            reopened_round = store.reopen_loop(run_id, str(owner_lk))
-            reopened_loops.append(str(owner_lk))
-            store._trace(
-                conn,
-                run_id,
-                "loop_reopened",
-                ticket_id=tid,
-                payload={"loop_key": owner_lk, "new_round": reopened_round, "trigger_ticket": next(iter(feedback_by_target))},
-            )
-    return invalidation, reopened_loops
-
-
-def _invalidate_rework_lineage(
-    conn: sa.Connection,
-    store: WorkflowStore,
-    *,
-    run_id: str,
-    tickets_by_id: Mapping[str, Mapping[str, Any]],
-    target_tid: str,
-    feedback_obj: dict[str, Any] | None,
-    loop_key: str | None,
-    now: float,
-) -> tuple[dict[str, int], list[str]]:
-    return _invalidate_multi_rework_lineage(
-        conn,
-        store,
-        run_id=run_id,
-        tickets_by_id=tickets_by_id,
-        feedback_by_target={target_tid: feedback_obj},
-        loop_key=loop_key,
-        now=now,
-    )
 
 
 def apply_unified_decision(

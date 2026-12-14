@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import time
 from typing import Any
@@ -10,7 +11,23 @@ import sqlalchemy as sa
 
 from ..core.db import DatabaseManager, sdk_sessions, upsert_row
 
+from ..core._tables import session_turns
+from ..core.errors import WorkspaceBusyError
+
 _SESSION_MISSING: Any = object()
+_current_turn: ContextVar[tuple[str, str, int] | None] = ContextVar("sdk_session_turn", default=None)
+
+
+def protect_session_write(conn: sa.Connection, session_id: str) -> None:
+    row = conn.execute(sa.select(session_turns).where(session_turns.c.session_id == session_id)
+                       .with_for_update()).mappings().first()
+    turn = _current_turn.get()
+    if turn is not None and turn[0] == session_id:
+        if row is None or (row["owner"], row["generation"]) != turn[1:]:
+            raise WorkspaceBusyError("session turn was superseded")
+    elif row is not None and row["owner"] is not None:
+        raise WorkspaceBusyError(f"session {session_id!r} is processing another turn")
+
 
 
 def _load_session_messages(
@@ -24,6 +41,7 @@ def _load_session_messages(
     if db is None or not session_id:
         return []
     with db.begin() as conn:
+        protect_session_write(conn, session_id)
         row = conn.execute(
             sa.select(sdk_sessions.c.messages_json, sdk_sessions.c.metadata_json).where(
                 sdk_sessions.c.session_key == session_id
@@ -63,6 +81,7 @@ def _save_session_messages(
     if db is None:
         return
     with db.begin() as conn:
+        protect_session_write(conn, session_id)
         existing = conn.execute(
             sa.select(sdk_sessions.c.metadata_json).where(sdk_sessions.c.session_key == session_id)
         ).first()
@@ -94,6 +113,7 @@ def reset_session_messages(db: DatabaseManager | None, *, session_id: str | None
     if db is None or not session_id:
         return
     with db.begin() as conn:
+        protect_session_write(conn, session_id)
         conn.execute(
             sa.update(sdk_sessions)
             .where(sdk_sessions.c.session_key == session_id)
@@ -111,6 +131,7 @@ def commit_invocation_session(
     if db is None or not session_id:
         return
     with db.begin() as conn:
+        protect_session_write(conn, session_id)
         existing = conn.execute(
             sa.select(sdk_sessions.c.metadata_json).where(sdk_sessions.c.session_key == session_id)
         ).first()
@@ -152,6 +173,7 @@ def rollback_invocation_session(
     if db is None or not session_id:
         return
     with db.begin() as conn:
+        protect_session_write(conn, session_id)
         row = conn.execute(
             sa.select(sdk_sessions.c.messages_json, sdk_sessions.c.metadata_json).where(
                 sdk_sessions.c.session_key == session_id

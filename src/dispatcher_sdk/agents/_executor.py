@@ -90,16 +90,22 @@ def _execute_owned_invocation(app: AgentApp, invocation_id: str) -> Any:
     row = app.get_invocation(invocation_id)
     if row is None:
         raise KeyError(invocation_id)
-    if row["state"] == "cancelled" or row["cancel_requested"]:
+    if row["state"] in TERMINAL_INVOCATION_STATES:
+        return row["output"]
+    if row["cancel_requested"] and row["state"] != "queued":
+        raise RecoveryRequiredError("interrupted invocation has no confirmed cleanup receipt")
+    if row["cancel_requested"]:
         app._set_invocation_terminal(
             invocation_id,
             state="cancelled",
             error={"type": "Cancelled", "message": "cancelled before start"},
         )
         return None
-    if row["state"] in TERMINAL_INVOCATION_STATES:
-        return row["output"]
     blocked, _ = recover_invocation_intents(app, invocation_id, owns_execution=True)
+    if blocked and app.reconciler is not None:
+        from ._native_receipts import reconcile_invocation
+        if reconcile_invocation(app, invocation_id, requeue=False):
+            blocked = []
     if blocked:
         raise RecoveryRequiredError(
             f"invocation {invocation_id!r} has indeterminate external intent {blocked[0]!r}; manual resolution required",
@@ -330,6 +336,7 @@ def _execute_owned_invocation(app: AgentApp, invocation_id: str) -> Any:
                     on_agent_wait=_child_wait,
                     on_agent_cancel=_child_cancel,
                     context_payload={
+                        **(metadata.get("decision_context") or {}),
                         "invocation_id": invocation_id,
                         "agent": role,
                         "run_id": run_id,
@@ -488,6 +495,10 @@ def _execute_owned_invocation(app: AgentApp, invocation_id: str) -> Any:
             shutil.rmtree(app.state_dir / "workspaces" / invocation_id, ignore_errors=True)
         app.admission.release_slot(invocation_id)
         app.admission.release_memory(invocation_id)
+        if lock_reap == "unknown_orphan" and term_state == "cancelled":
+            term_state = "recovery_required"
+            term_kwargs = {"error": {"type": "InvocationCleanupPending", "message": f"process cleanup unconfirmed ({reap_state})",
+                                     "cause": term_kwargs.get("error")}}
         if cleanup_exc is not None and term_state == "succeeded":
             term_state = "failed"
             term_kwargs = {"error": {"type": type(cleanup_exc).__name__, "message": str(cleanup_exc)}}

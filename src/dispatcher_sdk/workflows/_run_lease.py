@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import os
@@ -312,6 +313,12 @@ def park_run_waiting_if_blocked(
         return int(res.rowcount or 0) > 0
 
 
+def subworkflow_waiter_pending(wt: Mapping[str, Any] | None) -> bool:
+    if wt is None or wt["state"] == "faulted":
+        return False
+    return wt["state"] != "settled" or wt["settled_rev"] < wt["current_rev"]
+
+
 def ready_tickets_for_run(engine: Any, run_id: str) -> list[dict[str, Any]]:
     tickets = engine.store.list_tickets(run_id)
     by_id = {t["ticket_id"]: t for t in tickets}
@@ -334,8 +341,7 @@ def ready_tickets_for_run(engine: Any, run_id: str) -> list[dict[str, Any]]:
                     for w_tid in waiters
                 )
                 still_waiting = not has_invalidated and any(
-                    (wt := by_id.get(w_tid)) is not None
-                    and (wt["state"] != "settled" or wt["settled_rev"] < wt["current_rev"])
+                    subworkflow_waiter_pending(by_id.get(w_tid))
                     for w_tid in waiters
                 )
                 if still_waiting:
@@ -372,4 +378,5 @@ __all__ = [
     "ready_tickets_for_run",
     "release_run_lease",
     "release_wait_atomic",
+    "subworkflow_waiter_pending",
 ]

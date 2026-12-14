@@ -190,7 +190,7 @@ def test_wheel_packaging_py_typed_and_cleanroom_surface(tmp_path: Path) -> None:
     import dispatcher_sdk
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert dispatcher_sdk.__version__ == "0.9.0.dev1"
+    assert dispatcher_sdk.__version__ == "0.9.0.dev2"
     assert not hasattr(dispatcher_sdk, "Dispatcher")
     assert not hasattr(dispatcher_sdk, "Orchestrator")
     for legacy_pkg in ("dispatcher_sdk.execution_kernel", "dispatcher_sdk.orchestrator", "dispatcher_sdk.observability"):
@@ -224,7 +224,7 @@ def test_wheel_packaging_py_typed_and_cleanroom_surface(tmp_path: Path) -> None:
         check=False,
     )
     assert build_proc.returncode == 0, build_proc.stderr + build_proc.stdout
-    wheels = list(wheel_dir.glob("dispatcher_sdk-0.9.0.dev1-*.whl"))
+    wheels = list(wheel_dir.glob("dispatcher_sdk-0.9.0.dev2-*.whl"))
     assert len(wheels) == 1
     wheel_path = wheels[0]
 
@@ -241,7 +241,7 @@ def test_wheel_packaging_py_typed_and_cleanroom_surface(tmp_path: Path) -> None:
 import importlib
 import dispatcher_sdk
 assert {str(wheel_path)!r} in str(dispatcher_sdk.__file__), dispatcher_sdk.__file__
-assert dispatcher_sdk.__version__ == "0.9.0.dev1"
+assert dispatcher_sdk.__version__ == "0.9.0.dev2"
 assert not hasattr(dispatcher_sdk, "Dispatcher")
 assert not hasattr(dispatcher_sdk, "Orchestrator")
 for mod in ("dispatcher_sdk.execution_kernel", "dispatcher_sdk.orchestrator", "dispatcher_sdk.observability"):
@@ -283,7 +283,7 @@ print("WHEEL_SURFACE_OK")
         check=False,
     )
     assert sdist_proc.returncode == 0, sdist_proc.stderr + sdist_proc.stdout
-    sdists = list(sdist_dir.glob("dispatcher_sdk-0.9.0.dev1*.tar.gz"))
+    sdists = list(sdist_dir.glob("dispatcher_sdk-0.9.0.dev2*.tar.gz"))
     assert len(sdists) == 1
     with tarfile.open(sdists[0], "r:gz") as tf:
         members = tf.getnames()

@@ -22,6 +22,13 @@ if TYPE_CHECKING:
         workflow,
     )
     from ._triad_codec import Ticket
+    from ._turn_control import ReviewVerdict
+    from ._user_state import (
+        DurableCounter,
+        DurableVar,
+        SnapshotBatch,
+        TicketFaultError,
+    )
     from ._runtime_bridge import EphemeralWorkspaceAdapter
     from .contracts import (
         VALID_DECISION_ACTIONS,
@@ -74,6 +81,11 @@ _LAZY_EXPORTS: dict[str, str] = {
     "StepHandle": "._dsl_core",
     "SubworkflowDefinition": "._dsl_core",
     "Ticket": "._triad_codec",
+    "DurableCounter": "._user_state",
+    "DurableVar": "._user_state",
+    "ReviewVerdict": "._turn_control",
+    "SnapshotBatch": "._user_state",
+    "TicketFaultError": "._user_state",
     "WorkflowContext": "._dsl",
     "WorkflowDefinition": "._dsl_core",
     "step": "._dsl_core",
@@ -152,6 +164,8 @@ __all__ = [
     "ConvergeTurn",
     "Decision",
     "DirtyWorkspaceError",
+    "DurableCounter",
+    "DurableVar",
     "EphemeralWorkspaceAdapter",
     "GitCommitRef",
     "GitMergeConflictError",
@@ -160,9 +174,11 @@ __all__ = [
     "HandoffNode",
     "InvalidReworkTargetError",
     "MergeResult",
+    "ReviewVerdict",
     "Role",
     "SchemaValidationError",
     "Snapshot",
+    "SnapshotBatch",
     "StepContext",
     "StepHandle",
     "SubworkflowDefinition",
@@ -170,6 +186,7 @@ __all__ = [
     "TestrunDiagnostic",
     "TestrunResult",
     "Ticket",
+    "TicketFaultError",
     "TriadBoundaryError",
     "UndeclaredArtifactError",
     "WorkflowContext",

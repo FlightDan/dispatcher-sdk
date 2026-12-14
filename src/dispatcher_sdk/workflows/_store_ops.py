@@ -10,11 +10,13 @@ from typing import Any
 
 import sqlalchemy as sa
 
+from ..core._tables import wf_effect_claims
 from ..core.db import (
-    DatabaseManager, upsert_row, wf_converge_loops,
+    DatabaseManager, sdk_kv_meta, upsert_row, wf_converge_loops,
     wf_decisions, wf_effects, wf_runs, wf_tickets, wf_trace, wf_waits,
 )
-from ..core.errors import MAX_DB_HANDLE_BYTES, canonical_json
+from ..core.errors import MAX_DB_HANDLE_BYTES, RecoveryRequiredError
+from ..recovery import RecoveryOutcome
 from ._store_control import _UNSET, WorkflowControlOps, _json_dumps
 from .contracts import ContractError
 
@@ -32,6 +34,7 @@ class WorkflowStoreOps(WorkflowControlOps):
     """Mixin implementing loop, decision, wait, effect, attempt, and trace queries over WorkflowStore."""
 
     db: DatabaseManager
+    _local: Any
 
     def transaction(self, *, read_only: bool = False) -> AbstractContextManager[sa.Connection]:
         raise NotImplementedError
@@ -41,56 +44,76 @@ class WorkflowStoreOps(WorkflowControlOps):
 
     def get_effect(self, run_id: str, effect_key: str) -> tuple[bool, Any]:
         with self.transaction(read_only=True) as conn:
-            row = (
-                conn.execute(
-                    sa.select(wf_effects.c.value_json).where(
-                        wf_effects.c.run_id == run_id, wf_effects.c.effect_key == effect_key
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if row is None:
-                return False, None
-            return True, json.loads(row["value_json"])
+            row = conn.execute(
+                sa.select(wf_effects.c.value_json).where(wf_effects.c.run_id == run_id, wf_effects.c.effect_key == effect_key)
+            ).mappings().first()
+            return (False, None) if row is None else (True, json.loads(row["value_json"]))
 
     def put_effect(self, run_id: str, effect_key: str, value: Any) -> Any:
         encoded = _json_dumps(value)
         _check_handle_limit(encoded, f"effect value ({effect_key})")
         with self.run_transaction(run_id) as conn:
-            existing = (
-                conn.execute(
-                    sa.select(wf_effects.c.value_json).where(
-                        wf_effects.c.run_id == run_id, wf_effects.c.effect_key == effect_key
-                    )
-                )
-                .mappings()
-                .first()
-            )
+            existing = conn.execute(
+                sa.select(wf_effects.c.value_json).where(wf_effects.c.run_id == run_id, wf_effects.c.effect_key == effect_key)
+            ).mappings().first()
             if existing is not None:
                 return json.loads(existing["value_json"])
-            conn.execute(
-                sa.insert(wf_effects).values(
-                    run_id=run_id, effect_key=effect_key, value_json=encoded, created_at=time.time()
-                )
-            )
+            conn.execute(sa.insert(wf_effects).values(run_id=run_id, effect_key=effect_key, value_json=encoded, created_at=time.time()))
             return value
+
+    def claim_effect(self, run_id: str, key: str, owner: str) -> tuple[str, Any]:
+        with self.run_transaction(run_id) as conn:
+            found, value = self.get_effect(run_id, key)
+            if found:
+                return "completed", value
+            row = conn.execute(sa.select(wf_effect_claims).where(
+                wf_effect_claims.c.run_id == run_id, wf_effect_claims.c.effect_key == key,
+            )).mappings().first()
+            if row is not None:
+                if row["error"] is not None:
+                    raise ContractError(row["error"])
+                return "pending", row["owner"]
+            conn.execute(sa.insert(wf_effect_claims).values(run_id=run_id, effect_key=key, owner=owner))
+            legacy_epoch = conn.scalar(sa.select(sdk_kv_meta.c.v).where(
+                sdk_kv_meta.c.namespace == "legacy_effect_run", sdk_kv_meta.c.k == run_id))
+            if legacy_epoch is not None and int(legacy_epoch) == conn.scalar(
+                sa.select(wf_runs.c.reopen_epoch).where(wf_runs.c.run_id == run_id)
+            ):
+                return "pending", owner
+            return "claimed", None
+
+    def reclaim_effect(self, run_id: str, key: str, observed: str, owner: str) -> None:
+        with self.run_transaction(run_id) as conn:
+            changed = conn.execute(sa.update(wf_effect_claims).where(
+                wf_effect_claims.c.run_id == run_id, wf_effect_claims.c.effect_key == key,
+                wf_effect_claims.c.owner == observed, wf_effect_claims.c.error.is_(None),
+            ).values(owner=owner))
+            if changed.rowcount != 1:
+                raise RecoveryRequiredError("effect owner changed during reconciliation", intent_key=key)
+
+    def finish_effect(self, run_id: str, key: str, outcome: RecoveryOutcome, *, owner: str | None = None) -> Any:
+        with self.run_transaction(run_id) as conn:
+            match = [wf_effect_claims.c.run_id == run_id, wf_effect_claims.c.effect_key == key,
+                     wf_effect_claims.c.error.is_(None)]
+            if owner is not None:
+                match.append(wf_effect_claims.c.owner == owner)
+            if outcome.status == "succeeded":
+                changed = conn.execute(sa.delete(wf_effect_claims).where(*match))
+                if changed.rowcount == 1:
+                    return self.put_effect(run_id, key, outcome.result)
+            elif outcome.status == "failed":
+                changed = conn.execute(sa.update(wf_effect_claims).where(*match).values(
+                    error=outcome.error or "external effect failed"))
+                if changed.rowcount == 1:
+                    return None
+            raise RecoveryRequiredError("effect claim changed or outcome is unconfirmed", intent_key=key)
 
     def open_wait(self, run_id: str, wait_key: str, payload: Any = None) -> None:
         with self.run_transaction(run_id) as conn:
             upsert_row(
-                conn,
-                wf_waits,
-                values={
-                    "run_id": run_id,
-                    "wait_key": wait_key,
-                    "state": "open",
-                    "payload_json": payload,
-                    "created_at": time.time(),
-                    "released_at": None,
-                },
-                conflict_cols=["run_id", "wait_key"],
-                update_cols=["state", "payload_json", "released_at"],
+                conn, wf_waits,
+                values={"run_id": run_id, "wait_key": wait_key, "state": "open", "payload_json": payload, "created_at": time.time(), "released_at": None},
+                conflict_cols=["run_id", "wait_key"], update_cols=["state", "payload_json", "released_at"],
             )
 
     def release_wait(self, run_id: str, wait_key: str, payload: Any = None) -> bool:
@@ -101,12 +124,8 @@ class WorkflowStoreOps(WorkflowControlOps):
     @staticmethod
     def _decode_wait(row: Any) -> dict[str, Any]:
         return {
-            "run_id": str(row["run_id"]),
-            "wait_key": str(row["wait_key"]),
-            "state": str(row["state"]),
-            "payload": row["payload_json"],
-            "created_at": float(row["created_at"]),
-            "released_at": row["released_at"],
+            "run_id": str(row["run_id"]), "wait_key": str(row["wait_key"]), "state": str(row["state"]),
+            "payload": row["payload_json"], "created_at": float(row["created_at"]), "released_at": row["released_at"],
         }
 
     def get_wait(self, run_id: str, wait_key: str) -> dict[str, Any] | None:
@@ -126,24 +145,23 @@ class WorkflowStoreOps(WorkflowControlOps):
     @staticmethod
     def _decode_loop(row: Any) -> dict[str, Any]:
         return {
-            "run_id": str(row["run_id"]),
-            "loop_key": str(row["loop_key"]),
-            "current_round": int(row["current_round"]),
-            "max_rounds": row["max_rounds"],
-            "stagnant_rounds": int(row["stagnant_rounds"]),
-            "best_metric": row["best_metric_json"],
-            "target_rework_counts": row["target_rework_counts_json"],
-            "state": str(row["state"]),
-            "converged_round": row["converged_round"],
-            "converged_input_digest": row["input_digest"],
-            "input_digest": row["input_digest"],
-            "tripped_reason": row["tripped_reason"],
+            "run_id": str(row["run_id"]), "loop_key": str(row["loop_key"]),
+            "current_round": int(row["current_round"]), "max_rounds": row["max_rounds"],
+            "stagnant_rounds": int(row["stagnant_rounds"]), "best_metric": row["best_metric_json"],
+            "target_rework_counts": row["target_rework_counts_json"], "state": str(row["state"]),
+            "converged_round": row["converged_round"], "converged_input_digest": row["input_digest"],
+            "input_digest": row["input_digest"], "tripped_reason": row["tripped_reason"],
             "blocker_report": row["blocker_report_json"],
         }
 
     def get_or_create_loop(self, run_id: str, loop_key: str, *, max_rounds: int | None = None) -> dict[str, Any]:
+        return self._load_loop(run_id, loop_key, max_rounds=max_rounds)
+
+    def _load_loop(
+        self, run_id: str, loop_key: str, *, max_rounds: int | None = None, declare_unbounded: bool = False,
+    ) -> dict[str, Any]:
         with self.run_transaction(run_id) as conn:
-            row = (
+            row: sa.RowMapping | dict[str, Any] | None = (
                 conn.execute(
                     sa.select(wf_converge_loops).where(
                         wf_converge_loops.c.run_id == run_id, wf_converge_loops.c.loop_key == loop_key
@@ -178,6 +196,18 @@ class WorkflowStoreOps(WorkflowControlOps):
                     .mappings()
                     .one()
                 )
+            elif declare_unbounded and row["max_rounds"] is not None:
+                conn.execute(sa.update(wf_converge_loops).where(
+                    wf_converge_loops.c.run_id == run_id, wf_converge_loops.c.loop_key == loop_key,
+                ).values(max_rounds=None))
+                row = dict(row, max_rounds=None)
+            elif max_rounds is not None and (row["max_rounds"] is None or int(max_rounds) > int(row["max_rounds"])):
+                conn.execute(
+                    sa.update(wf_converge_loops)
+                    .where(wf_converge_loops.c.run_id == run_id, wf_converge_loops.c.loop_key == loop_key)
+                    .values(max_rounds=int(max_rounds))
+                )
+                row = dict(row, max_rounds=int(max_rounds))
             return self._decode_loop(row)
 
     def mark_loop_converged(
@@ -458,4 +488,12 @@ class WorkflowStoreOps(WorkflowControlOps):
                 for r in rows
             ]
 
-__all__ = ["WorkflowStoreOps", "_json_dumps"]
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def list_tickets(self, run_id: str) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+
+
+__all__ = ["WorkflowStoreOps", "_UNSET", "_check_handle_limit", "_json_dumps"]

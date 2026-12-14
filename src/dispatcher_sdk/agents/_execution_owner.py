@@ -52,7 +52,9 @@ def recovery_can_claim(conn: sa.Connection, invocation_id: str) -> bool:
             return owner_id not in _ACTIVE_OWNERS
     # Older records have no deadline. Their last write starts one lease interval.
     expires_at = owner.get("expires_at", row.updated_at + _LEASE_TTL)
-    return time.time() >= expires_at or (local and not _is_pid_alive(pid, owner["start_ticks"]))
+    if local:
+        return not _is_pid_alive(pid, owner["start_ticks"])
+    return time.time() >= expires_at
 
 
 def _owned_row(conn: sa.Connection, invocation_id: str, owner_id: str) -> Any:

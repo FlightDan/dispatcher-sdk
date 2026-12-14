@@ -14,6 +14,14 @@ from dbos import DBOS, StepOptions
 
 from ..core.db import DatabaseManager
 from ..core.errors import AdapterError
+from ._bash_session import (
+    _build_tool_specs,
+    _load_session_messages,
+    _save_session_messages,
+    commit_invocation_session,
+    reset_session_messages,
+    rollback_invocation_session,
+)
 from ._context import (
     DEFAULT_COMPACTION_RESERVED_TOKENS,
     DEFAULT_MAX_BASH_STREAM_CHARS,
@@ -25,13 +33,6 @@ from ._context import (
     is_non_retryable_client_error,
     sanitize_messages_for_wire,
     truncate_text_head_tail,
-)
-from ._session_store import (
-    _load_session_messages,
-    _save_session_messages,
-    commit_invocation_session,
-    reset_session_messages,
-    rollback_invocation_session,
 )
 from .model_client import ModelClient, ModelTurnResponse, StdlibSSEClient, parse_model_spec
 from .ports import HostExecutionPort, RuntimeCapabilities, RuntimeRequest, RuntimeResult
@@ -81,165 +82,23 @@ def _supports_cancel_check(client: Any) -> bool:
     )
 
 
-def _build_tool_specs(request: RuntimeRequest) -> list[dict[str, Any]]:
-    cfg = request.config
-    tools_cfg = cfg.get("tools") or {}
-    files_cfg = cfg.get("files") or {}
-    knowledge_cfg = cfg.get("knowledge") or {}
-    output_cfg = cfg.get("output") or {}
-    access_cfg = cfg.get("access") or {}
-
-    specs: list[dict[str, Any]] = []
-    if tools_cfg.get("shell"):
-        specs.append(
-            {
-                "name": "bash",
-                "description": "Execute a shell command in the confined workspace with sanitized environment.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string"},
-                        "timeout": {"type": "number"},
-                    },
-                    "required": ["command"],
-                },
-            }
-        )
-    if files_cfg.get("read") or files_cfg.get("shared_read") or not tools_cfg.get("shell"):
-        specs.append(
-            {
-                "name": "file_read",
-                "description": (
-                    "Read an authorized file inside workspace or shared_read roots. "
-                    "Large files are bounded (head+tail); pass optional byte offset and limit (max 262144) to paginate."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "offset": {"type": "integer", "minimum": 0},
-                        "limit": {"type": "integer", "minimum": 1},
-                    },
-                    "required": ["path"],
-                },
-            }
-        )
-        specs.append(
-            {
-                "name": "file_list",
-                "description": "List an authorized directory.",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
-            }
-        )
-    if files_cfg.get("write"):
-        specs.append(
-            {
-                "name": "file_write",
-                "description": "Write an authorized file inside writable grants.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                    "required": ["path", "content"],
-                },
-            }
-        )
-        specs.append(
-            {
-                "name": "file_delete",
-                "description": "Delete an authorized regular file inside writable grants.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            }
-        )
-    if output_cfg.get("declared"):
-        specs.append(
-            {
-                "name": "artifact_publish",
-                "description": "Publish a declared named artifact.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
-                    "required": ["name", "value"],
-                },
-            }
-        )
-    if access_cfg or request.metadata.get("allow_coordination"):
-        for cname, desc in (
-            ("agent_call", "Invoke another authorized agent synchronously and return its output."),
-            ("agent_send", "Invoke another authorized agent asynchronously and return its invocation_id."),
-            ("agent_wait", "Wait for an authorized agent invocation."),
-            ("agent_cancel", "Force-terminate an authorized or child agent invocation subtree for cleanup."),
-        ):
-            specs.append(
-                {
-                    "name": cname,
-                    "description": desc,
-                    "parameters": {"type": "object", "properties": {"agent": {"type": "string"}, "input": {}, "invocation_id": {"type": "string"}}},
-                }
-            )
-    if knowledge_cfg.get("read"):
-        specs.append(
-            {
-                "name": "knowledge_read",
-                "description": "Read versioned shared knowledge.",
-                "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "version": {"type": "integer"}}, "required": ["name"]},
-            }
-        )
-    if knowledge_cfg.get("write"):
-        specs.append(
-            {
-                "name": "knowledge_commit",
-                "description": "Commit versioned shared knowledge.",
-                "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "value": {}, "expected_version": {"type": "integer"}}, "required": ["name", "value"]},
-            }
-        )
-    if request.metadata.get("decision_context"):
-        specs.append(
-            {
-                "name": "submit_decision",
-                "description": (
-                    "Submit convergence decision (REQUIRED: you must invoke submit_decision before finishing your turn "
-                    "for any decision to take effect; action='wait' requires a non-empty wait_key and is reserved "
-                    "exclusively for external human intervention; action='rework' should pass targets=[...] whenever "
-                    "multiple non-overlapping units can be reworked in parallel)."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "enum": ["ok", "rework", "retry", "wait", "waive", "escalate", "abort"]},
-                        "target": {"type": "string"},
-                        "targets": {"type": "array", "items": {"type": "string"}},
-                        "instructions": {"type": "string"},
-                        "wait_key": {"type": "string"},
-                        "fallback_data": {},
-                        "report": {"type": "object"},
-                        "reason": {"type": "string"},
-                        "progress_metric": {"type": "number"},
-                        "data": {"type": "object"},
-                    },
-                    "required": ["action"],
-                },
-            }
-        )
-    custom_specs = request.metadata.get("custom_tool_specs") or ()
-    by_name = {s["name"]: idx for idx, s in enumerate(specs)}
-    for cs in custom_specs:
-        if not isinstance(cs, Mapping) or not cs.get("name"):
-            continue
-        spec_doc = {
-            "name": str(cs["name"]),
-            "description": str(cs.get("description") or cs["name"]),
-            "parameters": dict(cs.get("parameters") or {"type": "object"}),
-        }
-        if spec_doc["name"] in by_name:
-            specs[by_name[spec_doc["name"]]] = spec_doc
-        else:
-            by_name[spec_doc["name"]] = len(specs)
-            specs.append(spec_doc)
-    return specs
+def _supports_token_breakdown(host_port: Any) -> bool:
+    fn = getattr(host_port, "charge_turn", None)
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return True
+    return {
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "reasoning_tokens",
+    }.issubset(sig.parameters)
 
 
 class BashHarnessAdapter:
@@ -315,6 +174,10 @@ class BashHarnessAdapter:
         raw_reserved = runtime_cfg.get("compaction_reserved_tokens") or request.metadata.get("compaction_reserved_tokens")
         reserved_tokens = int(raw_reserved) if raw_reserved is not None else DEFAULT_COMPACTION_RESERVED_TOKENS
         shell_enabled = bool((cfg.get("tools") or {}).get("shell", False))
+        raw_tool_meter = runtime_cfg.get("tool_resource_meter")
+        if raw_tool_meter is None:
+            raw_tool_meter = request.metadata.get("tool_resource_meter", True)
+        include_tool_meter = bool(raw_tool_meter)
         goal_round = int(request.metadata.get("goal_round", 0))
         session_id = request.session_id or f"bash-{request.invocation_id}"
         host_port.bind_session(session_id)
@@ -445,7 +308,17 @@ class BashHarnessAdapter:
             )
             last_reported_input_tokens = total_in_tokens
             if step_executed:
-                host_port.charge_turn(tokens=total_in_tokens + resp.output_tokens)
+                if _supports_token_breakdown(host_port):
+                    host_port.charge_turn(
+                        tokens=total_in_tokens + resp.output_tokens,
+                        input_tokens=resp.input_tokens,
+                        output_tokens=resp.output_tokens,
+                        cache_creation_input_tokens=resp.cache_creation_input_tokens,
+                        cache_read_input_tokens=resp.cache_read_input_tokens,
+                        reasoning_tokens=resp.reasoning_tokens,
+                    )
+                else:
+                    host_port.charge_turn(tokens=total_in_tokens + resp.output_tokens)
             if host_port.cancelled():
                 raise RuntimeError("invocation cancelled")
             turns_executed += 1
@@ -524,16 +397,20 @@ class BashHarnessAdapter:
                 tool_out = _run_dbos_step(tool_step_name, _do_tool, retries_allowed=False, max_attempts=1)
                 if host_port.cancelled():
                     raise RuntimeError("invocation cancelled")
-                if tc.name in ("submit_decision", "modport_rework_submit_decision") and not tool_out.get("isError"):
+                if tc.name == "submit_decision" and not tool_out.get("isError"):
                     submitted_decision = tool_out.get("decision")
-                meter_line = host_port.resource_meter(context_tokens=total_in_tokens + resp.output_tokens)
                 content_str = format_bounded_tool_content(tool_out)
+                if include_tool_meter:
+                    meter_line = host_port.resource_meter(context_tokens=total_in_tokens + resp.output_tokens)
+                    tool_content = f"{content_str}\n{meter_line}"
+                else:
+                    tool_content = content_str
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "name": tc.name,
-                        "content": f"{content_str}\n{meter_line}",
+                        "content": tool_content,
                         "is_error": bool(tool_out.get("isError")),
                     }
                 )

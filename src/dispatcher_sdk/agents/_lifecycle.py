@@ -15,6 +15,9 @@ import sqlalchemy as sa
 
 from ..core.db import sdk_budgets, sdk_intents, sdk_invocations, sdk_permissions, validate_column_value
 from ..core.errors import RecoveryRequiredError, WorkspaceBusyError
+from ..core._tables import run_cancel_targets, session_turns
+from ..core.db import upsert_row
+from ._session_store import _current_turn
 from ._execution_owner import recovery_can_claim
 from ._state_triggers import dispatch_state_triggers, persist_state_triggers, start_schedule_loop
 from ._termination import TERMINAL_INVOCATION_STATES, resolve_invocation_recovery
@@ -63,7 +66,8 @@ def recover_invocation_intents(
                 sdk_invocations.c.invocation_id == invocation_id,
                 sdk_invocations.c.state.notin_((*TERMINAL_INVOCATION_STATES, "recovery_required")),
             )
-            .values(state="recovery_required", updated_at=time.time())
+            .values(state="recovery_required", updated_at=time.time(),
+                    error_json={"type": "RecoveryRequiredError", "intent_key": blocked[0]})
         )
         return blocked, changed.rowcount == 1
 
@@ -71,7 +75,8 @@ def recover_invocation_intents(
 def reconcile_app_startup(app: AgentApp) -> dict[str, list[str]]:
     with app.db.connect() as conn:
         candidates: list[str] = list(conn.execute(
-            sa.select(sdk_intents.c.invocation_id).where(sdk_intents.c.state.in_(_RECOVERABLE_INTENTS)).distinct()
+            sa.select(sdk_intents.c.invocation_id).join(sdk_invocations, sdk_invocations.c.invocation_id == sdk_intents.c.invocation_id)
+            .where(sdk_intents.c.state.in_(_RECOVERABLE_INTENTS), sdk_invocations.c.application_key == app.application_key).distinct()
         ).scalars())
     recovered_intents: list[str] = []
     recovered_invs: list[str] = []
@@ -142,11 +147,15 @@ def validate_and_prepare_invoke_tx(
                 raise RuntimeError(f"parent invocation {parent_invocation_id!r} has been cancelled")
             app.permissions.assert_allowed_in_tx(conn, str(prow["agent"]))
 
+    # An empty mailbox has no invocation row to lock. All writers for a role
+    # take the same independent guard, including writers using the queue policy.
+    if conn.dialect.name == "postgresql":
+        conn.execute(sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtextextended(role, 3819052))))
     to_cancel: list[str] = []
     if mb_policy != "queue":
         mb_stmt = (
             sa.select(sdk_invocations.c.invocation_id, sdk_invocations.c.state)
-            .where(sdk_invocations.c.agent == role)
+            .where(sdk_invocations.c.agent == role, sdk_invocations.c.application_key == app.application_key)
             .where(sdk_invocations.c.state.in_(("queued", "running")))
         )
         if conn.dialect.name == "postgresql":
@@ -168,6 +177,7 @@ def validate_and_prepare_invoke_tx(
                             .values(state="cancelled", cancel_requested=1, error_json=err_doc, updated_at=now)
                         )
                         if int(res.rowcount or 0) > 0:
+                            persist_state_triggers(app, conn, str(row["invocation_id"]), "cancelled")
                             to_cancel.append(str(row["invocation_id"]))
             elif mb_policy == "cancel_and_replace":
                 for row in active_for_target:
@@ -194,38 +204,43 @@ def acquire_session_guard(
     deadline: float,
     cancel_check: Callable[[], bool],
 ) -> Iterator[None]:
-    sess_lock = app._session_lock(session_key)
-    ancestor_set = set(ancestors)
     while True:
         if cancel_check():
             raise RuntimeError("invocation cancelled")
-        with app._lock:
-            owner = app._session_owners.get(session_key)
-            if owner is not None and owner in ancestor_set:
-                raise WorkspaceBusyError(
-                    f"session {session_key!r} is held by ancestor invocation {owner!r}; "
-                    "use session.mode='new' for recursive calls"
-                )
-        wait_target = owner if (owner is not None and owner != invocation_id) else None
-        if wait_target is not None:
-            app.admission.register_wait(invocation_id, wait_target)
-        try:
-            if sess_lock.acquire(timeout=0.05):
+        with app.db.begin() as conn:
+            upsert_row(conn, session_turns, values={"session_id": session_key},
+                       conflict_cols=("session_id",), update_cols=())
+            row = conn.execute(sa.select(session_turns).where(session_turns.c.session_id == session_key)
+                               .with_for_update()).mappings().one()
+            owner = row["owner"]
+            # Caller already holds its invocation execution claim. An interrupted
+            # turn can only be resumed by that invocation, or after its final state.
+            if owner is None or owner == invocation_id or conn.scalar(sa.select(sdk_invocations.c.state).where(
+                sdk_invocations.c.invocation_id == owner
+            )) in TERMINAL_INVOCATION_STATES:
+                generation = int(row["generation"]) + 1
+                conn.execute(sa.update(session_turns).where(session_turns.c.session_id == session_key)
+                             .values(owner=invocation_id, generation=generation))
                 break
-        finally:
-            if wait_target is not None:
-                app.admission.clear_wait(invocation_id, wait_target)
+        if owner in ancestors:
+            raise WorkspaceBusyError(f"session {session_key!r} is held by ancestor invocation {owner!r}")
         if time.time() >= deadline:
             raise TimeoutError("invocation budget deadline exceeded waiting for session lock")
-    with app._lock:
-        app._session_owners[session_key] = invocation_id
+        app.admission.register_wait(invocation_id, owner)
+        try:
+            time.sleep(0.05)
+        finally:
+            app.admission.clear_wait(invocation_id, owner)
+    token = _current_turn.set((session_key, invocation_id, generation))
     try:
         yield
     finally:
-        with app._lock:
-            if app._session_owners.get(session_key) == invocation_id:
-                del app._session_owners[session_key]
-        sess_lock.release()
+        _current_turn.reset(token)
+        with app.db.begin() as conn:
+            conn.execute(sa.update(session_turns).where(
+                session_turns.c.session_id == session_key, session_turns.c.owner == invocation_id,
+                session_turns.c.generation == generation,
+            ).values(owner=None))
 
 
 def finalize_cancelled_if_unstarted(app: AgentApp, invocation_id: str) -> None:
@@ -242,6 +257,8 @@ def finalize_cancelled_if_unstarted(app: AgentApp, invocation_id: str) -> None:
         if invocation_id in app._executing_invocations or invocation_id in app._enqueuing:
             return
         with app.db.begin() as conn:
+            if not recovery_can_claim(conn, invocation_id):
+                return
             res = conn.execute(
                 sa.update(sdk_invocations)
                 .where(
@@ -469,7 +486,15 @@ def wait_for_invocation(
         if st in ("failed", "cancelled", "resolved_failed"):
             app._drain_wf_handle(invocation_id)
             err = row.get("error") or {}
-            raise AgentExecutionError(str(err.get("message") or f"invocation {st}"), completion_state=st, invocation_id=invocation_id)
+            err_map = dict(err) if isinstance(err, dict) else {}
+            err_type = str(err_map.get("error_type") or err_map.get("type") or "") or None
+            raise AgentExecutionError(
+                str(err_map.get("message") or f"invocation {st}"),
+                completion_state=st,
+                invocation_id=invocation_id,
+                error_type=err_type,
+                details=err_map or None,
+            )
         if deadline is not None and time.monotonic() >= deadline:
             if cancel_on_timeout:
                 if terminate_timeout is None:
@@ -516,7 +541,7 @@ def enqueue_invocation_isolated(
     def _enqueue() -> Any:
         try:
             with SetWorkflowID(invocation_id), SetWorkflowTimeout(max(5.0, (deadline - time.time()) + 30.0)):
-                return queue.enqueue(wf_fn, app.db.target.url, invocation_id)
+                return queue.enqueue(wf_fn, app.db.target.url, invocation_id, app.application_key)
         except BaseException:
             with app.db.begin() as conn:
                 removed = conn.execute(sa.delete(sdk_invocations).where(
@@ -542,11 +567,13 @@ def ensure_invocation_enqueued(app: AgentApp, invocation_id: str) -> None:
     row = app.get_invocation(invocation_id)
     if row is None or row["state"] != "queued":
         return
+    recovery_dispatch = (row["metadata"] or {}).get("_sdk_internal_recovery_dispatch")
+    dispatch_id = f"{invocation_id}:recovery:{recovery_dispatch}" if recovery_dispatch else invocation_id
     if row["cancel_requested"]:
         finalize_cancelled_if_unstarted(app, invocation_id)
         return
     try:
-        wf_status = contextvars.Context().run(DBOS.get_workflow_status, invocation_id)
+        wf_status = contextvars.Context().run(DBOS.get_workflow_status, dispatch_id)
     except Exception:
         wf_status = None
     if wf_status is not None:
@@ -556,8 +583,8 @@ def ensure_invocation_enqueued(app: AgentApp, invocation_id: str) -> None:
     deadline = float(row["deadline"])
 
     def _enqueue() -> Any:
-        with SetWorkflowID(invocation_id), SetWorkflowTimeout(max(5.0, (deadline - time.time()) + 30.0)):
-            return queue.enqueue(_agent_invocation_wf, app.db.target.url, invocation_id)
+        with SetWorkflowID(dispatch_id), SetWorkflowTimeout(max(5.0, (deadline - time.time()) + 30.0)):
+            return queue.enqueue(_agent_invocation_wf, app.db.target.url, invocation_id, app.application_key)
 
     try:
         wf_handle = _enqueue_with_cancel_check(app, invocation_id, _enqueue)
@@ -568,12 +595,22 @@ def ensure_invocation_enqueued(app: AgentApp, invocation_id: str) -> None:
         pass
 
 
+def redeliver_run_cancels(app: AgentApp) -> None:
+    with app.db.connect() as conn:
+        pending: list[str] = list(conn.execute(sa.select(sdk_invocations.c.invocation_id).join(
+            run_cancel_targets, run_cancel_targets.c.invocation_id == sdk_invocations.c.invocation_id,
+        ).where(sdk_invocations.c.application_key == app.application_key, sdk_invocations.c.cancel_requested == 1,
+                sdk_invocations.c.state.in_(("queued", "running"))).distinct()).scalars())
+    for iid in pending:
+        app._signal_cancel(iid)
+
+
 def reconcile_queued_invocations(app: AgentApp) -> list[str]:
     requeued: list[str] = []
     with app.db.connect() as conn:
         rows = conn.execute(
             sa.select(sdk_invocations.c.invocation_id, sdk_invocations.c.cancel_requested)
-            .where(sdk_invocations.c.state == "queued")
+            .where(sdk_invocations.c.state == "queued", sdk_invocations.c.application_key == app.application_key)
             .order_by(sdk_invocations.c.created_at.asc())
         ).all()
     for inv_id, cancel_req in rows:

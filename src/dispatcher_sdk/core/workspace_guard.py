@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ._atomic_file import publish_exclusive
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -300,11 +302,13 @@ def _ensure_git_info_exclude(workspace_dir: Path, *, allowed_roots: tuple[Path, 
             rfd = os.open(exclude_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(rfd, "r", encoding="utf-8") as rstream:
                 existing = rstream.read()
-        if _MARKER_FILENAME not in {line.strip() for line in existing.splitlines()}:
+        present = set(existing.splitlines())
+        missing = [name for name in (_MARKER_FILENAME, ".sdk-publish-*") if name not in present]
+        if missing:
             prefix = "" if (not existing or existing.endswith("\n")) else "\n"
             wfd = os.open(exclude_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
             with os.fdopen(wfd, "w", encoding="utf-8") as wstream:
-                wstream.write(f"{prefix}{_MARKER_FILENAME}\n")
+                wstream.write(prefix + "\n".join(missing) + "\n")
     except OSError:
         pass
 
@@ -420,7 +424,7 @@ def acquire_workspace_lock(
     unrecovered_check: Callable[[str, str], bool] | None = None,
     allowed_roots: Sequence[str | Path] | None = None,
 ) -> WorkspaceLockHandle:
-    """Atomically acquire `<workspace_dir>/.AgentAppinfo` via `O_CREAT|O_EXCL|O_NOFOLLOW`."""
+    """Atomically acquire `<workspace_dir>/.AgentAppinfo` by publishing a fully written owner record."""
     ws_canon, _ = _validate_canonical_dir(workspace_dir, "workspace_dir")
     marker = ws_canon / _MARKER_FILENAME
     norm_roots = tuple(Path(r).resolve() for r in allowed_roots) if allowed_roots is not None else None
@@ -440,9 +444,8 @@ def acquire_workspace_lock(
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     for retries_left in reversed(range(16)):
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(marker, flags, 0o600)
+            publish_exclusive(marker, encoded)
         except PermissionError:
             # Windows also reports EACCES while a contender's marker is pending deletion.
             if sys.platform != "win32" or not retries_left:
@@ -502,23 +505,7 @@ def acquire_workspace_lock(
             finally:
                 os.close(rfd)
 
-        try:
-            if sys.platform != "win32":
-                import fcntl
-
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                except BaseException:
-                    os.close(fd)
-                    raise
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(encoded)
-                stream.flush()
-                os.fsync(stream.fileno())
-            return WorkspaceLockHandle(workspace_dir=ws_canon, marker_path=marker, payload=payload)
-        except BaseException:
-            marker.unlink(missing_ok=True)
-            raise
+        return WorkspaceLockHandle(workspace_dir=ws_canon, marker_path=marker, payload=payload)
 
     raise WorkspaceBusyError(f"contention acquiring `.AgentAppinfo` in {ws_canon}")
 

@@ -7,7 +7,7 @@ import functools
 import inspect
 from pathlib import Path
 import time
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ..core.errors import StepTimeoutError
 from ..core.process_guard import ExecResult, run_supervised_subprocess
@@ -31,6 +31,9 @@ from .contracts import (
 )
 
 
+_UNSET: Any = object()
+
+
 class Role:
     """Declarative Agent role handle with immutable Triad input/output/artifact/Git contracts."""
 
@@ -50,6 +53,8 @@ class Role:
         reworkable: bool = True,
         session_mode: str = "keyed",
         agent_config: Mapping[str, Any] | None = None,
+        sync_settled_peers_on_rework: bool = False,
+        rework_conflict_policy: Literal["auto_by_cause", "prefer_self", "prefer_upstream", "fail"] = "auto_by_cause",
         cache_mounts: Sequence[BuildCacheMount] | Callable[[], Sequence[BuildCacheMount]] | None = None,
     ) -> None:
         if not isinstance(name, str) or not name.strip():
@@ -69,13 +74,75 @@ class Role:
         self.reworkable = bool(reworkable)
         self.session_mode = session_mode
         self.agent_config = dict(agent_config or {})
+        if type(sync_settled_peers_on_rework) is not bool:
+            raise ContractError("sync_settled_peers_on_rework must be a boolean")
+        if rework_conflict_policy not in ("auto_by_cause", "prefer_self", "prefer_upstream", "fail"):
+            raise ContractError(f"invalid rework_conflict_policy {rework_conflict_policy!r}")
+        self.sync_settled_peers_on_rework = sync_settled_peers_on_rework
+        self.rework_conflict_policy = rework_conflict_policy
+        session = self.agent_config.get("session", {})
+        if not isinstance(session, Mapping):
+            raise ContractError("session must be a mapping")
+        for key in ("max_rounds", "max_bytes", "max_messages"):
+            value = session.get(key)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ContractError(f"session.{key} must be a positive integer or None")
         self._cache_mounts: tuple[BuildCacheMount, ...] | Callable[[], Sequence[BuildCacheMount]] = (
             cache_mounts if callable(cache_mounts) else tuple(cache_mounts or ())
         )
+        self._phase_contracts: dict[str, Role] = {}
 
     @property
     def cache_mounts(self) -> tuple[BuildCacheMount, ...]:
         return tuple(self._cache_mounts()) if callable(self._cache_mounts) else self._cache_mounts
+
+    def for_instance(self, instance_key: str | None) -> Role:
+        if instance_key and instance_key in self._phase_contracts:
+            return self._phase_contracts[instance_key]
+        return self
+
+    def bind_phase(
+        self,
+        instance_key: str,
+        *,
+        input_schema: Any = _UNSET,
+        output_schema: Any = _UNSET,
+        declared_artifacts: Any = _UNSET,
+        consumed_artifacts: Any = _UNSET,
+        produces_git_commit: Any = _UNSET,
+        requires_git_commit: Any = _UNSET,
+        writable_paths: Any = _UNSET,
+        forbidden_paths: Any = _UNSET,
+        ignored_paths: Any = _UNSET,
+        reworkable: Any = _UNSET,
+        session_mode: Any = _UNSET,
+        sync_settled_peers_on_rework: Any = _UNSET,
+        rework_conflict_policy: Any = _UNSET,
+        cache_mounts: Any = _UNSET,
+    ) -> BoundRole:
+        if not isinstance(instance_key, str) or not instance_key.strip():
+            raise ContractError("Role phase instance key must be a non-empty string")
+        phase_role = Role(
+            self.name,
+            input_schema=self.input_schema if input_schema is _UNSET else input_schema,
+            output_schema=self.output_schema if output_schema is _UNSET else output_schema,
+            declared_artifacts=self.declared_artifacts if declared_artifacts is _UNSET else declared_artifacts,
+            consumed_artifacts=self.consumed_artifacts if consumed_artifacts is _UNSET else consumed_artifacts,
+            produces_git_commit=self.produces_git_commit if produces_git_commit is _UNSET else bool(produces_git_commit),
+            requires_git_commit=self.requires_git_commit if requires_git_commit is _UNSET else bool(requires_git_commit),
+            writable_paths=self.writable_paths if writable_paths is _UNSET else writable_paths,
+            forbidden_paths=self.forbidden_paths if forbidden_paths is _UNSET else forbidden_paths,
+            ignored_paths=self.ignored_paths if ignored_paths is _UNSET else ignored_paths,
+            reworkable=self.reworkable if reworkable is _UNSET else bool(reworkable),
+            session_mode=self.session_mode if session_mode is _UNSET else str(session_mode),
+            agent_config=self.agent_config,
+            sync_settled_peers_on_rework=(self.sync_settled_peers_on_rework
+                                          if sync_settled_peers_on_rework is _UNSET else sync_settled_peers_on_rework),
+            rework_conflict_policy=self.rework_conflict_policy if rework_conflict_policy is _UNSET else rework_conflict_policy,
+            cache_mounts=self._cache_mounts if cache_mounts is _UNSET else cache_mounts,
+        )
+        self._phase_contracts[instance_key] = phase_role
+        return BoundRole(self, instance_key)
 
     def __getitem__(self, instance_key: str) -> BoundRole:
         if not isinstance(instance_key, str) or not instance_key.strip():

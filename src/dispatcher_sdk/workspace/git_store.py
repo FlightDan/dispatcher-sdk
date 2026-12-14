@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..core._atomic_file import publish_exclusive
+
 import hashlib
 import os
 from pathlib import Path
@@ -76,7 +78,10 @@ class GitStore:
             self._index_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             id_file = self.repo_path / "sdk-repo-id"
             if not id_file.is_file():
-                id_file.write_text(uuid4().hex + "\n", encoding="ascii")
+                try:
+                    publish_exclusive(id_file, (uuid4().hex + "\n").encode("ascii"))
+                except FileExistsError:
+                    pass
             self._repo_id = id_file.read_text(encoding="ascii").strip()
 
     @property
@@ -188,8 +193,13 @@ class GitStore:
         src = Path(src_repo).resolve()
         if not src.exists():
             raise ContractError(f"source git repo does not exist: {src_repo}")
-        self._run_git(["fetch", "--no-tags", str(src), f"{ref}:{dest_ref}"])
-        head_sha = self._run_git(["rev-parse", dest_ref]).stdout.strip()
+        private_ref = f"refs/sdk/imports/{uuid4().hex}"
+        try:
+            self._run_git(["fetch", "--no-write-fetch-head", "--no-tags", str(src), f"{ref}:{private_ref}"])
+            head_sha = self._run_git(["rev-parse", private_ref]).stdout.strip()
+            self._run_git(["fetch", "--no-tags", str(self.repo_path), f"{private_ref}:{dest_ref}"])
+        finally:
+            self._run_git(["update-ref", "-d", private_ref], check=False)
         return GitCommitRef(
             repo_id=self.repo_id,
             base_sha=head_sha,

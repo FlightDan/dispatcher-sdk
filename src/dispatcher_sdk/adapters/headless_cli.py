@@ -10,6 +10,7 @@ from string import Formatter
 import time
 from typing import Any
 
+from ..agents import _native_receipts
 from ..agents.ports import HostExecutionPort, RuntimeCapabilities, RuntimeRequest, RuntimeResult
 from ..agents.preflight import DiagnosticItem
 from ..core.errors import AdapterError, AdapterUnavailableError, RecoveryRequiredError
@@ -58,15 +59,19 @@ class HeadlessCLIAdapter:
         return []
 
     def execute(self, request: RuntimeRequest, host_port: HostExecutionPort) -> RuntimeResult:
-        resolved = shutil.which(self.executable)
-        if resolved is None:
-            raise AdapterUnavailableError(f"executable {self.executable!r} not found on PATH", code="binary_missing")
-
         goal_round = int(request.metadata.get("goal_round", 0))
         goal_feedback = request.metadata.get("goal_feedback")
         step_key = "headless_cli" if goal_round == 0 else f"headless_cli:r{goal_round}"
         intent = host_port.prepare_native(step_key)
         intent_key = str(intent["intent_key"])
+        replay = getattr(host_port, "replay_native", None)
+        previous = replay(intent_key) if replay is not None else None
+        if isinstance(previous, RuntimeResult):
+            return previous
+        resolved = shutil.which(self.executable)
+        if resolved is None:
+            raise AdapterUnavailableError(f"executable {self.executable!r} not found on PATH", code="binary_missing")
+
         prompt_text = request.input if isinstance(request.input, str) else json.dumps(request.input, ensure_ascii=False)
         model = str((request.config.get("runtime") or {}).get("model") or "")
         fields = {name for part in self.args_template for _, name, _, _ in Formatter().parse(part)}
@@ -88,6 +93,7 @@ class HeadlessCLIAdapter:
         argv = [resolved, *[part.format(**subs) for part in self.args_template]]
 
         child_env = dict(self.env_extra)
+        child_env["DISPATCHER_OPERATION_KEY"] = intent_key
         if request.prompt:
             child_env["DISPATCHER_SYSTEM_PROMPT"] = request.prompt
             child_env["DISPATCHER_USER_INPUT"] = prompt_text
@@ -139,8 +145,9 @@ class HeadlessCLIAdapter:
                 intent_key=intent_key,
             )
         if res.returncode != 0:
-            host_port.complete_native(intent_key, result={"returncode": res.returncode})
-            raise AdapterError(f"headless CLI exited with code {res.returncode}: {res.stderr.strip()}", code="cli_failed")
+            message = f"headless CLI exited with code {res.returncode}: {res.stderr.strip()}"
+            host_port.complete_native(intent_key, result=_native_receipts.failure("cli_failed", message))
+            raise AdapterError(message, code="cli_failed")
 
         out: Any = res.stdout.strip()
         if self.parse_json_stdout and out:
@@ -148,8 +155,9 @@ class HeadlessCLIAdapter:
                 out = json.loads(out)
             except ValueError:
                 pass
-        host_port.complete_native(intent_key, result={"returncode": res.returncode})
-        return RuntimeResult(output=out, session_id=request.session_id, metadata={"returncode": res.returncode})
+        result = RuntimeResult(output=out, session_id=request.session_id, metadata={"returncode": res.returncode})
+        host_port.complete_native(intent_key, result=_native_receipts.success(result))
+        return result
 
 
 __all__ = ["HeadlessCLIAdapter"]

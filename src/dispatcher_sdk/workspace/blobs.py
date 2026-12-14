@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 import hashlib
 import json
 import os
@@ -12,6 +14,7 @@ import tempfile
 from typing import Any
 
 from ..workflows.contracts import ArtifactHandle, ContractError, TriadBoundaryError, _guess_media_type
+from ._blob_catalog import BlobCatalog, publication
 from ._paths import normalize_relative_path, resolve_confined_file
 
 
@@ -59,9 +62,11 @@ def _install_blob(staged: Path, dest: Path, digest: str, size: int) -> None:
 class BlobStore:
     """Immutable content-addressed storage for declared text and binary Artifacts."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, publication_owner: str | None = None) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.catalog = BlobCatalog(self.root)
+        self.publication_owner = publication_owner
 
     def blob_path(self, sha256: str) -> Path:
         if (
@@ -90,19 +95,20 @@ class BlobStore:
         raw = bytes(data)
         digest = hashlib.sha256(raw).hexdigest()
         dest = self.blob_path(digest)
-        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        if not _reuse_valid_blob(dest, digest, len(raw)):
-            fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(dest.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(raw)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                _install_blob(tmp_path, dest, digest, len(raw))
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
+        with self.catalog.installing(digest, self.publication_owner or publication.get()):
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            if not _reuse_valid_blob(dest, digest, len(raw)):
+                fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(dest.parent))
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(raw)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    _install_blob(tmp_path, dest, digest, len(raw))
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
         return ArtifactHandle(
             name=name,
             sha256=digest,
@@ -180,8 +186,9 @@ class BlobStore:
                 os.fsync(writer.fileno())
             digest = hasher.hexdigest()
             dest = self.blob_path(digest)
-            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            _install_blob(tmp_path, dest, digest, size)
+            with self.catalog.installing(digest, self.publication_owner or publication.get()):
+                dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                _install_blob(tmp_path, dest, digest, size)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -255,22 +262,35 @@ class BlobStore:
             os.chmod(target, 0o444)
         return target
 
+    def offline_maintenance(self) -> AbstractContextManager[None]:
+        """Hold exclusive access while computing the live set and collecting."""
+        return self.catalog.access(offline=True)
+
     def gc(self, live_sha256s: set[str]) -> int:
-        """Remove unreferenced blobs not present in ``live_sha256s``."""
+        if not self.catalog.offline_owned():
+            raise ContractError("collect the live set inside offline_maintenance() before calling gc")
+        return self._collect(lambda: live_sha256s)
+
+    def _collect(self, read_references: Callable[[], set[str]]) -> int:
+        with self.catalog.collecting() as pinned:
+            return self._remove_unreferenced(read_references() | pinned)
+
+    def _remove_unreferenced(self, live_sha256s: set[str]) -> int:
         removed = 0
         for entry in list(self.root.iterdir()):
-            if entry.name == "_staging" or entry.is_symlink() or not entry.is_dir():
+            if len(entry.name) != 2 or entry.is_symlink() or not entry.is_dir():
                 continue
             for blob in list(entry.iterdir()):
                 if blob.is_symlink() or not blob.is_file():
                     continue
-                if blob.name not in live_sha256s:
-                    if os.name != "nt":
+                if len(blob.name) == 64 and blob.name not in live_sha256s:
+                    if os.name == "nt":
                         try:
                             os.chmod(blob, 0o600)
                         except OSError:
                             pass
                     blob.unlink(missing_ok=True)
+                    (self.root / "_inputs" / blob.name).unlink(missing_ok=True)
                     removed += 1
             try:
                 if not any(entry.iterdir()):

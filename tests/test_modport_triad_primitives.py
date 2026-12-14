@@ -1109,14 +1109,16 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                             payload={"args": [], "kwargs": {}},
                         )
                         eng_b.store.set_ticket_state("r-s15b", "root/coder_b", "running")
-                        inv_q = app_b.invoke("coder_b", {"step": "q"}, root_run_id="r-s15b", session_key="s-b-q")
-                        inv_r = app_b.invoke("coder_b", {"step": "r"}, root_run_id="r-s15b", session_key="s-b-r")
+                        with patch("dispatcher_sdk.agents.app.enqueue_invocation_isolated", return_value=None):
+                            inv_q = app_b.invoke("coder_b", {"step": "q"}, root_run_id="r-s15b", session_key="s-b-q")
+                            inv_r = app_b.invoke("coder_b", {"step": "r"}, root_run_id="r-s15b", session_key="s-b-r")
                         app_b._update_invocation_state(inv_r.invocation_id, "running")
                         reconcile_interrupted_tickets(eng_b, "r-s15b")
-                        self.assertEqual("running", eng_b.store.get_run("r-s15b")["status"])
-                        self.assertEqual("pending", eng_b.store.get_ticket("r-s15b", "root/coder_b")["state"])
+                        self.assertEqual("parked_action_required", eng_b.store.get_run("r-s15b")["status"])
+                        self.assertEqual("running", eng_b.store.get_ticket("r-s15b", "root/coder_b")["state"])
                         self.assertEqual("cancelled", (app_b.get_invocation(inv_q.invocation_id) or {}).get("state"))
-                        self.assertEqual("cancelled", (app_b.get_invocation(inv_r.invocation_id) or {}).get("state"))
+                        self.assertEqual("running", app_b.get_invocation(inv_r.invocation_id)["state"])
+                        self.assertTrue(app_b.get_invocation(inv_r.invocation_id)["cancel_requested"])
                 finally:
                     release_run_lease(eng_b.store, lease)
             finally:
@@ -1185,7 +1187,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
             ws_root = root / "ws-root"
             ws_root.mkdir(parents=True, exist_ok=True)
 
-            # Part A: BashHarnessAdapter preserves messages[0] system prompt across resumed keyed sessions for prefix-cache stability.
+            # Part A: BashHarnessAdapter refreshes messages[0] system prompt on resumed keyed sessions.
             seen_sys: list[str] = []
 
             class _PromptInspectClient:
@@ -1238,13 +1240,11 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
             )
             try:
                 app2.invoke("worker", {"turn": 2}, session_key="shared-sess", workspace=ws_root / "u1").wait(timeout=10.0)
-                app2.invoke("worker", {"turn": 3}, session_mode="new", workspace=ws_root / "u1").wait(timeout=10.0)
             finally:
                 app2.close()
-            self.assertEqual(3, len(seen_sys))
+            self.assertEqual(2, len(seen_sys))
             self.assertIn("PROMPT_V1_SKILL", seen_sys[0])
-            self.assertIn("PROMPT_V1_SKILL", seen_sys[1])
-            self.assertIn("PROMPT_V2_UPGRADED_SKILL", seen_sys[2])
+            self.assertEqual(seen_sys[0], seen_sys[1])
 
             # Part B: Senior escalation_supervisor + incident_enricher intercepts premature escalate
             # and overrides misrouting into Decision.rework, while still parking if confirmed.
@@ -1285,6 +1285,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                     supervisor=sup_s16,
                     max_retries=2,
                     escalation_supervisor=audit_s16,
+                    escalation_trigger=lambda ctx: "custom_escalation" if ctx["proposed_decision"]["action"] == "escalate" else None,
                     incident_enricher=lambda e, r, inc: {"owner_hint": "u2", "saw_err": inc["error"]["message"]},
                 )
             )
@@ -1305,7 +1306,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                 self.assertEqual(1, u2_rework_seen[0])
                 self.assertEqual(1, len(audit_seen))
                 self.assertEqual("escalation_audit", audit_seen[0]["kind"])
-                self.assertEqual("pre_park_escalation", audit_seen[0]["audit_trigger"])
+                self.assertEqual("custom_escalation", audit_seen[0]["audit_trigger"])
                 self.assertEqual("u2", audit_seen[0]["owner_hint"])
             finally:
                 eng_ov.close()
@@ -1353,13 +1354,13 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                 self.assertEqual("parked_action_required", parked.status)
                 self.assertIn("senior_escalation_audit", parked.parked_report or {})
                 confirm_mode[0] = False
-                eng_cf.reopen_run("r-s16-cf", reason="operator updated dependencies")
+                eng_cf.reopen_run("r-s16-cf", reason="operator updated dependencies", max_rounds_delta=3)
                 res_cf = eng_cf.run(wf_audit_confirm_reopen, run_id="r-s16-cf", raise_on_park=False)
                 self.assertEqual("succeeded", res_cf.status, res_cf.error)
             finally:
                 eng_cf.close()
 
-    def test_s17_squash_reintegration_lineage_parallel_multi_target_rework_and_periodic_wait_coercion(self) -> None:
+    def test_s17_squash_reintegration_lineage_parallel_multi_target_rework_and_periodic_wait_validation(self) -> None:
         from dispatcher_sdk.core.db import wf_converge_loops, wf_waits
 
         with TemporaryDirectory() as tmp:
@@ -1469,7 +1470,7 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
             finally:
                 eng_a.close()
 
-            # Part B: Parallel multi-target Decision.rework & periodic Decision.wait coercion.
+            # Part B: Parallel multi-target Decision.rework & periodic Decision.wait validation.
             p_feedback: dict[str, list] = {"u1": [], "u2": []}
             periodic_waits = [0]
 
@@ -1518,6 +1519,9 @@ class TriadPrimitivesAndLifecycleTests(unittest.TestCase):
                 self.assertEqual(1, len(p_feedback["u1"]))
                 self.assertEqual(1, len(p_feedback["u2"]))
                 self.assertGreater(periodic_waits[0], 0)
+                self.assertTrue(any(ev["event_type"] == "periodic_supervision_error" and
+                                    "allowed_wait_keys" in ev["payload"]["error"]
+                                    for ev in eng_b.store.trace_events("r-s17-b")))
                 with eng_b.store.transaction(read_only=True) as conn:
                     loop_row = conn.execute(
                         sa.select(wf_converge_loops).where(

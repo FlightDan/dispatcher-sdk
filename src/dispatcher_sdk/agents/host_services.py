@@ -251,6 +251,9 @@ class HostToolGateway:
                 wait_key = arguments.get("wait_key")
                 if action == "wait" and (not isinstance(wait_key, str) or not wait_key.strip()):
                     raise ValueError("wait decision requires a non-empty wait_key")
+                if (action == "wait" and self._context_payload.get("kind") == "periodic"
+                        and wait_key not in self._context_payload.get("allowed_wait_keys", ())):
+                    raise ValueError("periodic wait_key must be declared in allowed_wait_keys; submit action='ok' to continue")
                 raw_targets = arguments.get("targets")
                 clean_targets: list[str] | None = None
                 if raw_targets is not None:

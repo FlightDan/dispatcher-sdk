@@ -1,0 +1,173 @@
+{
+  "baseline": "e50a8564613fdbfad7ffdac0d461126e38ebee09",
+  "report": "docs/CONCURRENCY_AUDIT_e50a856.md",
+  "description": "Each finding and invariant lists pytest node IDs that must have run and passed. A skipped or missing node does not count as coverage.",
+  "findings": {
+    "F01": {
+      "severity": "HIGH",
+      "invariants": ["I2"],
+      "title": "completed native operation re-executed on invocation recovery",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_native_crash_after_completed_receipt[F01-AgentApp]",
+        "tests/test_concurrency_e50a856.py::test_native_crash_before_receipt_uses_external_ledger[AgentApp]",
+        "tests/test_concurrency_e50a856.py::test_legacy_exit_code_requires_receipt_and_preserves_original",
+        "tests/test_concurrency_e50a856.py::test_native_retry_is_bound_to_evidence_generation[not_executed]",
+        "tests/test_concurrency_e50a856.py::test_native_retry_is_bound_to_evidence_generation[external_idempotency]",
+        "tests/test_fault_injection_matrix.py::test_opencode_http_loopback_fault_matrix"
+      ]
+    },
+    "F02": {
+      "severity": "HIGH",
+      "invariants": ["I1"],
+      "title": "run cancel crosses reopen boundary or takes effect before commit",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f02_freeze_targets_and_rollback",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_workflow_wait_cancel_reopen_settle_races[sqlite]",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_workflow_wait_cancel_reopen_settle_races[postgresql]",
+        "tests/test_fault_injection_matrix.py::test_sqlite_busy_lock_timeout_rolls_back_without_spurious_after_commit"
+      ]
+    },
+    "F03": {
+      "severity": "HIGH",
+      "invariants": ["I2"],
+      "title": "direct RuntimeAdapter intent lost after process restart",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_native_crash_after_completed_receipt[F03-direct]",
+        "tests/test_concurrency_e50a856.py::test_native_crash_before_receipt_uses_external_ledger[direct]",
+        "tests/test_concurrency_e50a856.py::test_native_retry_is_bound_to_evidence_generation[not_executed]",
+        "tests/test_concurrency_e50a856.py::test_native_retry_is_bound_to_evidence_generation[external_idempotency]",
+        "tests/test_concurrency_e50a856.py::test_upgrade_quarantines_prejournal_work_and_preserves_cached_effect"
+      ]
+    },
+    "F04": {
+      "severity": "HIGH",
+      "invariants": ["I2"],
+      "title": "WorkflowContext.effect cache does not protect an executed callback",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f04_reconcile_after_process_died_in_effect",
+        "tests/test_concurrency_e50a856.py::test_fallback_receipt_and_verified_retry_use_same_effect_key",
+        "tests/test_concurrency_e50a856.py::test_fallback_without_verified_evidence_keeps_workflow_parked[park]",
+        "tests/test_concurrency_e50a856.py::test_fallback_without_verified_evidence_keeps_workflow_parked[retry]",
+        "tests/test_concurrency_e50a856.py::test_fallback_without_verified_evidence_keeps_workflow_parked[raise]"
+      ]
+    },
+    "F05": {
+      "severity": "HIGH",
+      "invariants": ["I4", "I5"],
+      "title": "takeover driver marks another process's live invocation cancelled",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f05_takeover_during_real_handler",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_execution_owner_contention_and_release[sqlite]",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_execution_owner_contention_and_release[postgresql]"
+      ]
+    },
+    "F06": {
+      "severity": "HIGH",
+      "invariants": ["I4"],
+      "title": "PostgreSQL budget row lock and Python RLock form a wait cycle",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f06_postgresql_budget_rows_and_meter_progress",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_budget_tree_conservation_under_contention[sqlite]",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_budget_tree_conservation_under_contention[postgresql]"
+      ]
+    },
+    "F07": {
+      "severity": "HIGH",
+      "invariants": ["I3", "I4"],
+      "title": "keyed session loses a completed turn across two worker processes",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f07_cross_process_turns_commit_both_histories"
+      ]
+    },
+    "F08": {
+      "severity": "HIGH",
+      "invariants": ["I3"],
+      "title": "concurrent blob GC deletes settled snapshot content",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f08_publication_and_committed_snapshot_survive_stale_gc",
+        "tests/test_fault_injection_matrix.py::test_unadopted_settlement_survives_online_gc_and_failed_step_cleans_up"
+      ]
+    },
+    "F09": {
+      "severity": "MEDIUM",
+      "invariants": ["I5"],
+      "title": "replace_pending drops the cancelled subscription of the replaced request",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f09_replace_pending_delivers_cancelled_subscription",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_mailbox_policies_and_outbox_atomicity[sqlite]",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_mailbox_policies_and_outbox_atomicity[postgresql]",
+        "tests/test_fault_injection_matrix.py::test_dbos_dual_state_crash_between_sdk_commit_and_enqueue"
+      ]
+    },
+    "F10": {
+      "severity": "MEDIUM",
+      "invariants": ["I2", "I4"],
+      "title": "notification delivery runs callbacks inside write transaction without claim",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f10_delivery_leaves_transaction_and_excludes_second_consumer",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_mailbox_delivery_exactly_once_and_crash_redelivery[sqlite]",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_mailbox_delivery_exactly_once_and_crash_redelivery[postgresql]"
+      ]
+    },
+    "F11": {
+      "severity": "MEDIUM",
+      "invariants": ["I3"],
+      "title": "concurrent import_repo returns another import's commit",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f11_import_returns_source_commit_after_competing_ref_update"
+      ]
+    },
+    "F12": {
+      "severity": "MEDIUM",
+      "invariants": ["I3"],
+      "title": "two GitStores publish different repo_id for one new repository",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f12_two_initializers_publish_one_identity"
+      ]
+    },
+    "F13": {
+      "severity": "MEDIUM",
+      "invariants": ["I4", "I5"],
+      "title": "closing a later AgentApp removes DBOS routing for an open earlier instance",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f13_routes_survive_close_and_dispatch_old_queue_arguments",
+        "tests/test_fault_injection_matrix.py::test_dbos_dual_state_crash_between_sdk_commit_and_enqueue"
+      ]
+    },
+    "F14": {
+      "severity": "MEDIUM",
+      "invariants": ["I4", "I5"],
+      "title": "PostgreSQL reject mailbox accepts two new requests concurrently",
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f14_postgresql_empty_reject_mailbox",
+        "tests/test_pg_and_dual_backend_concurrency.py::test_dual_backend_mailbox_policies_and_outbox_atomicity[postgresql]"
+      ]
+    },
+    "F15": {
+      "severity": "MEDIUM",
+      "invariants": ["I4"],
+      "title": "owner exit during marker initialisation leaves an unacquirable empty marker",
+      "platforms": ["posix"],
+      "tests": [
+        "tests/test_concurrency_e50a856.py::test_f15_owner_crash_leaves_marker_acquirable",
+        "tests/test_fault_injection_matrix.py::test_grandchild_process_reaped_before_workspace_lock_handoff"
+      ]
+    }
+  },
+  "invariants": {
+    "ids": ["I1", "I2", "I3", "I4", "I5"],
+    "stateful_prefix": "tests/test_stateful_invariants.py::test_stateful_random_transitions_preserve_all_sdk_invariants[",
+    "stateful_backends": ["sqlite", "postgresql"]
+  },
+  "report_cases": [
+    "tests/test_control_recovery.py::test_recovery_preserves_new_wait_and_superseding_revision",
+    "tests/test_control_recovery.py::test_reopen_notification_follows_outer_commit_and_skips_rollback",
+    "tests/test_regressions_concurrency_4511307.py::test_09_return_snapshot_is_consistent_across_wait_release",
+    "tests/test_regressions_concurrency_4511307.py::test_10_snapshot_replay_is_idempotent_and_conflicts_roll_back",
+    "tests/test_regressions_concurrency_4511307.py::test_11_result_and_trace_commit_together",
+    "tests/test_core_and_workspace.py::test_pure_state_machines_exhaustive_matrix",
+    "tests/test_core_and_workspace.py::test_budget_hierarchy_resource_meter_and_admission",
+    "tests/test_core_and_workspace.py::test_git_store_three_way_merge_dirty_gate_and_build_cache_mount",
+    "tests/test_pstack_agent_fixes.py::test_startup_settles_cancelled_unenqueued_invocation_and_delivers_trigger"
+  ]
+}
